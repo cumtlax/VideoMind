@@ -1,14 +1,16 @@
-# VideoMind
+# VideoMind v2
 
-命令行视频问答。Python 3.12、LangChain 的模型与工具组件、FFmpeg。可直接使用本机已有的 langchain Conda 环境。新环境运行 python -m pip install -r requirements.txt，并确保 ffmpeg 在 PATH 中。
+轻量命令行视频问答。Python 3.12、LangChain、FFmpeg 和本地 faster-whisper。请确保 ffmpeg 和 ffprobe 都在 PATH 中。
 
 ## 本机试用
 
-在 PowerShell 中执行以下命令，前两项在本地运行，无需密钥。
+在项目根目录打开 PowerShell。安装依赖后，预处理、字幕搜索和单独抽帧可在本地运行，无需聊天密钥。
 
 ```powershell
-cd D:\lax\agent\VideoMind
-conda activate langchain
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python main.py demo.mp4 --prepare
 python main.py demo.srt --search "空值缓存"
 python main.py demo.mp4 --frame 14
 python main.py demo.srt --ask "空值缓存多久？" --trace
@@ -19,10 +21,17 @@ python main.py demo.mp4 --vision --trace
 
 ## 自己的课程
 
-传入 UTF-8 SRT 或视频路径。视频默认读取同名 .srt，也可以用 --srt 指定其他路径。只有 --frame 单独抽帧时无需字幕。本版没有自动转写。--search 只返回按关键词重合度排序的候选，最多五段。
+直接传入 UTF-8 SRT 或视频路径。视频依次使用 --srt 指定的文件、同名 .srt、首条可转换的内嵌字幕，最后用 FFmpeg 提取第一条音轨并在本地转写。外部字幕格式错误时提示修正。没有字幕和音轨时仍可用 --frame 手动截图。--search 按关键词重合度返回最多五段。
+
+首次转写需要联网下载模型，默认 tiny，可用 --asr-model base 或 small 切换。也可将完整的对应 faster-whisper 模型目录放到 .videomind/models/tiny 等路径。CPU 使用 int8 推理。长视频会临时生成完整 WAV 并加载波形，需预留磁盘和内存。自动字幕可能听错，关键数字请回看原视频。
+
+--prepare 生成字幕、场景时间索引和最多 12 张预览图。--vision 将最多 32 个候选时间提供给模型，按需提取最多 4 张原图。扫描每秒采样两次，比对 64×36 的 RGB 缩略图。连续静态画面合并，小幅变化间隔 30 秒后才保留，短暂画面或细小代码改动可能漏掉。可用 --frame 精确指定秒数复查。
+
+缓存保存在运行目录下的 .videomind/，按视频绝对路径、大小、修改时间区分。转写缓存还区分模型。--refresh 强制重新处理本次需要的阶段。缓存、预览和本地模型已加入 Git 忽略列表。
 
 ```powershell
-python main.py "D:\课程\Redis.mp4" --srt "D:\字幕\第一课.srt" --vision --trace
+python main.py "D:\课程\Redis.mp4" --prepare
+python main.py "D:\课程\Redis.mp4" --vision --trace
 ```
 
 问答读取系统变量 API_KEY、BASE_URL、MODEL，需要兼容 OpenAI Chat Completions 且支持工具调用的服务。在线请求可能计费，会发送问题、最近两轮对话和工具取得的字幕。开启 --vision 后允许发送按需提取的 JPEG，模型还需支持图片输入。--trace 显示工具名、参数和文本结果。

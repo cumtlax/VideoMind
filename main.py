@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 from media import extract, read_srt, search
+from prepare import cache_dir, sample, scene_times, subtitles
 
 
 def main():
@@ -12,7 +13,10 @@ def main():
     parser.add_argument("--srt", type=Path, help="另行指定字幕，默认与视频同名")
     parser.add_argument("--vision", action="store_true", help="允许将截图发给支持图片的模型")
     parser.add_argument("--trace", action="store_true", help="显示工具调用与结果")
+    parser.add_argument("--asr-model", choices=["tiny", "base", "small"], default="tiny")
+    parser.add_argument("--refresh", action="store_true", help="重新生成本次使用的缓存")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--prepare", action="store_true", help="本地生成字幕和场景索引，导出最多12张预览")
     mode.add_argument("--search", help="仅在本机搜索字幕")
     mode.add_argument("--frame", type=float, help="仅在本机提取指定秒数的截图")
     mode.add_argument("--ask", help="在线单次提问，省略则连续提问")
@@ -29,10 +33,27 @@ def main():
         path.write_bytes(extract(video, args.frame))
         print(path.resolve())
         return
-    subtitle = (args.srt or args.source.with_suffix(".srt")) if video else args.source
-    if not subtitle.is_file():
-        parser.error("找不到同名 .srt，请用 --srt 指定字幕")
-    cues = read_srt(subtitle)
+    if video:
+        cues, subtitle = subtitles(video, args.srt, args.asr_model, args.refresh)
+    else:
+        cues, subtitle = read_srt(args.source), args.source
+    if args.prepare or args.trace:
+        print(f"字幕 {subtitle} · {len(cues)} 段")
+    scenes = []
+    if video and (args.prepare or (args.vision and args.search is None)):
+        try:
+            scenes = scene_times(video, args.refresh)
+        except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            print(f"场景索引不可用，保留字幕和手动抽帧。{exc}", file=sys.stderr)
+    if args.prepare:
+        if scenes:
+            folder = cache_dir(video)
+            print(f"候选画面 {len(scenes)} 个，预览目录 {folder}")
+            for t in sample(scenes, 12):
+                path = folder / f"frame-{t}.jpg"
+                if args.refresh or not path.exists():
+                    path.write_bytes(extract(video, t))
+        return
     if args.search is not None:
         print("\n".join(c.render() for c in search(cues, args.search)) or "没有匹配字幕")
         return
@@ -48,7 +69,8 @@ def main():
         if not question or question == "/exit":
             return
         try:
-            answer = ask(model, cues, question, video if args.vision else None, history[-4:], args.trace)
+            answer = ask(model, cues, question, video if args.vision else None,
+                         history[-4:], args.trace, scenes)
         except APIError as exc:
             raise ValueError(f"模型请求失败 {type(exc).__name__}，检查服务地址、鉴权、工具和图片支持。") from None
         print(answer)
@@ -60,6 +82,7 @@ def main():
 if __name__ == "__main__":
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
     try:
         main()
     except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
