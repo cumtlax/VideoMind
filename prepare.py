@@ -64,11 +64,11 @@ def transcribe(audio, output, model_name):
         raise ValueError("未识别到语音，请提供外部 SRT")
 
 
-def subtitles(video, explicit=None, model_name="tiny", refresh=False):
+def subtitles(video, explicit=None, model_name="tiny", refresh=False, *, workspace=None):
     sidecar = explicit or video.with_suffix(".srt")
     if explicit or sidecar.is_file():
         return read_srt(sidecar), sidecar
-    folder = cache_dir(video)
+    folder = workspace or cache_dir(video)
     embedded = folder / "embedded.srt"
     speech = folder / f"asr-{model_name}.srt"
     if not refresh:

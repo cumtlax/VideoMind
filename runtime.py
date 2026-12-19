@@ -6,7 +6,7 @@ import os
 
 
 def job_key(question, history, strategy, vision, retrieval):
-    fields = ["v6", question, [(m.type, m.content) for m in history], strategy, vision,
+    fields = ["v6-evidence2", question, [(m.type, m.content) for m in history], strategy, vision,
               retrieval, os.getenv("BASE_URL"), os.getenv("MODEL")]
     return sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
 

@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import json
 import re
+from decimal import Decimal
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -42,6 +43,10 @@ def needs_plan(question):
                 or len(re.findall(r"[？?]+", question)) > 1)
 
 
+def needs_frame(question):
+    return bool(re.search(r"画面中|屏幕上|截图中|看图|图中|画面上|屏幕中|截图里|画面里", question))
+
+
 def plan(model, question, history):
     reply = model.invoke([SystemMessage(content=PLAN), *history, HumanMessage(content=question)])
     try:
@@ -55,25 +60,50 @@ def plan(model, question, history):
             q, query = row.get("question"), row.get("query")
             if not all(isinstance(s, str) and 0 < len(s.strip()) <= 300 for s in (q, query)):
                 raise ValueError
-            tasks.append(Task(q.strip(), query.strip(), row["visual"]))
+            tasks.append(Task(q.strip(), query.strip(), row["visual"] or needs_frame(q)))
         if len({task.question for task in tasks}) != len(tasks):
             raise ValueError
         return tasks
     except ValueError:
-        return [Task(question, question, False)]
+        return [Task(question, question, needs_frame(question))]
+
+
+TIME = re.compile(r"(\d+(?:\.\d+)?)\s*(毫秒|秒|分钟|小时)")
+FACTORS = {"毫秒": 1, "秒": 1000, "分钟": 60000, "小时": 3600000}
+
+
+def values(text):
+    return {Decimal(n)*FACTORS[u] for n, u in TIME.findall(text)}
+
+
+def check_bindings(claims):
+    """有多个不同时长时，要求模型明确给出可逐字定位的对象。"""
+    timed = [c for c in claims if values(c["answer"])
+             and all(not s["id"].startswith("F") for s in c["sources"])]
+    if len({v for c in timed for v in values(c["answer"])}) <= 1:
+        return
+    for claim in timed:
+        subject = claim.get("subject")
+        if (not isinstance(subject, str) or not subject.strip() or subject not in claim["answer"]
+                or not re.search(r"[A-Za-z\u4e00-\u9fff]", subject) or subject in FACTORS):
+            raise ValueError("不同时长的每个 claim 都需要 subject，且对象名应出现在回答中")
+        if not any(subject in s["quote"] and values(s["quote"]) == values(claim["answer"])
+                   for s in claim["sources"]):
+            raise ValueError("对象和时长必须出现在同一条对应引文中")
 
 
 def check_durations(data):
-    """拦截直接引用中不存在的明确时长，允许等价的单位换算。"""
-    def values(text):
-        factors = {"毫秒": 1, "秒": 1000, "分钟": 60000, "小时": 3600000}
-        return {round(float(n)*factors[u], 4) for n, u in
-                re.findall(r"(\d+(?:\.\d+)?)\s*(毫秒|秒|分钟|小时)", text)}
-
-    if any(s["id"].startswith("F") for s in data["sources"]):
+    """同一条时长结论必须有独立依据，不能借用其他结论的数值。"""
+    durations = values(data["answer"])
+    if not durations:
         return
-    quotes = "\n".join(s["quote"] for s in data["sources"])
-    if values(data["answer"]) - values(quotes):
+    quotes = [s["quote"] for s in data["sources"] if not s["id"].startswith("F")]
+    if not quotes:
+        return  # 图片上的数字只能通过视觉核验。
+    if len(durations) > 1 or len(quotes) != len(data["sources"]):
+        raise ValueError("请按对象拆成独立 claims，每个时长只引用对应字幕或截图")
+    cited = {v for quote in quotes for v in values(quote)}
+    if cited != durations:
         raise ValueError("时长与引文不符，请重新检索原始数值及单位")
 
 

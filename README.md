@@ -1,6 +1,27 @@
-# VideoMind v6
+# VideoMind v7
 
-轻量命令行视频问答。Python 3.12、LangChain、FFmpeg 和本地 faster-whisper。请确保 ffmpeg 和 ffprobe 都在 PATH 中。
+支持在线视频链接、本地视频和 SRT 的命令行问答。Python 3.12、LangChain、FFmpeg、yt-dlp 和本地 faster-whisper。请确保 ffmpeg 和 ffprobe 都在 PATH 中。
+
+## 只有视频链接时
+
+在项目根目录的 PowerShell 中使用虚拟环境。把示例地址替换为可访问的单条视频链接，包含 & 的链接也请保留引号。
+
+~~~powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+$videoUrl = "https://www.youtube.com/watch?v=视频ID"
+.\.venv\Scripts\python.exe main.py $videoUrl --prepare --trace
+.\.venv\Scripts\python.exe main.py $videoUrl --search "Redis"
+.\.venv\Scripts\python.exe main.py $videoUrl --session redis --trace
+~~~
+
+--prepare 只准备在线字幕和索引，--search 只检索。两者都不调用聊天模型。可直接运行最后一条命令边准备边进入问答。需要看画面时加 --vision，或用 --frame 95 单独保存第 95 秒附近的一张截图。
+
+1. 优先使用 --srt 指定的本地字幕，否则通过 yt-dlp 查找人工或自动字幕。默认优先原语言，可用 --sub-lang zh 或 --sub-lang en 选择字幕。找不到可用字幕时获取音轨，用本地 Whisper 转录原语言，不执行翻译。部分网站只有音画合并文件，可能需要下载完整媒体。
+2. --vision 模式下，只有模型调用 get_frames 才按指定时间请求约两秒的媒体片段并抽帧。区间下载依赖网站支持，实际流量和定位精度取决于服务器与关键帧。在线模式不扫描整部视频。即使只需要画面，常规问答也需要字幕或可转录音轨。
+3. 字幕与按需截图保存在 .videomind/sources/ 下。YouTube 普通链接、短链接与 Shorts 按视频 ID 共用缓存，标准 B 站链接保留分 P。缓存命中后重复检索无需访问平台，内容改变时加 --refresh。YouTube 和标准 B 站链接的检索、回答引用会附上跳转地址，播放时间从视频开头计算。
+4. 仅支持 yt-dlp 能解析的单个非直播视频。YouTube 解析可能需要 JavaScript 运行时，检测到 Node.js 会自动启用，Deno 按 yt-dlp 默认配置使用。详见 [yt-dlp 官方 EJS 说明](https://github.com/yt-dlp/yt-dlp/wiki/EJS)。平台要求登录时，可显式传入 --cookies "D:\Private\cookies.txt"（Netscape 格式）。程序不会自行读取浏览器账号。Cookie 文件请放在仓库外。受限链接仍可能无法读取。
+
+在线视频问答使用与本地相同的 API_KEY、BASE_URL、MODEL。开启 --vision 需要聊天模型支持图片。输入链接只交给下载工具，聊天模型接收问题、历史上下文和提取的证据。
 
 ## 本机试用
 
@@ -78,7 +99,7 @@ python main.py demo.mp4 --vision --strategy deep --trace --ask "分别说明空�
 | deep | 同一个模型分阶段规划、执行和审查，适合多项问题或需要核查的回答。 |
 
 1. [规划器](review.py) 将问题拆成 1 到 3 项，分别提供检索词和是否需要画面的标记。计划无法解析时用原问题作为单项任务。
-2. [执行器](agent.py) 为每项单独检索，按需调用工具。程序核对引用编号、字幕引文和必需的图片。纯字幕答案额外检查阿拉伯数字表示的毫秒、秒、分钟和小时，允许等价换算。每项只能引用自己取得的材料。
+2. [执行器](agent.py) 为每项单独检索，按需调用工具。快速和深度模式都会核对引用编号、字幕原文和中文时长单位（毫秒、秒、分钟、小时），允许等价换算。多个不同时长要拆成独立的 claims，每个字幕结论的 subject 必须在回答和对应时长的原文中出现。明确询问画面时需开启 --vision 并引用本轮截图。图片中的数字依赖视觉模型判断。
 3. 审查时模型在独立上下文中读取子问题、草稿和引用的字幕或截图。若有问题，程序使用审查建议的关键词补查一次。格式或引文出错时按子问题补查。再次失败则标记无法确认，保留其他已通过的答案。--trace 显示计划、工具调用、审查反馈和补查词。
 
 深度模式每问最多 1 次规划，每项最多 5 次执行模型请求和 2 次审查，合计最多 22 次模型请求。各项共用 8 次模型发起的工具调用和 4 次抽帧额度。自动预检索和补查为本地操作。审查时会再次发送引用的截图，可能增加费用。审查仍可能误判，计划也可能遗漏问题。长视频总结仅基于检索到的片段。
@@ -97,6 +118,8 @@ python main.py demo.srt --search "空值缓存多久" --retrieval hybrid --trace
 检索过程见 [retrieval.py](retrieval.py)。BM25 按中文双字词、英文和数字匹配。语义检索将长字幕按 240 字符切分，重叠 32 字符，同时为间隔不超过 3 秒的相邻字幕构建跨句窗口。BGE 余弦相似度达到 0.5 的候选映射回原始字幕。这个阈值是经验值，仍可能漏检或误匹配。两路各取前 20 名，用倒数排名融合（RRF）返回最多 5 段。Agent 和命令行共用检索器，引用时间取自 SRT。
 
 [embedding.py](embedding.py) 按分块文本和模型版本缓存向量到 .videomind/index/。连续提问复用同一份内存索引。改动字幕文字会重新编码，仅调整时间且分块内容不变时可复用向量。--refresh 可强制重建。使用 NumPy 全量计算相似度，适合单个视频。
+
+超过 1000 字符的字幕按命中词或向量块截取连续原文，沿用原字幕时间范围。同一轮看到同一段的不同摘录时，后续编号追加 -2、-3 等后缀。引用只对已展示的摘录生效。为防止复用旧校验逻辑下生成的答案，本次修复前未完成的深度问答需要重新开始，已保存的聊天记录不受影响。
 
 ## 自己的课程
 

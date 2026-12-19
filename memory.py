@@ -8,12 +8,16 @@ import sqlite3
 from langchain_core.messages import AIMessage, HumanMessage
 
 from retrieval import terms
+from online import OnlineVideo
 
 
 def media_key(source, cues):
-    path = source.resolve()
-    stat = path.stat()
-    digest = sha256(f"{path}:{stat.st_size}:{stat.st_mtime_ns}".encode())
+    if isinstance(source, OnlineVideo):
+        digest = sha256(f"online:{source.stem}".encode())
+    else:
+        path = source.resolve()
+        stat = path.stat()
+        digest = sha256(f"{path}:{stat.st_size}:{stat.st_mtime_ns}".encode())
     for c in cues:
         digest.update(f"\0{c.start}:{c.end}:{c.text}".encode())
     return digest.hexdigest()
@@ -120,7 +124,7 @@ class Memory:
         candidates = []
         for i, (q, a) in enumerate(rows):
             # 展示时由 render 追加的原文、来源编号不进入新一轮上下文。
-            a = re.sub(r"(?m)^\[(?:S|F)\d+\].*$", "", a).strip()
+            a = re.sub(r"(?m)^\[(?:S|F)\d+(?:-\d+)?\].*$", "", a).strip()
             if i >= 2:
                 a = excerpt(a[:2000], keys)
             score = len(keys.intersection(terms(q + " " + a)))

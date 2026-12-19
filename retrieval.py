@@ -1,5 +1,6 @@
 """字幕原文按 BM25 排序，语义分块命中后映射回原始字幕编号。"""
 from collections import Counter, defaultdict
+from dataclasses import replace
 import math
 import re
 import sys
@@ -37,6 +38,30 @@ def fuse(*rankings):
     return sorted(scores, key=scores.get, reverse=True)
 
 
+def excerpt(cue, keys, semantic_text="", limit=1000):
+    """保留连续原文，以命中词最密集的窗口或最佳向量块为中心。"""
+    if len(cue.text) <= limit:
+        return cue
+    offsets = range(0, len(cue.text), limit // 2)
+    singles = {k for k in keys if len(k) == 1 and not k.isascii()}
+
+    def overlap(pos):
+        part = cue.text[pos:pos+limit]
+        return len(keys.intersection(terms(part)) | singles.intersection(part))
+
+    offset = max(offsets, key=overlap)
+    if semantic_text and not overlap(offset):
+        offset = max(0, cue.text.find(semantic_text) - (limit-len(semantic_text)) // 2)
+    offset = min(offset, len(cue.text)-limit)
+    end = offset + limit
+    # 不能把窗口边缘截断的数字提供给模型。
+    while offset < end and offset and cue.text[offset-1].isdigit() and cue.text[offset].isdigit():
+        offset += 1
+    while end > offset and end < len(cue.text) and cue.text[end].isdigit() and cue.text[end-1].isdigit():
+        end -= 1
+    return replace(cue, text=cue.text[offset:end])
+
+
 class Retriever:
     def __init__(self, cues, mode="auto", refresh=False, trace=False):
         self.cues = cues
@@ -54,11 +79,11 @@ class Retriever:
         if mode != "keyword":
             try:
                 encoder = Encoder()
-                texts, self.mapping = zip(*chunks(cues))
-                self.matrix, status = encoder.index(texts, refresh)
+                self.texts, self.mapping = zip(*chunks(cues))
+                self.matrix, status = encoder.index(self.texts, refresh)
                 self.encoder = encoder
                 if trace:
-                    print(f"BGE · {len(texts)} 块 · {status}")
+                    print(f"BGE · {len(self.texts)} 块 · {status}")
             except (ImportError, ValueError, OSError, RuntimeError) as exc:
                 if mode == "hybrid":
                     raise ValueError(f"无法启用混合检索。{exc}") from exc
@@ -80,24 +105,34 @@ class Retriever:
                     scores[i] += 1
         lexical = sorted(scores, key=lambda i: (-scores[i], i))
         semantic = []
+        focus = {}
         if self.encoder:
             vector = self.encoder.encode(["为这个句子生成表示以用于检索相关文章：" + query])[0]
             similarity = self.matrix @ vector
             single = {}
             paired = {}
-            for score, ids in zip(similarity, self.mapping):
+            edges = {}
+            for score, ids, text in zip(similarity, self.mapping, self.texts):
                 table = single if len(ids) == 1 else paired
                 for i in ids:
-                    table[i] = max(table.get(i, -1), float(score))
+                    if float(score) > table.get(i, -math.inf):
+                        table[i] = float(score)
+                        if len(ids) == 1:
+                            focus[i] = text
+                        else:
+                            raw = self.cues[i].text
+                            edges[i] = raw[-120:] if i == ids[0] else raw[:120]
             # 用原始相似度决定召回，再按单段得分区分同一窗口里的两条字幕。
             best = {}
             for i, score in single.items():
                 window = paired.get(i, -1)
                 if max(score, window) >= 0.5:
                     best[i] = max(score, 0.7 * window + 0.3 * score)
+                    if window > score:
+                        focus[i] = edges[i]
             semantic = sorted(best, key=best.get, reverse=True)
         ranked = fuse(lexical, semantic)[:5]
         if self.trace:
             for name, rows in [("BM25", lexical), ("BGE", semantic), ("RRF", ranked)]:
                 print(name, [self.cues[i].id for i in rows[:5]])
-        return [self.cues[i] for i in ranked]
+        return [excerpt(self.cues[i], keys, focus.get(i, "")) for i in ranked]

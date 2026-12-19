@@ -10,3 +10,4 @@ __pycache__/
 .videomind/
 dialogs.sqlite3*
 .openidea/
+*cookies*.txt

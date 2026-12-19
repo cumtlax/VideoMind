@@ -11,11 +11,14 @@ from media import extract, read_srt
 from retrieval import Retriever
 from embedding import ensure_model
 from prepare import cache_dir, previews, scene_times, subtitles
+from online import OnlineVideo
 
 
 def main():
-    parser = argparse.ArgumentParser(description="VideoMind · 本地视频问答")
-    parser.add_argument("source", type=Path, help="视频文件或 UTF-8 SRT")
+    parser = argparse.ArgumentParser(description="VideoMind · 在线和本地视频问答")
+    parser.add_argument("source", help="HTTP(S) 单视频链接、本地视频或 UTF-8 SRT")
+    parser.add_argument("--sub-lang", default="auto", help="平台字幕语言，如 zh 或 en")
+    parser.add_argument("--cookies", type=Path, help="可选的本地 Netscape 格式 Cookie 文件")
     parser.add_argument("--srt", type=Path, help="另行指定字幕，默认与视频同名")
     parser.add_argument("--vision", action="store_true", help="允许将截图发给支持图片的模型")
     parser.add_argument("--trace", action="store_true", help="显示工具调用与结果")
@@ -44,19 +47,29 @@ def main():
     started = perf_counter()
     if not 0 <= args.history_chars <= 12000:
         parser.error("--history-chars 范围为 0 到 12000")
-    video = None if args.source.suffix.lower() == ".srt" else args.source
-    if not args.source.is_file():
-        parser.error("找不到输入文件")
+    remote = args.source.lower().startswith(("https://", "http://"))
+    if remote:
+        if args.cookies and not args.cookies.is_file():
+            parser.error("找不到 --cookies 文件")
+        video = OnlineVideo(args.source, args.cookies, args.refresh)
+        args.source = video
+    else:
+        args.source = Path(args.source)
+        video = None if args.source.suffix.lower() == ".srt" else args.source
+        if not args.source.is_file():
+            parser.error("找不到输入文件")
     if (args.vision or args.frame is not None) and not video:
         parser.error("查看画面需要传入视频文件")
     if args.frame is not None:
         target = Path(".frames")
         target.mkdir(exist_ok=True)
         path = target / f"{video.stem}-{args.frame}.jpg"
-        path.write_bytes(extract(video, args.frame))
+        path.write_bytes(video.frame(args.frame) if remote else extract(video, args.frame))
         print(path.resolve())
         return
-    if video:
+    if remote:
+        cues, subtitle = video.subtitles(args.srt, args.sub_lang, args.asr_model)
+    elif video:
         cues, subtitle = subtitles(video, args.srt, args.asr_model, args.refresh)
     else:
         cues, subtitle = read_srt(args.source), args.source
@@ -71,7 +84,7 @@ def main():
         ensure_model(download=True)
     index = Retriever(cues, args.retrieval, args.refresh, args.trace or args.prepare)
     scenes = []
-    if video and (args.prepare or (args.vision and args.search is None)):
+    if video and not remote and (args.prepare or (args.vision and args.search is None)):
         try:
             scenes = scene_times(video, args.refresh)
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
@@ -85,7 +98,9 @@ def main():
         print(f"预处理耗时 {perf_counter() - started:.3f} 秒")
         return
     if args.search is not None:
-        print("\n".join(c.render() for c in index.search(args.search)) or "没有匹配字幕")
+        hits = index.search(args.search)
+        print("\n".join((c.render() + " " + video.link(c.start)).rstrip() if remote else c.render()
+                        for c in hits) or "没有匹配字幕")
         return
 
     from memory import Memory
@@ -119,7 +134,8 @@ def chat(args, video, cues, scenes, index, memory):
         try:
             answer = ask(MeteredModel(model, usage), cues, question, video if args.vision else None,
                          history, args.trace, scenes, index=index, strategy=args.strategy,
-                         memory=memory, job=job, refresh=args.refresh)
+                         memory=memory, job=job, refresh=args.refresh,
+                         link=video.link if isinstance(video, OnlineVideo) else None)
         except APIError as exc:
             raise ValueError(f"模型请求失败 {type(exc).__name__}，检查服务地址、鉴权、工具和图片支持。") from None
         finally:

@@ -6,3 +6,4 @@ faster-whisper==1.2.1
 numpy>=2,<3
 onnxruntime==1.32.0
 tokenizers==0.23.3
+yt-dlp[default]>=2026.12.12
