@@ -1,5 +1,6 @@
 """按媒体和会话保存问答。只将有界文本摘录送入模型。"""
 from hashlib import sha256
+import json
 from pathlib import Path
 import re
 import sqlite3
@@ -45,13 +46,30 @@ class Memory:
             CREATE TABLE IF NOT EXISTS notes (
                 media TEXT, session TEXT, note TEXT, PRIMARY KEY(media, session)
             );
+            CREATE TABLE IF NOT EXISTS pending (
+                media TEXT, session TEXT, job TEXT, state TEXT,
+                PRIMARY KEY(media,session,job)
+            );
         """)
 
     def close(self):
         self.db.close()
 
-    def save(self, question, answer):
+    def checkpoint(self, job):
+        row = self.db.execute("SELECT state FROM pending WHERE media=? AND session=? AND job=?",
+                              (*self.scope, job)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def store(self, job, state):
         with self.db:
+            self.db.execute("INSERT OR REPLACE INTO pending VALUES(?,?,?,?)",
+                            (*self.scope, job, json.dumps(state, ensure_ascii=False)))
+
+    def save(self, question, answer, job=None):
+        with self.db:
+            if job:
+                self.db.execute("DELETE FROM pending WHERE media=? AND session=? AND job=?",
+                                (*self.scope, job))
             self.db.execute("INSERT INTO turns(media,session,question,answer) VALUES(?,?,?,?)",
                             (*self.scope, question, answer))
 
@@ -81,6 +99,7 @@ class Memory:
             with self.db:
                 self.db.execute("DELETE FROM notes WHERE media=? AND session=?", self.scope)
                 if op == "/clear":
+                    self.db.execute("DELETE FROM pending WHERE media=? AND session=?", self.scope)
                     self.db.execute("DELETE FROM turns WHERE media=? AND session=?", self.scope)
                     return "已清除本会话的问答和备注"
             return "已清除学习备注"

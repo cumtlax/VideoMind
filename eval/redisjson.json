@@ -1,0 +1,7 @@
+[
+  {"query":"RedisJSON", "windows":[[12.5,15.9]]},
+  {"query":"key value store", "windows":[[235.4,239.7]]},
+  {"query":"time series database", "windows":[[299.1,304.4]]},
+  {"query":"probabilistic data structure", "windows":[[394.2,397.2]]},
+  {"query":"sourdough fermentation", "windows":[]}
+]

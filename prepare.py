@@ -1,5 +1,6 @@
 """本地字幕提取、语音转写和场景采样。"""
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import wave
@@ -8,7 +9,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from media import read_srt, stamp
+from media import extract, read_srt, stamp
 
 
 def cache_dir(video):
@@ -163,3 +164,22 @@ def sample(times, limit):
     if limit == 1:
         return [times[len(times)//2]]
     return [times[round(i*(len(times)-1)/(limit-1))] for i in range(limit)]
+
+
+def previews(video, times, workers=2, refresh=False):
+    folder = cache_dir(video)
+
+    def build(t):
+        path = folder / f"frame-{t}.jpg"
+        if not refresh and path.exists():
+            data = path.read_bytes()
+            if data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9"):
+                return False
+        with TemporaryDirectory(dir=folder) as tmp:
+            staged = Path(tmp) / "preview.jpg"
+            staged.write_bytes(extract(video, t))
+            staged.replace(path)
+        return True
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return sum(pool.map(build, sample(times, 12)))

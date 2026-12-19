@@ -1,4 +1,6 @@
 import argparse
+import math
+from time import perf_counter
 from contextlib import closing
 from pathlib import Path
 import sqlite3
@@ -8,7 +10,7 @@ import sys
 from media import extract, read_srt
 from retrieval import Retriever
 from embedding import ensure_model
-from prepare import cache_dir, sample, scene_times, subtitles
+from prepare import cache_dir, previews, scene_times, subtitles
 
 
 def main():
@@ -18,6 +20,11 @@ def main():
     parser.add_argument("--vision", action="store_true", help="允许将截图发给支持图片的模型")
     parser.add_argument("--trace", action="store_true", help="显示工具调用与结果")
     parser.add_argument("--session", help="指定本地会话名以保存和恢复问答，默认仅在进程内保留")
+    parser.add_argument("--workers", type=int, choices=range(1, 5), default=2, help="预览抽帧并发数")
+    parser.add_argument("--max-calls", type=int, choices=range(1, 23), default=22,
+                        help="单次提问的模型调用上限")
+    parser.add_argument("--prices", type=float, nargs=2, metavar=("INPUT", "OUTPUT"),
+                        help="每百万输入、输出 token 单价，用于估算费用")
     parser.add_argument("--history-chars", type=int, default=3000, help="发送给模型的历史字符上限（0 禁用）")
     parser.add_argument("--strategy", choices=["auto", "fast", "deep"], default="auto",
                         help="自动判断、快速问答或规划后逐项核验")
@@ -32,6 +39,9 @@ def main():
     mode.add_argument("--frame", type=float, help="仅在本机提取指定秒数的截图")
     mode.add_argument("--ask", help="在线单次提问，省略则连续提问")
     args = parser.parse_args()
+    if args.prices and not all(math.isfinite(x) and x >= 0 for x in args.prices):
+        parser.error("单价必须是非负有限数值")
+    started = perf_counter()
     if not 0 <= args.history_chars <= 12000:
         parser.error("--history-chars 范围为 0 到 12000")
     video = None if args.source.suffix.lower() == ".srt" else args.source
@@ -70,10 +80,9 @@ def main():
         if scenes:
             folder = cache_dir(video)
             print(f"候选画面 {len(scenes)} 个，预览目录 {folder}")
-            for t in sample(scenes, 12):
-                path = folder / f"frame-{t}.jpg"
-                if args.refresh or not path.exists():
-                    path.write_bytes(extract(video, t))
+            count = previews(video, scenes, args.workers, args.refresh)
+            print(f"新建预览 {count} 张")
+        print(f"预处理耗时 {perf_counter() - started:.3f} 秒")
         return
     if args.search is not None:
         print("\n".join(c.render() for c in index.search(args.search)) or "没有匹配字幕")
@@ -87,6 +96,7 @@ def main():
 def chat(args, video, cues, scenes, index, memory):
     from agent import ask, model_from_env
     from openai import APIError
+    from runtime import MeteredModel, Usage, job_key
 
     model = None
     while True:
@@ -103,13 +113,21 @@ def chat(args, video, cues, scenes, index, memory):
         history = memory.context(question, args.history_chars)
         if args.trace:
             print(f"历史上下文 · {sum(len(m.content) for m in history)}/{args.history_chars} 字符")
+        usage = Usage(args.max_calls)
+        started = perf_counter()
+        job = job_key(question, history, args.strategy, args.vision, bool(index.encoder))
         try:
-            answer = ask(model, cues, question, video if args.vision else None,
-                         history, args.trace, scenes, index=index, strategy=args.strategy)
+            answer = ask(MeteredModel(model, usage), cues, question, video if args.vision else None,
+                         history, args.trace, scenes, index=index, strategy=args.strategy,
+                         memory=memory, job=job, refresh=args.refresh)
         except APIError as exc:
             raise ValueError(f"模型请求失败 {type(exc).__name__}，检查服务地址、鉴权、工具和图片支持。") from None
+        finally:
+            if args.trace or args.prices:
+                print(f"{usage.summary(args.prices)}，耗时 {perf_counter()-started:.3f} 秒",
+                      file=sys.stderr)
+        memory.save(question, answer, job)
         print(answer)
-        memory.save(question, answer)
         if args.ask is not None:
             return
 

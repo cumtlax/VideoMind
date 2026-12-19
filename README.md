@@ -1,4 +1,4 @@
-# VideoMind v5
+# VideoMind v6
 
 轻量命令行视频问答。Python 3.12、LangChain、FFmpeg 和本地 faster-whisper。请确保 ffmpeg 和 ffprobe 都在 PATH 中。
 
@@ -19,7 +19,23 @@ python main.py demo.mp4 --vision --trace
 
 最后一条进入连续问答，可问“画面中锁的过期时间是多少？”，输入 /exit 退出。随附的 16 秒测试视频没有音轨，配套字幕第 3 秒提到空值缓存 60 秒，第 12 秒开始画面单独展示锁的 TTL 为 30 秒。可对照 .frames 中的截图核实。
 
-## v5 会话记忆与上下文压缩
+## v6 中断恢复、并发和用量
+
+~~~powershell
+python main.py demo.mp4 --prepare --workers 2
+python main.py demo.srt --session study --strategy deep --max-calls 10 --trace --ask "分别说明空值缓存时间和商品编号变化时的方案"
+python evaluate.py demo.srt eval/demo.json --repeat 5
+~~~
+
+**断点恢复**　深度模式在规划后、每个子任务结束后保存进度。中断时，用同一命名会话和问题重新执行即可。来源、会话、实际传入的历史、模型、网关、策略、视觉开关和检索模式需要一致。已完成的子任务复用原结果及剩余工具和图片额度，未完成的子任务从头开始。--refresh 跳过已有进度并重新规划。完整回答与断点清理在同一个 SQLite 事务中提交。/clear 同时清除本会话的断点。匿名会话退出后无法恢复。深度模式会额外保存子问题、检索词和已完成子答案。
+
+**并发**　--workers 只控制 --prepare 的预览抽帧，范围 1 到 4，默认 2。每张图片先写临时文件，成功后替换目标。再次执行时复用有完整 JPEG 起止标记的文件。字幕、转写和向量化沿用阶段缓存，不支持从半段音频继续转写。
+
+**成本**　--max-calls 限制每次提问发起的模型请求次数，默认 22，原有各阶段上限仍生效。中断后再次执行会单独计数。--trace 显示本次用量和耗时。可用 --prices 1 2 传入每百万输入、输出 token 的单价（示例数值），当全部请求都返回用量时才估算费用。计价单位与传入单价相同，不区分缓存折扣等特殊计价规则。
+
+**本地评测**　[evaluate.py](evaluate.py) 输出 JSON，包括 Recall@5、MRR@5、负例返回空结果的比例和检索 P95。需要纯关键词时加 --mode keyword。样例与实测边界见 [评测记录](eval/README.md)。
+
+## 会话记忆与上下文压缩
 
 默认问答只在当前进程保留历史。用 --session 给会话取名，退出后在同一个工作目录打开同一份视频和字幕即可续聊。下列命令中，两条普通问题需要聊天接口，斜杠命令在本机处理。
 
