@@ -15,6 +15,8 @@ def main():
     parser.add_argument("--srt", type=Path, help="另行指定字幕，默认与视频同名")
     parser.add_argument("--vision", action="store_true", help="允许将截图发给支持图片的模型")
     parser.add_argument("--trace", action="store_true", help="显示工具调用与结果")
+    parser.add_argument("--strategy", choices=["auto", "fast", "deep"], default="auto",
+                        help="自动判断、快速问答或规划后逐项核验")
     parser.add_argument("--retrieval", choices=["auto", "keyword", "hybrid"], default="auto",
                         help="自动选择、仅 BM25 或强制混合检索")
     parser.add_argument("--download-model", action="store_true", help="安装本地中文向量模型")
@@ -78,7 +80,7 @@ def main():
             return
         try:
             answer = ask(model, cues, question, video if args.vision else None,
-                         history[-4:], args.trace, scenes, index=index)
+                         history[-4:], args.trace, scenes, index=index, strategy=args.strategy)
         except APIError as exc:
             raise ValueError(f"模型请求失败 {type(exc).__name__}，检查服务地址、鉴权、工具和图片支持。") from None
         print(answer)
