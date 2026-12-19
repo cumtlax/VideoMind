@@ -1,0 +1,4 @@
+langchain-core==1.9.5
+langchain-openai==1.8.11
+openai==3.73.0
+httpx2==2.18.1
