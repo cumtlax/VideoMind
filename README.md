@@ -1,4 +1,4 @@
-# VideoMind v4
+# VideoMind v5
 
 轻量命令行视频问答。Python 3.12、LangChain、FFmpeg 和本地 faster-whisper。请确保 ffmpeg 和 ffprobe 都在 PATH 中。
 
@@ -19,7 +19,35 @@ python main.py demo.mp4 --vision --trace
 
 最后一条进入连续问答，可问“画面中锁的过期时间是多少？”，输入 /exit 退出。随附的 16 秒测试视频没有音轨，配套字幕第 3 秒提到空值缓存 60 秒，第 12 秒开始画面单独展示锁的 TTL 为 30 秒。可对照 .frames 中的截图核实。
 
-## v4 任务规划、证据审查和纠错
+## v5 会话记忆与上下文压缩
+
+默认问答只在当前进程保留历史。用 --session 给会话取名，退出后在同一个工作目录打开同一份视频和字幕即可续聊。下列命令中，两条普通问题需要聊天接口，斜杠命令在本机处理。
+
+~~~powershell
+python main.py demo.srt --session redis --ask "/remember 我熟悉 Java，解释时请举一个简短例子"
+python main.py demo.srt --session redis --ask "空值缓存多久？"
+python main.py demo.srt --session redis --trace --ask "那商品编号一直变化呢？"
+python main.py demo.srt --session redis --ask "/history"
+~~~
+
+省略 --ask 可进入连续问答。通过 /help 查看命令。
+
+| 命令 | 当前会话内的作用 |
+|---|---|
+| /history | 显示最近 10 轮完整问答 |
+| /remember 内容 | 保存或替换一条学习备注，最多 400 字 |
+| /memory | 查看学习备注 |
+| /forget | 删除备注，保留问答 |
+| /clear | 清除本会话的问答和备注 |
+| /exit | 退出交互 |
+
+[memory.py](memory.py) 用 Python 自带的 SQLite 保存命名会话。数据库位于运行目录下的 .videomind/dialogs.sqlite3，明文存储问答和备注，不存工具消息或图片。会话按名称、源文件绝对路径、大小、修改时间和解析后的字幕内容隔离。移动或更新文件会切换到新的记录范围。旧记录仍在本地数据库中。
+
+每次提问默认最多附带 3000 个历史字符，按备注、最近两轮、再往前 100 轮中最多三条相关摘录的顺序分配。较早回答从前 2000 字中按词项重合度抽取一句，移除此前程序追加的来源行，无需额外模型调用。按时间顺序发送选中的问答。--trace 显示历史字符用量。--history-chars 0 禁止附带历史，仍会记录新问答。此上限只约束历史文本，不包含本轮问题、工具结果、图片或提示词，也不等于模型 Token 数。
+
+历史只帮助理解指代和学习偏好。快速回答和深度执行仍需获取本轮证据，审查器只接收子问题、草稿和引用材料。自动路由依据当前问题，追问时可以指定 --strategy deep。
+
+## 任务规划、证据审查和纠错
 
 用演示视频检查 Agent 能否区分字幕里的空值缓存时间和屏幕里的锁过期时间。需要支持工具调用和图片输入的聊天模型。
 
@@ -69,7 +97,7 @@ python main.py "D:\课程\Redis.mp4" --prepare
 python main.py "D:\课程\Redis.mp4" --vision --trace
 ```
 
-问答读取系统变量 API_KEY、BASE_URL、MODEL，需要兼容 OpenAI Chat Completions 且支持工具调用的服务。在线请求可能计费，会发送问题、最近两轮对话和工具取得的字幕。开启 --vision 后允许发送按需提取的 JPEG，模型还需支持图片输入。--trace 显示工具名、参数和文本结果。
+问答读取系统变量 API_KEY、BASE_URL、MODEL，需要兼容 OpenAI Chat Completions 且支持工具调用的服务。在线请求可能计费，会发送问题、预算内的历史问答和学习备注，以及工具取得的字幕。开启 --vision 后允许发送按需提取的 JPEG，模型还需支持图片输入。--trace 显示工具名、参数和文本结果。
 
 ## 读代码
 

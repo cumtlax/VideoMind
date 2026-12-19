@@ -1,5 +1,7 @@
 import argparse
+from contextlib import closing
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 
@@ -15,6 +17,8 @@ def main():
     parser.add_argument("--srt", type=Path, help="另行指定字幕，默认与视频同名")
     parser.add_argument("--vision", action="store_true", help="允许将截图发给支持图片的模型")
     parser.add_argument("--trace", action="store_true", help="显示工具调用与结果")
+    parser.add_argument("--session", help="指定本地会话名以保存和恢复问答，默认仅在进程内保留")
+    parser.add_argument("--history-chars", type=int, default=3000, help="发送给模型的历史字符上限（0 禁用）")
     parser.add_argument("--strategy", choices=["auto", "fast", "deep"], default="auto",
                         help="自动判断、快速问答或规划后逐项核验")
     parser.add_argument("--retrieval", choices=["auto", "keyword", "hybrid"], default="auto",
@@ -28,6 +32,8 @@ def main():
     mode.add_argument("--frame", type=float, help="仅在本机提取指定秒数的截图")
     mode.add_argument("--ask", help="在线单次提问，省略则连续提问")
     args = parser.parse_args()
+    if not 0 <= args.history_chars <= 12000:
+        parser.error("--history-chars 范围为 0 到 12000")
     video = None if args.source.suffix.lower() == ".srt" else args.source
     if not args.source.is_file():
         parser.error("找不到输入文件")
@@ -46,6 +52,11 @@ def main():
         cues, subtitle = read_srt(args.source), args.source
     if args.prepare or args.trace:
         print(f"字幕 {subtitle} · {len(cues)} 段")
+    if args.ask is not None and args.ask.strip().startswith("/"):
+        from memory import Memory
+        with closing(Memory(args.source, cues, args.session)) as memory:
+            print(memory.command(args.ask))
+        return
     if args.download_model:
         ensure_model(download=True)
     index = Retriever(cues, args.retrieval, args.refresh, args.trace or args.prepare)
@@ -68,25 +79,39 @@ def main():
         print("\n".join(c.render() for c in index.search(args.search)) or "没有匹配字幕")
         return
 
+    from memory import Memory
+    with closing(Memory(args.source, cues, args.session)) as memory:
+        chat(args, video, cues, scenes, index, memory)
+
+
+def chat(args, video, cues, scenes, index, memory):
     from agent import ask, model_from_env
-    from langchain_core.messages import HumanMessage, AIMessage
     from openai import APIError
 
-    model = model_from_env()
-    history = []
+    model = None
     while True:
-        question = args.ask if args.ask is not None else input("提问（/exit 退出）> ").strip()
+        question = (args.ask if args.ask is not None else input("提问（/help 帮助，/exit 退出）> ")).strip()
         if not question or question == "/exit":
             return
+        if question.startswith("/"):
+            print(memory.command(question))
+            if args.ask is not None:
+                return
+            continue
+        if model is None:
+            model = model_from_env()
+        history = memory.context(question, args.history_chars)
+        if args.trace:
+            print(f"历史上下文 · {sum(len(m.content) for m in history)}/{args.history_chars} 字符")
         try:
             answer = ask(model, cues, question, video if args.vision else None,
-                         history[-4:], args.trace, scenes, index=index, strategy=args.strategy)
+                         history, args.trace, scenes, index=index, strategy=args.strategy)
         except APIError as exc:
             raise ValueError(f"模型请求失败 {type(exc).__name__}，检查服务地址、鉴权、工具和图片支持。") from None
         print(answer)
+        memory.save(question, answer)
         if args.ask is not None:
             return
-        history = [*history[-2:], HumanMessage(content=question), AIMessage(content=answer)]
 
 
 if __name__ == "__main__":
@@ -95,7 +120,7 @@ if __name__ == "__main__":
         sys.stderr.reconfigure(encoding="utf-8")
     try:
         main()
-    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+    except (ValueError, OSError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
         sys.exit(str(exc))
     except (EOFError, KeyboardInterrupt):
         pass
