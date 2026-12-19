@@ -3,7 +3,9 @@ from pathlib import Path
 import subprocess
 import sys
 
-from media import extract, read_srt, search
+from media import extract, read_srt
+from retrieval import Retriever
+from embedding import ensure_model
 from prepare import cache_dir, sample, scene_times, subtitles
 
 
@@ -13,6 +15,9 @@ def main():
     parser.add_argument("--srt", type=Path, help="另行指定字幕，默认与视频同名")
     parser.add_argument("--vision", action="store_true", help="允许将截图发给支持图片的模型")
     parser.add_argument("--trace", action="store_true", help="显示工具调用与结果")
+    parser.add_argument("--retrieval", choices=["auto", "keyword", "hybrid"], default="auto",
+                        help="自动选择、仅 BM25 或强制混合检索")
+    parser.add_argument("--download-model", action="store_true", help="安装本地中文向量模型")
     parser.add_argument("--asr-model", choices=["tiny", "base", "small"], default="tiny")
     parser.add_argument("--refresh", action="store_true", help="重新生成本次使用的缓存")
     mode = parser.add_mutually_exclusive_group()
@@ -39,6 +44,9 @@ def main():
         cues, subtitle = read_srt(args.source), args.source
     if args.prepare or args.trace:
         print(f"字幕 {subtitle} · {len(cues)} 段")
+    if args.download_model:
+        ensure_model(download=True)
+    index = Retriever(cues, args.retrieval, args.refresh, args.trace or args.prepare)
     scenes = []
     if video and (args.prepare or (args.vision and args.search is None)):
         try:
@@ -55,7 +63,7 @@ def main():
                     path.write_bytes(extract(video, t))
         return
     if args.search is not None:
-        print("\n".join(c.render() for c in search(cues, args.search)) or "没有匹配字幕")
+        print("\n".join(c.render() for c in index.search(args.search)) or "没有匹配字幕")
         return
 
     from agent import ask, model_from_env
@@ -70,7 +78,7 @@ def main():
             return
         try:
             answer = ask(model, cues, question, video if args.vision else None,
-                         history[-4:], args.trace, scenes)
+                         history[-4:], args.trace, scenes, index=index)
         except APIError as exc:
             raise ValueError(f"模型请求失败 {type(exc).__name__}，检查服务地址、鉴权、工具和图片支持。") from None
         print(answer)

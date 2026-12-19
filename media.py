@@ -44,21 +44,9 @@ def read_srt(path):
     return cues
 
 
-def terms(text):
-    words = re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]+", text.lower())
-    return {token for w in words for token in (
-        [w] if w.isascii() or len(w) == 1 else [w[i:i+2] for i in range(len(w)-1)]
-    )}
-
-
 def search(cues, query):
-    keys = terms(query)
-    scored = []
-    for cue in cues:
-        hits = keys & terms(cue.text)
-        if hits:
-            scored.append((len(hits), cue))
-    return [c for _, c in sorted(scored, key=lambda row: -row[0])[:5]]
+    from retrieval import Retriever
+    return Retriever(cues, mode="keyword").search(query)
 
 
 def interval(cues, start, end):

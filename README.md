@@ -1,4 +1,4 @@
-# VideoMind v2
+# VideoMind v3
 
 轻量命令行视频问答。Python 3.12、LangChain、FFmpeg 和本地 faster-whisper。请确保 ffmpeg 和 ffprobe 都在 PATH 中。
 
@@ -10,7 +10,7 @@
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
-python main.py demo.mp4 --prepare
+python main.py demo.mp4 --prepare --download-model
 python main.py demo.srt --search "空值缓存"
 python main.py demo.mp4 --frame 14
 python main.py demo.srt --ask "空值缓存多久？" --trace
@@ -18,6 +18,21 @@ python main.py demo.mp4 --vision --trace
 ```
 
 最后一条进入连续问答，可问“画面中锁的过期时间是多少？”，输入 /exit 退出。随附的 16 秒测试视频没有音轨，配套字幕第 3 秒提到空值缓存 60 秒，第 12 秒开始画面单独展示锁的 TTL 为 30 秒。可对照 .frames 中的截图核实。
+
+## v3 长字幕检索
+
+第一次用 --download-model 从 [Hugging Face](https://huggingface.co/Xenova/bge-small-zh-v1.5) 下载约 24 MB 的量化 BGE 中文模型和分词器。文件校验通过后保存在当前目录的 .videomind/models/ 下。已有文件可直接复用，字幕和查询在本机编码。问答仍需配置聊天模型。
+
+默认 auto 模式在模型可用时启用混合检索，未安装时自动使用 BM25。仅需关键词检索可以跳过模型下载。用下面两条命令对照同一个问题，--trace 会打印各路召回和最终排序的原始字幕编号。
+
+```powershell
+python main.py demo.srt --search "空值缓存多久" --retrieval keyword --trace
+python main.py demo.srt --search "空值缓存多久" --retrieval hybrid --trace
+```
+
+检索过程见 [retrieval.py](retrieval.py)。BM25 按中文双字词、英文和数字匹配。语义检索将长字幕按 240 字符切分，重叠 32 字符，同时为间隔不超过 3 秒的相邻字幕构建跨句窗口。BGE 余弦相似度达到 0.5 的候选映射回原始字幕。这个阈值是经验值，仍可能漏检或误匹配。两路各取前 20 名，用倒数排名融合（RRF）返回最多 5 段。Agent 和命令行共用检索器，引用时间取自 SRT。
+
+[embedding.py](embedding.py) 按分块文本和模型版本缓存向量到 .videomind/index/。连续提问复用同一份内存索引。改动字幕文字会重新编码，仅调整时间且分块内容不变时可复用向量。--refresh 可强制重建。使用 NumPy 全量计算相似度，适合单个视频。
 
 ## 自己的课程
 
