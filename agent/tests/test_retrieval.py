@@ -6,9 +6,9 @@ from unittest.mock import patch
 
 import numpy as np
 
-from embedding import Encoder, MODEL
-from media import Cue
-from retrieval import Retriever, chunks
+from videomind.embedding import Encoder, MODEL
+from videomind.media import Cue
+from videomind.retrieval import Retriever, chunks
 
 
 class RetrievalTests(unittest.TestCase):
@@ -23,7 +23,7 @@ class RetrievalTests(unittest.TestCase):
 
     def test_semantic_only_and_duplicate_hits(self):
         rows = [Cue("A", 0, 2, "商品售罄"), Cue("B", 2, 5, "无法下单")]
-        with patch("retrieval.Encoder") as encoder:
+        with patch("videomind.retrieval.Encoder") as encoder:
             encoder.return_value.index.return_value = (np.array([[0.8], [0.1], [0.95]]), "test")
             encoder.return_value.encode.return_value = np.array([[1.]])
             self.assertEqual(Retriever(rows, "hybrid").search("缺货"), rows)

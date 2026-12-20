@@ -12,13 +12,13 @@ from unittest.mock import Mock, patch
 
 from langchain_core.messages import AIMessage
 
-from agent import ask
-from media import read_srt
-from memory import Memory
-from main import main
-from retrieval import Retriever
+from videomind.agent import ask
+from videomind.media import read_srt
+from videomind.memory import Memory
+from videomind.cli import main
+from videomind.retrieval import Retriever
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[2] / "examples"
 SOURCE = ROOT / "demo.srt"
 CUES = read_srt(SOURCE)
 
@@ -43,7 +43,7 @@ class MemoryTests(unittest.TestCase):
 
         def cli(command):
             return subprocess.check_output(
-                [sys.executable, str(ROOT / "main.py"), str(SOURCE),
+                [sys.executable, str(ROOT.parent / "main.py"), str(SOURCE),
                  "--session", "课程", "--ask", command], encoding="utf-8")
 
         self.assertIn("60 秒", cli("/history"))
@@ -53,7 +53,7 @@ class MemoryTests(unittest.TestCase):
 
     def test_cli_saves_and_resumes_single_questions(self):
         argv = ["main.py", str(SOURCE), "--session", "demo", "--retrieval", "keyword", "--ask"]
-        with patch("agent.model_from_env"), patch("agent.ask", return_value="示例回复") as ask_mock, \
+        with patch("videomind.agent.model_from_env"), patch("videomind.agent.ask", return_value="示例回复") as ask_mock, \
                 redirect_stdout(StringIO()):
             for question in ["第一问", "继续"]:
                 with patch.object(sys, "argv", [*argv, question]):

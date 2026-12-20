@@ -1,5 +1,6 @@
 """在线单视频。外部链接只交给 yt-dlp，模型只能指定时间点。"""
 from hashlib import sha256
+from html.parser import HTMLParser
 import json
 import math
 from pathlib import Path
@@ -8,10 +9,74 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.request import urlopen
+from concurrent.futures import ThreadPoolExecutor
 
-from media import extract, read_srt
-from prepare import subtitles
+from videomind.media import extract, read_srt
+from videomind.prepare import check_language, subtitles
+
+
+class CaptionLinks(HTMLParser):
+    """仅选择和页面中视频文件同源、同名的独立字幕，避免串到其他讲座。"""
+    def __init__(self, page):
+        super().__init__()
+        self.page = page
+        self.videos = set()
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in ("video", "source", "a"):
+            return
+        url = urljoin(self.page, dict(attrs).get("href" if tag == "a" else "src") or "")
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or parts.username:
+            return
+        path = parts.path
+        if tag == "a" and path.lower().endswith((".srt", ".vtt")):
+            self.links.append(url)
+        elif tag != "a" and path.lower().endswith((".webm", ".mp4", ".m4v", ".mov")):
+            self.videos.add((parts.netloc, path.rsplit(".", 1)[0].removesuffix(".av1")))
+
+    def match(self, language):
+        if len(self.videos) != 1:
+            return None
+        host, stem = next(iter(self.videos))
+        for url in self.links:
+            parts = urlsplit(url)
+            base = parts.path.rsplit(".", 1)[0]
+            if parts.netloc != host:
+                continue
+            if base == stem and language == "auto":
+                return url
+            if base.startswith(stem + ".") and base[len(stem)+1:] == language:
+                return url
+        return None
+
+
+def page_caption(page, language, work):
+    with urlopen(page, timeout=12) as response:
+        if response.headers.get_content_type() != "text/html":
+            return None
+        parser = CaptionLinks(response.geturl())
+        parser.feed(response.read(2_000_000).decode("utf-8", errors="replace"))
+    link = parser.match(language)
+    if not link:
+        return None
+    with urlopen(link, timeout=20) as response:
+        data = response.read(10_000_001)
+    if len(data) > 10_000_000:
+        return None
+    path = work / "linked.srt"
+    if urlsplit(link).path.lower().endswith(".srt"):
+        path.write_bytes(data)
+    else:
+        proc = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "webvtt",
+                               "-i", "pipe:0", "-f", "srt", str(path)],
+                              input=data, capture_output=True, timeout=30)
+        if proc.returncode:
+            return None
+    return path
 
 
 def canonical_url(url):
@@ -132,13 +197,14 @@ class OnlineVideo:
             raise ValueError("平台字幕无法转换为 SRT")
         return path
 
-    def subtitles(self, explicit, language, model):
+    def subtitles(self, explicit, language, model, asr_language=None):
+        check_language(asr_language)
         if explicit:
             return read_srt(explicit), explicit
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", language):
             raise ValueError("--sub-lang 需要语言代码，如 zh、en 或 auto")
         caption = self.folder / f"captions-{language}.srt"
-        speech = self.folder / f"speech-{language}-{model}.srt"
+        speech = self.folder / f"speech2-{language}-{model}-{asr_language or 'auto'}.srt"
         if not self.refresh:
             cached = [p for p in (caption, speech) if p.is_file()]
             for path in sorted(cached, key=lambda p: p.stat().st_mtime_ns, reverse=True):
@@ -161,6 +227,16 @@ class OnlineVideo:
                 else:
                     path.replace(caption)
                     return cues, caption
+            if info.get("extractor", "").lower() in ("generic", "html5") and not info.get("direct"):
+                try:
+                    path = page_caption(self.url, language, work)
+                    if path:
+                        cues = read_srt(path)
+                        path.replace(caption)
+                        print("已获取网页独立字幕，跳过音视频下载", file=sys.stderr)
+                        return cues, caption
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    print("网页独立字幕不可用，继续检查音轨", file=sys.stderr)
             if not info.get("formats"):
                 raise ValueError("没有可用音轨或可读取的字幕，请检查该视频的访问权限")
             print("未取得可用字幕，获取音轨并本地转写原语言。无独立音轨时可能下载完整媒体。", file=sys.stderr)
@@ -169,31 +245,67 @@ class OnlineVideo:
             audio = next((p for p in work.glob("audio.*") if p.suffix != ".part"), None)
             if not audio:
                 raise ValueError("未获取到音频")
-            cues, path = subtitles(audio, model_name=model, refresh=True, workspace=work)
+            cues, path = subtitles(audio, model_name=model, refresh=True, workspace=work,
+                                   language=asr_language)
             path.replace(speech)
             return cues, speech
 
     def frame(self, t):
         if not math.isfinite(t) or not 0 <= t < 360000:
             raise ValueError("抽帧时间无效")
-        path = self.folder / f"frame-{round(t*1000)}.jpg"
-        if path.exists() and not self.refresh:
-            data = path.read_bytes()
-            if data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9"):
-                return data
+        data = self.frames([t]).get(t)
+        if not data:
+            raise ValueError("未取得指定位置的画面")
+        return data
+
+    def frames(self, timestamps):
+        found, groups = {}, []
+        for t in sorted(set(timestamps)):
+            if not 0 <= t < 360000:
+                continue
+            path = self.folder / f"frame-{round(t*1000)}.jpg"
+            if path.exists() and not self.refresh:
+                data = path.read_bytes()
+                if data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9"):
+                    found[t] = data
+                    continue
+            if not groups or t - groups[-1][-1] > 4 or t - groups[-1][0] > 10:
+                groups.append([])
+            groups[-1].append(t)
+        if not groups:
+            return found
         duration = self.metadata().get("duration")
-        if duration and t >= duration:
-            raise ValueError("抽帧时间超出视频范围")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(self._clip, [t for t in group if not duration or t < duration])
+                    for group in groups]
+            for job in jobs:
+                try:
+                    found.update(job.result())
+                except (ValueError, OSError, subprocess.TimeoutExpired):
+                    if len(jobs) == 1:
+                        raise
+        return found
+
+    def _clip(self, group):
+        if not group:
+            return {}
+        start = group[0]
         with TemporaryDirectory(dir=self.folder) as tmp:
             work = Path(tmp)
             self.run(work, "-f", "bv[height<=720]/b[height<=720]/bv/b",
-                     "--download-sections", f"*{t:.3f}-{t+2:.3f}", "--force-keyframes-at-cuts",
+                     "--download-sections", f"*{start:.3f}-{group[-1]+2:.3f}", "--force-keyframes-at-cuts",
                      "-o", "clip.%(ext)s", "--", self.url, timeout=120)
             clip = next(work.glob("clip.*"), None)
             if not clip:
                 raise ValueError("未取得视频片段")
-            data = extract(clip, 0)
-            staged = work / "preview.jpg"
-            staged.write_bytes(data)
-            staged.replace(path)
-            return data
+            result = {}
+            for t in group:
+                try:
+                    data = extract(clip, t - start)
+                except (ValueError, subprocess.TimeoutExpired):
+                    continue
+                staged = work / "preview.jpg"
+                staged.write_bytes(data)
+                staged.replace(self.folder / f"frame-{round(t*1000)}.jpg")
+                result[t] = data
+            return result

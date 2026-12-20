@@ -21,8 +21,8 @@ python main.py .videomind/dataset/redisjson.webm --trace --retrieval keyword --s
 ## 运行
 
 ~~~powershell
-python evaluate.py .videomind/dataset/redisjson.srt eval/redisjson.json --repeat 5
-python evaluate.py .videomind/dataset/postgres.srt eval/postgres.json --repeat 5
+python scripts/evaluate.py .videomind/dataset/redisjson.srt evaluation/redisjson.json --repeat 5
+python scripts/evaluate.py .videomind/dataset/postgres.srt evaluation/postgres.json --repeat 5
 ~~~
 
 每条记录由 query 和 windows 组成，时间单位为秒。按字幕和讲座主题选定目标区间，未穷举所有正确位置。召回率按每题命中的标注区间占比取平均，字幕与区间有交集算命中。MRR 取前五条结果中首次命中排名的倒数再平均，未命中记零。空区间列表表示负例，单独统计无结果比例。每题只计一次质量分。P95 统计五次重复中全部 25 次检索的耗时，包含查询编码，不含建库和聊天生成。

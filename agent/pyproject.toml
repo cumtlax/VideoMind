@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "videomind-agent"
+version = "0.8.0"
+description = "VideoMind video question answering core"
+requires-python = ">=3.12"
+dynamic = ["dependencies"]
+
+[project.scripts]
+videomind = "videomind.cli:run"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}

@@ -6,7 +6,7 @@ import os
 
 
 def job_key(question, history, strategy, vision, retrieval):
-    fields = ["v6-evidence2", question, [(m.type, m.content) for m in history], strategy, vision,
+    fields = ["v8-retrieval", question, [(m.type, m.content) for m in history], strategy, vision,
               retrieval, os.getenv("BASE_URL"), os.getenv("MODEL")]
     return sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
 
@@ -36,6 +36,10 @@ class MeteredModel:
 
     def bind_tools(self, tools):
         return MeteredModel(self.model.bind_tools(tools), self.usage)
+
+    @property
+    def remaining(self):
+        return self.usage.limit - self.usage.calls
 
     def invoke(self, messages):
         u = self.usage

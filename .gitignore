@@ -2,7 +2,7 @@
 .venv/
 __pycache__/
 *.mp4
-!demo.mp4
+!examples/demo.mp4
 *.mkv
 *.mov
 *.webm
@@ -11,3 +11,6 @@ __pycache__/
 dialogs.sqlite3*
 .openidea/
 *cookies*.txt
+*.egg-info/
+build/
+dist/

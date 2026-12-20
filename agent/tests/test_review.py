@@ -5,12 +5,12 @@ from unittest.mock import Mock
 
 from langchain_core.messages import AIMessage
 
-from agent import ask
-from media import read_srt
-from retrieval import Retriever
+from videomind.agent import ask
+from videomind.media import read_srt
+from videomind.retrieval import Retriever
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[2] / "examples"
 CUES = read_srt(ROOT / "demo.srt")
 TTL = {"question": "空值缓存多久？", "query": "空值缓存", "visual": False}
 FILTER = {"question": "编号变化怎么办？", "query": "布隆过滤器", "visual": False}

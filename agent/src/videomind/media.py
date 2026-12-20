@@ -45,7 +45,7 @@ def read_srt(path):
 
 
 def search(cues, query):
-    from retrieval import Retriever
+    from videomind.retrieval import Retriever
     return Retriever(cues, mode="keyword").search(query)
 
 

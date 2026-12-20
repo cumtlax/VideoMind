@@ -7,13 +7,13 @@ from unittest.mock import patch
 
 from langchain_core.messages import AIMessage
 
-from agent import ask
-from evaluate import evaluate
-from memory import Memory
-from prepare import previews
-from retrieval import Retriever
-from runtime import MeteredModel, Usage, job_key
-from test_review import CUES, FILTER, GOOD, PASS, ROOT, TTL, scripted
+from videomind.agent import ask
+from videomind.evaluate import evaluate
+from videomind.memory import Memory
+from videomind.prepare import previews
+from videomind.retrieval import Retriever
+from videomind.runtime import MeteredModel, Usage, job_key
+from tests.test_review import CUES, FILTER, GOOD, PASS, ROOT, TTL, scripted
 
 
 class RuntimeTests(unittest.TestCase):
@@ -68,9 +68,9 @@ class RuntimeTests(unittest.TestCase):
                 raise ValueError("interrupted")
             return b"\xff\xd8mock\xff\xd9"
 
-        with patch("prepare.extract", side_effect=interrupted), self.assertRaises(ValueError):
+        with patch("videomind.prepare.extract", side_effect=interrupted), self.assertRaises(ValueError):
             previews(video, [0, 12], workers=2)
-        with patch("prepare.extract", return_value=b"\xff\xd8new\xff\xd9") as extract:
+        with patch("videomind.prepare.extract", return_value=b"\xff\xd8new\xff\xd9") as extract:
             self.assertEqual(previews(video, [0, 12]), 1)
             extract.assert_called_once_with(video, 12)
 

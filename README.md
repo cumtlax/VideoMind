@@ -1,145 +1,76 @@
-# VideoMind v7
+# VideoMind v8
 
-支持在线视频链接、本地视频和 SRT 的命令行问答。Python 3.12、LangChain、FFmpeg、yt-dlp 和本地 faster-whisper。请确保 ffmpeg 和 ffprobe 都在 PATH 中。
+通过视频链接、本地视频或字幕提问，返回带时间戳和原文依据的回答。
 
-## 只有视频链接时
+## 项目结构
 
-在项目根目录的 PowerShell 中使用虚拟环境。把示例地址替换为可访问的单条视频链接，包含 & 的链接也请保留引号。
-
-~~~powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-$videoUrl = "https://www.youtube.com/watch?v=视频ID"
-.\.venv\Scripts\python.exe main.py $videoUrl --prepare --trace
-.\.venv\Scripts\python.exe main.py $videoUrl --search "Redis"
-.\.venv\Scripts\python.exe main.py $videoUrl --session redis --trace
+~~~text
+VideoMind/
+├── agent/                  Python Agent 独立项目
+│   ├── src/videomind/       模型、工具、检索、记忆与媒体处理
+│   ├── tests/              自动化测试
+│   ├── pyproject.toml      包与命令行入口
+│   └── requirements.txt    Python 依赖
+├── frontend/               Vue 前端预留目录
+├── backend/                Spring Boot 业务后端预留目录
+├── examples/               小型演示视频与字幕
+├── evaluation/             检索标注用例与数据来源说明
+├── scripts/                评测命令入口
+├── docs/                   使用说明、架构与实测报告
+├── main.py                 兼容命令行入口
+├── requirements.txt        安装本地 Agent 包
+├── .videomind/             本地模型、视频、会话和缓存（不提交）
+└── .frames/                导出截图（不提交）
 ~~~
 
---prepare 只准备在线字幕和索引，--search 只检索。两者都不调用聊天模型。可直接运行最后一条命令边准备边进入问答。需要看画面时加 --vision，或用 --frame 95 单独保存第 95 秒附近的一张截图。
+目前实现 Python Agent，前后端目录仅用于后续开发。已有模型、视频和会话保持原路径，统一从仓库根目录运行命令。
 
-1. 优先使用 --srt 指定的本地字幕，否则通过 yt-dlp 查找人工或自动字幕。默认优先原语言，可用 --sub-lang zh 或 --sub-lang en 选择字幕。找不到可用字幕时获取音轨，用本地 Whisper 转录原语言，不执行翻译。部分网站只有音画合并文件，可能需要下载完整媒体。
-2. --vision 模式下，只有模型调用 get_frames 才按指定时间请求约两秒的媒体片段并抽帧。区间下载依赖网站支持，实际流量和定位精度取决于服务器与关键帧。在线模式不扫描整部视频。即使只需要画面，常规问答也需要字幕或可转录音轨。
-3. 字幕与按需截图保存在 .videomind/sources/ 下。YouTube 普通链接、短链接与 Shorts 按视频 ID 共用缓存，标准 B 站链接保留分 P。缓存命中后重复检索无需访问平台，内容改变时加 --refresh。YouTube 和标准 B 站链接的检索、回答引用会附上跳转地址，播放时间从视频开头计算。
-4. 仅支持 yt-dlp 能解析的单个非直播视频。YouTube 解析可能需要 JavaScript 运行时，检测到 Node.js 会自动启用，Deno 按 yt-dlp 默认配置使用。详见 [yt-dlp 官方 EJS 说明](https://github.com/yt-dlp/yt-dlp/wiki/EJS)。平台要求登录时，可显式传入 --cookies "D:\Private\cookies.txt"（Netscape 格式）。程序不会自行读取浏览器账号。Cookie 文件请放在仓库外。受限链接仍可能无法读取。
+## 开始使用
 
-在线视频问答使用与本地相同的 API_KEY、BASE_URL、MODEL。开启 --vision 需要聊天模型支持图片。输入链接只交给下载工具，聊天模型接收问题、历史上下文和提取的证据。
+需要 Python 3.12+、FFmpeg 和 ffprobe。第一次安装可使用项目虚拟环境。
 
-## 本机试用
-
-在项目根目录打开 PowerShell。安装依赖后，预处理、字幕搜索和单独抽帧可在本地运行，无需聊天密钥。
-
-```powershell
+~~~powershell
+cd D:\lax\agent\VideoMind
 py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-python main.py demo.mp4 --prepare --download-model
-python main.py demo.srt --search "空值缓存"
-python main.py demo.mp4 --frame 14
-python main.py demo.srt --ask "空值缓存多久？" --trace
-python main.py demo.mp4 --vision --trace
-```
-
-最后一条进入连续问答，可问“画面中锁的过期时间是多少？”，输入 /exit 退出。随附的 16 秒测试视频没有音轨，配套字幕第 3 秒提到空值缓存 60 秒，第 12 秒开始画面单独展示锁的 TTL 为 30 秒。可对照 .frames 中的截图核实。
-
-## v6 中断恢复、并发和用量
-
-~~~powershell
-python main.py demo.mp4 --prepare --workers 2
-python main.py demo.srt --session study --strategy deep --max-calls 10 --trace --ask "分别说明空值缓存时间和商品编号变化时的方案"
-python evaluate.py demo.srt eval/demo.json --repeat 5
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe main.py examples/demo.srt --search "空值缓存"
+.\.venv\Scripts\python.exe main.py examples/demo.mp4 --vision --trace
 ~~~
 
-**断点恢复**　深度模式在规划后、每个子任务结束后保存进度。中断时，用同一命名会话和问题重新执行即可。来源、会话、实际传入的历史、模型、网关、策略、视觉开关和检索模式需要一致。已完成的子任务复用原结果及剩余工具和图片额度，未完成的子任务从头开始。--refresh 跳过已有进度并重新规划。完整回答与断点清理在同一个 SQLite 事务中提交。/clear 同时清除本会话的断点。匿名会话退出后无法恢复。深度模式会额外保存子问题、检索词和已完成子答案。
+已经有虚拟环境时，跳过创建步骤，重新执行依赖安装即可更新本地包。你的 Windows 系统变量 API_KEY、BASE_URL、MODEL 可以直接使用，修改系统变量后需重新打开终端。
 
-**并发**　--workers 只控制 --prepare 的预览抽帧，范围 1 到 4，默认 2。每张图片先写临时文件，成功后替换目标。再次执行时复用有完整 JPEG 起止标记的文件。字幕、转写和向量化沿用阶段缓存，不支持从半段音频继续转写。
+示例字幕第 3 秒描述空值缓存 60 秒，视频第 12 秒开始显示锁的 TTL 为 30 秒。开启视觉后可问“画面中锁的过期时间是多少”。输入 /exit 退出，--trace 显示工具、检索和用量。
 
-**成本**　--max-calls 限制每次提问发起的模型请求次数，默认 22，原有各阶段上限仍生效。中断后再次执行会单独计数。--trace 显示本次用量和耗时。可用 --prices 1 2 传入每百万输入、输出 token 的单价（示例数值），当全部请求都返回用量时才估算费用。计价单位与传入单价相同，不区分缓存折扣等特殊计价规则。
-
-**本地评测**　[evaluate.py](evaluate.py) 输出 JSON，包括 Recall@5、MRR@5、负例返回空结果的比例和检索 P95。需要纯关键词时加 --mode keyword。样例与实测边界见 [评测记录](eval/README.md)。
-
-## 会话记忆与上下文压缩
-
-默认问答只在当前进程保留历史。用 --session 给会话取名，退出后在同一个工作目录打开同一份视频和字幕即可续聊。下列命令中，两条普通问题需要聊天接口，斜杠命令在本机处理。
+也可以运行 python -m videomind，参数与 main.py 相同。依赖安装后提供 videomind 命令。问答读取系统变量 API_KEY、BASE_URL、MODEL，真实请求可能计费，视觉问答需要模型支持图片。纯字幕搜索无需聊天密钥。
 
 ~~~powershell
-python main.py demo.srt --session redis --ask "/remember 我熟悉 Java，解释时请举一个简短例子"
-python main.py demo.srt --session redis --ask "空值缓存多久？"
-python main.py demo.srt --session redis --trace --ask "那商品编号一直变化呢？"
-python main.py demo.srt --session redis --ask "/history"
+.\.venv\Scripts\python.exe -m videomind "视频链接" --prepare --trace
+.\.venv\Scripts\python.exe -m videomind "视频链接" --session course --vision --trace
 ~~~
 
-省略 --ask 可进入连续问答。通过 /help 查看命令。
-
-| 命令 | 当前会话内的作用 |
-|---|---|
-| /history | 显示最近 10 轮完整问答 |
-| /remember 内容 | 保存或替换一条学习备注，最多 400 字 |
-| /memory | 查看学习备注 |
-| /forget | 删除备注，保留问答 |
-| /clear | 清除本会话的问答和备注 |
-| /exit | 退出交互 |
-
-[memory.py](memory.py) 用 Python 自带的 SQLite 保存命名会话。数据库位于运行目录下的 .videomind/dialogs.sqlite3，明文存储问答和备注，不存工具消息或图片。会话按名称、源文件绝对路径、大小、修改时间和解析后的字幕内容隔离。移动或更新文件会切换到新的记录范围。旧记录仍在本地数据库中。
-
-每次提问默认最多附带 3000 个历史字符，按备注、最近两轮、再往前 100 轮中最多三条相关摘录的顺序分配。较早回答从前 2000 字中按词项重合度抽取一句，移除此前程序追加的来源行，无需额外模型调用。按时间顺序发送选中的问答。--trace 显示历史字符用量。--history-chars 0 禁止附带历史，仍会记录新问答。此上限只约束历史文本，不包含本轮问题、工具结果、图片或提示词，也不等于模型 Token 数。
-
-历史只帮助理解指代和学习偏好。快速回答和深度执行仍需获取本轮证据，审查器只接收子问题、草稿和引用材料。自动路由依据当前问题，追问时可以指定 --strategy deep。
-
-## 任务规划、证据审查和纠错
-
-用演示视频检查 Agent 能否区分字幕里的空值缓存时间和屏幕里的锁过期时间。需要支持工具调用和图片输入的聊天模型。
+没有配套字幕的本地视频会自动尝试转写。首次使用 Whisper 模型需要联网下载。语义检索模型需显式使用 --download-model 安装，缺少模型时 auto 可使用关键词检索。
 
 ~~~powershell
-python main.py demo.mp4 --vision --strategy deep --trace --ask "分别说明空值缓存多久、画面中的锁多久过期，并标出依据。"
+.\.venv\Scripts\python.exe main.py examples/demo.mp4 --prepare --download-model --trace
+.\.venv\Scripts\python.exe main.py "D:\课程\Redis.mp4" --session redis --strategy deep --vision --trace
+.\.venv\Scripts\python.exe main.py "视频链接" --prepare --download-model --trace
 ~~~
 
-| --strategy | 行为 |
-|---|---|
-| auto（默认） | 根据“分别”“比较”“总结”等词或多问号选择深度模式，其余走快速模式。路由规则见 review.py 的 needs_plan。 |
-| fast | 沿用工具循环和引用校验，每问最多 6 次模型请求。 |
-| deep | 同一个模型分阶段规划、执行和审查，适合多项问题或需要核查的回答。 |
+YouTube 等平台可能要求登录。可用 --cookies 指定自己导出的 Netscape 格式 Cookie 文件。当前网络环境的公开 YouTube 链接曾触发登录验证，不能保证所有链接都能直接获取。前后端目前是预留目录，运行项目使用上述命令行即可。
 
-1. [规划器](review.py) 将问题拆成 1 到 3 项，分别提供检索词和是否需要画面的标记。计划无法解析时用原问题作为单项任务。
-2. [执行器](agent.py) 为每项单独检索，按需调用工具。快速和深度模式都会核对引用编号、字幕原文和中文时长单位（毫秒、秒、分钟、小时），允许等价换算。多个不同时长要拆成独立的 claims，每个字幕结论的 subject 必须在回答和对应时长的原文中出现。明确询问画面时需开启 --vision 并引用本轮截图。图片中的数字依赖视觉模型判断。
-3. 审查时模型在独立上下文中读取子问题、草稿和引用的字幕或截图。若有问题，程序使用审查建议的关键词补查一次。格式或引文出错时按子问题补查。再次失败则标记无法确认，保留其他已通过的答案。--trace 显示计划、工具调用、审查反馈和补查词。
+## 验证与评测
 
-深度模式每问最多 1 次规划，每项最多 5 次执行模型请求和 2 次审查，合计最多 22 次模型请求。各项共用 8 次模型发起的工具调用和 4 次抽帧额度。自动预检索和补查为本地操作。审查时会再次发送引用的截图，可能增加费用。审查仍可能误判，计划也可能遗漏问题。长视频总结仅基于检索到的片段。
+~~~powershell
+.\.venv\Scripts\python.exe -m unittest discover -s agent/tests -t agent -v
+.\.venv\Scripts\python.exe scripts/evaluate.py examples/demo.srt evaluation/demo.json
+~~~
 
-## 长字幕检索
+## 文档
 
-第一次用 --download-model 从 [Hugging Face](https://huggingface.co/Xenova/bge-small-zh-v1.5) 下载约 24 MB 的量化 BGE 中文模型和分词器。文件校验通过后保存在当前目录的 .videomind/models/ 下。已有文件可直接复用，字幕和查询在本机编码。问答仍需配置聊天模型。
+- [完整使用说明](docs/usage.md)
+- [目录与调用关系](docs/architecture.md)
+- [真实长视频修复复测](docs/reports/fixes5787.md)
+- [数据来源与检索基线](evaluation/README.md)
+- [Python 项目说明](agent/README.md)
 
-默认 auto 模式在模型可用时启用混合检索，未安装时自动使用 BM25。仅需关键词检索可以跳过模型下载。用下面两条命令对照同一个问题，--trace 会打印各路召回和最终排序的原始字幕编号。
-
-```powershell
-python main.py demo.srt --search "空值缓存多久" --retrieval keyword --trace
-python main.py demo.srt --search "空值缓存多久" --retrieval hybrid --trace
-```
-
-检索过程见 [retrieval.py](retrieval.py)。BM25 按中文双字词、英文和数字匹配。语义检索将长字幕按 240 字符切分，重叠 32 字符，同时为间隔不超过 3 秒的相邻字幕构建跨句窗口。BGE 余弦相似度达到 0.5 的候选映射回原始字幕。这个阈值是经验值，仍可能漏检或误匹配。两路各取前 20 名，用倒数排名融合（RRF）返回最多 5 段。Agent 和命令行共用检索器，引用时间取自 SRT。
-
-[embedding.py](embedding.py) 按分块文本和模型版本缓存向量到 .videomind/index/。连续提问复用同一份内存索引。改动字幕文字会重新编码，仅调整时间且分块内容不变时可复用向量。--refresh 可强制重建。使用 NumPy 全量计算相似度，适合单个视频。
-
-超过 1000 字符的字幕按命中词或向量块截取连续原文，沿用原字幕时间范围。同一轮看到同一段的不同摘录时，后续编号追加 -2、-3 等后缀。引用只对已展示的摘录生效。为防止复用旧校验逻辑下生成的答案，本次修复前未完成的深度问答需要重新开始，已保存的聊天记录不受影响。
-
-## 自己的课程
-
-直接传入 UTF-8 SRT 或视频路径。视频依次使用 --srt 指定的文件、同名 .srt、首条可转换的内嵌字幕，最后用 FFmpeg 提取第一条音轨并在本地转写。外部字幕格式错误时提示修正。没有字幕和音轨时仍可用 --frame 手动截图。--search 按关键词重合度返回最多五段。
-
-首次转写需要联网下载模型，默认 tiny，可用 --asr-model base 或 small 切换。也可将完整的对应 faster-whisper 模型目录放到 .videomind/models/tiny 等路径。CPU 使用 int8 推理。长视频会临时生成完整 WAV 并加载波形，需预留磁盘和内存。自动字幕可能听错，关键数字请回看原视频。
-
---prepare 生成字幕、场景时间索引和最多 12 张预览图。--vision 将最多 32 个候选时间提供给模型，按需提取最多 4 张原图。扫描每秒采样两次，比对 64×36 的 RGB 缩略图。连续静态画面合并，小幅变化间隔 30 秒后才保留，短暂画面或细小代码改动可能漏掉。可用 --frame 精确指定秒数复查。
-
-缓存保存在运行目录下的 .videomind/，按视频绝对路径、大小、修改时间区分。转写缓存还区分模型。--refresh 强制重新处理本次需要的阶段。缓存、预览和本地模型已加入 Git 忽略列表。
-
-```powershell
-python main.py "D:\课程\Redis.mp4" --prepare
-python main.py "D:\课程\Redis.mp4" --vision --trace
-```
-
-问答读取系统变量 API_KEY、BASE_URL、MODEL，需要兼容 OpenAI Chat Completions 且支持工具调用的服务。在线请求可能计费，会发送问题、预算内的历史问答和学习备注，以及工具取得的字幕。开启 --vision 后允许发送按需提取的 JPEG，模型还需支持图片输入。--trace 显示工具名、参数和文本结果。
-
-## 读代码
-
-从 main.py 进入 agent.py 的 ask。模型选择 search_video 搜索、get_transcript 读取附近原文或 get_frames 查看指定秒数。media.py 负责字幕与 FFmpeg。程序检查引用编号和字幕引文，并从本地补入时间。画面时间为请求的采样位置。引用匹配无法证明回答推理正确。
-
-运行 python -m unittest -v 检查检索、时间边界、无效引用、工具循环和逐项纠错。测试使用模拟聊天回复和真实 FFmpeg，已安装本地 BGE 时也会测试语义检索。
+技术栈由 Python、LangChain、FFmpeg、yt-dlp、faster-whisper、ONNX Runtime、NumPy 和 SQLite 组成。语义检索按字幕语言选择本地 BGE 或 E5，详细边界与成本见使用说明。

@@ -7,8 +7,8 @@ import sqlite3
 
 from langchain_core.messages import AIMessage, HumanMessage
 
-from retrieval import terms
-from online import OnlineVideo
+from videomind.retrieval import terms
+from videomind.online import OnlineVideo
 
 
 def media_key(source, cues):
