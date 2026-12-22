@@ -1,4 +1,4 @@
-# VideoMind v10
+# VideoMind v11
 
 VideoMind 是一个用 Python 和 LangChain 开发的命令行视频学习助手。输入本地视频、在线视频链接或 SRT 字幕，就可以围绕同一段内容连续提问、查看原文和时间点，或生成能在浏览器里操作的教学演示。
 
@@ -150,6 +150,30 @@ $env:MODEL = '替换为模型标识'
 
 下一次运行相同命令并使用相同字幕，即可继续该会话。只想预先准备字幕和索引，可以将问答参数换为 `--prepare`。本地视频在预处理时还会扫描场景并生成预览图。
 
+### 按章节学习长视频
+
+在提问处输入以下命令。首次生成章节标题和摘要需要调用聊天模型。想先看一章时，直接输入 `/chapter 2` 即可。
+
+~~~text
+/chapters
+/chapter 2
+/evidence
+/state
+~~~
+
+也可以在 PowerShell 中直接运行。第一条只预览分章时间，第二条生成带摘要的目录，第三条查看第二章及原始引文。
+
+~~~powershell
+$videoUrl = "https://www.bilibili.com/video/BV1bP411c7oJ/"
+.\.venv\Scripts\python.exe main.py $videoUrl --prepare
+.\.venv\Scripts\python.exe main.py $videoUrl --chapters --trace
+.\.venv\Scripts\python.exe main.py $videoUrl --chapter 2 --evidence
+~~~
+
+分章综合考虑字幕用词变化、停顿、句末标点和转场语，实际位置可能与老师的章节安排不同。每章完成校验后单独保存。遇到中断或请求额度不足，重新运行相同命令即可复用已完成的章节。如果用了 `--refresh`，续跑时请去掉它。
+
+章节缓存位于 `.videomind/chapters/`，可跨会话复用。命中缓存时，直接查看已有目录或单章无需请求聊天模型。用自然语言提问时仍由 Agent 选择工具，全片概括还需要合并各章要点。详见[分章实测](docs/reports/chapters-v11.md)。
+
 ### 生成可以操作的 HTML 演示
 
 在问答中可以自然表达需求，也可以输入 `/demo`。这些请求交给模型选择工具。
@@ -192,9 +216,10 @@ flowchart TD
     Agent --> Read["搜索字幕或读取时间段"]
     Index --> Read
     Agent --> Frame["按需抽帧"]
-    Agent --> Summary["全片概括"]
+    Agent --> Summary["全片概括或按章阅读"]
     Agent --> Demo["生成交互演示"]
-    Cues --> Summary
+    Cues --> Chapters["本地分章与章节摘要缓存"]
+    Chapters --> Summary
     Cues --> Demo
     Read --> Result["工具结果"]
     Frame --> Result
@@ -228,7 +253,7 @@ flowchart TD
 | `search_video(query)` | “老师什么时候讲去重？” | 最多 5 段相关字幕 |
 | `get_transcript(start, end)` | “第 7 到第 8 分钟讲了什么？” | 最多 120 秒、30 段字幕，参数单位为秒 |
 | `get_frames(timestamps)` | “屏幕上的 TTL 是多少？” | 指定时间的截图，仅有视频并开启视觉时提供 |
-| `summarize_video(request)` | “用一段话概括整节课” | 按时间顺序处理全片字幕，输出短摘要和关键时间点 |
+| `summarize_video(request, chapter=0, outline=False)` | “概括第 2 章”或“列出章节目录” | 全片短摘要、单章解读或章节目录 |
 | `create_demo(request)` | “把这个算法做成动画” | 本地 HTML 文件路径 |
 
 以“动态演示这个算法”为例，模型可以先调用 `summarize_video` 确定主题，再调用 `create_demo`。假设摘要编号为 `R1`，演示编号为 `R2`，模型可以只选择 `R2` 交付。程序根据编号取回实际路径。用户同时要求概括和演示时，可以交付两份结果。实际调用顺序由模型决定，用 `--trace` 可以查看。
@@ -256,11 +281,13 @@ flowchart TD
 | 交互命令 | 作用 |
 | --- | --- |
 | `/history` | 查看最近 10 轮问答 |
-| `/state` | 查看最近交付的全片概括、演示名称、文件位置，以及内置算法的数组和目标值 |
+| `/state` | 查看最近查看的章节、全片概括、演示名称、文件位置及算法参数 |
+| `/chapters` | 生成或读取全部章节标题、时间范围和摘要 |
+| `/chapter N` | 查看第 N 章，从 1 起，支持继续追问 |
 | `/remember 内容` | 保存一条最多 400 字的学习备注，再次设置会覆盖原备注 |
 | `/memory` | 查看当前备注 |
 | `/forget` | 删除备注，保留历史 |
-| `/evidence` | 查看本次运行最近一次概括的原始字幕、时间和可用链接 |
+| `/evidence` | 查看最近一次概括或章节摘要的原始字幕、时间和可用链接 |
 | `/clear` | 清除当前会话的历史、备注、任务进度及当前概括证据 |
 | `/exit` | 退出程序 |
 
@@ -283,7 +310,7 @@ flowchart TD
 
 `--history-chars` 默认给历史分配 3000 个字符，设为 0 可关闭历史和学习状态注入。`--context-tokens` 默认将每次模型请求的输入预算设为 16000 tokens，包含系统指令、问题、历史、工具定义、工具结果和图片估算。请按模型窗口为输出另留空间。`--trace` 显示估算和压缩情况。首次使用 tiktoken 可能联网下载分词表，无法读取时按 UTF-8 字节数保守估算。
 
-全片概括以约 6500 字符为起点，按输入预算和剩余调用次数调整批次大小。阶段要点过长时分层合并，原始引文留在本地校验。中文概述正文最多 250 个字符，附最多 3 个关键时间点。
+多章视频先生成各章要点，再按本轮问题分层合并。长章节可按输入预算继续拆批。单章视频的普通全片概括沿用直接分批流程。原始引文在本地校验。中文全片概述正文最多 250 个字符，附最多 3 个关键时间点。
 
 ## 源码阅读路线
 
@@ -296,6 +323,7 @@ flowchart TD
 | 检索排序、向量编码和索引缓存 | [retrieval.py](agent/src/videomind/retrieval.py) · [embedding.py](agent/src/videomind/embedding.py) |
 | 任务规划、答案审查、用量统计 | [review.py](agent/src/videomind/review.py) · [evidence.py](agent/src/videomind/evidence.py) · [runtime.py](agent/src/videomind/runtime.py) |
 | 会话历史、断点与上下文预算 | [memory.py](agent/src/videomind/memory.py) · [context.py](agent/src/videomind/context.py) |
+| 自动分章、章节摘要缓存与恢复 | [chapters.py](agent/src/videomind/chapters.py) |
 | 全片概括和教学演示 | [overview.py](agent/src/videomind/overview.py) · [demo.py](agent/src/videomind/demo.py) · [HTML、CSS 和 JavaScript 模板](agent/src/videomind/templates/) |
 | 检索评测和自动化测试 | [evaluate.py](agent/src/videomind/evaluate.py) · [测试目录](agent/tests/) |
 

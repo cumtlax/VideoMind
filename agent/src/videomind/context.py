@@ -100,7 +100,7 @@ def fit(messages, limit, schema=0):
         match = re.fullmatch(r"vm-[qa]-(\d+)", msg.id or "")
         if match:
             pairs.setdefault(int(match[1]), []).append(i)
-        elif msg.id in ("vm-note", "vm-summary", "vm-demo"):
+        elif msg.id in ("vm-note", "vm-summary", "vm-demo", "vm-chapter"):
             background.append(i)
     rounds = [i for i, msg in enumerate(rows) if isinstance(msg, AIMessage) and msg.tool_calls]
     for n in sorted(pairs, reverse=True):

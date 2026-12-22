@@ -7,7 +7,7 @@ from videomind.context import DEFAULT_LIMIT, ContextBudget, schema_cost
 
 
 def job_key(question, history, strategy, vision, retrieval, context_tokens=DEFAULT_LIMIT):
-    fields = ["agent-context-v3", context_tokens, question, [(m.type, m.content) for m in history], strategy, vision,
+    fields = ["agent-context-v4", context_tokens, question, [(m.type, m.content) for m in history], strategy, vision,
               retrieval, os.getenv("BASE_URL"), os.getenv("MODEL")]
     return sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
 
@@ -31,11 +31,19 @@ class Usage:
 
 
 class MeteredModel:
-    def __init__(self, model, usage, context=None, schema=0):
-        self.model = model
+    def __init__(self, model, usage, context=None, schema=0, *, lazy=False):
+        self._model = model
+        self.lazy = lazy
         self.usage = usage
         self.context = context or ContextBudget()
         self.schema = schema
+
+    @property
+    def model(self):
+        if self.lazy:
+            self._model = self._model()
+            self.lazy = False
+        return self._model
 
     def bind_tools(self, tools):
         return MeteredModel(self.model.bind_tools(tools), self.usage, self.context, schema_cost(tools))
@@ -49,8 +57,9 @@ class MeteredModel:
         if u.calls >= u.limit:
             raise ValueError("达到本次模型请求上限，可提高 --max-calls 后重试")
         messages, estimated = self.context.prepare(messages, self.schema)
+        model = self.model
         u.calls += 1
-        reply = self.model.invoke(messages)
+        reply = model.invoke(messages)
         counts = reply.usage_metadata or {}
         self.context.observe(estimated, counts.get("input_tokens") or 0)
         if "input_tokens" in counts and "output_tokens" in counts:

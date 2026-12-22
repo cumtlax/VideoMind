@@ -14,11 +14,25 @@ from videomind.prepare import cache_dir, previews, scene_times, subtitles
 from videomind.online import OnlineVideo, canonical_url
 from videomind.demo import generate_demo, topic
 from videomind.context import DEFAULT_LIMIT, ContextBudget
+from videomind.chapters import ChapterBook
 
 
 def demo_command(question):
     """仅识别显式命令，演示意图由 Agent 的工具选择处理。"""
     return question.strip().split(maxsplit=1)[0].lower() == "/demo" if question.strip() else False
+
+
+def chapter_number(text):
+    parts = text.split()
+    if parts == ["/chapters"]:
+        return None
+    if len(parts) == 2 and parts[0] == "/chapter" and parts[1].isdecimal():
+        return int(parts[1])
+    raise ValueError("用 /chapters 查看目录，或用 /chapter 2 查看第二章。")
+
+
+def chapter_command(text):
+    return bool(text and text.strip() and text.split()[0] in ("/chapter", "/chapters"))
 
 
 def clean_input(value):
@@ -88,12 +102,18 @@ def main():
     parser.add_argument("--asr-model", choices=["tiny", "base", "small"], default="tiny")
     parser.add_argument("--refresh", action="store_true", help="重新生成本次使用的缓存")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--chapters", action="store_true", help="生成或读取带时间的章节目录和摘要")
+    mode.add_argument("--chapter", type=int, metavar="N", help="只生成或读取第 N 章，从 1 开始")
     mode.add_argument("--demo", metavar="主题", help="生成离线 HTML 演示，可直接指定三数之和、两数之和、二分查找")
     mode.add_argument("--prepare", action="store_true", help="本地生成字幕和场景索引，导出最多12张预览")
     mode.add_argument("--search", help="仅在本机搜索字幕")
     mode.add_argument("--frame", type=float, help="仅在本机提取指定秒数的截图")
     mode.add_argument("--ask", help="在线单次提问，省略则连续提问")
     args = parser.parse_args()
+    if args.chapters:
+        args.ask = "/chapters"
+    if args.chapter is not None:
+        args.ask = f"/chapter {args.chapter}"
     if args.max_calls < 1:
         parser.error("--max-calls 必须为正整数")
     if args.context_tokens < 2048:
@@ -143,14 +163,15 @@ def main():
         cues, subtitle = read_srt(args.source), args.source
     if args.prepare or args.trace:
         print(f"字幕 {subtitle} · {len(cues)} 段")
-    if args.ask is not None and args.ask.strip().startswith("/") and not demo_command(args.ask):
+    chapter_only = chapter_command(args.ask)
+    if args.ask is not None and args.ask.strip().startswith("/") and not demo_command(args.ask) and not chapter_only:
         from videomind.memory import Memory
         with closing(Memory(args.source, cues, args.session)) as memory:
             print(memory.command(args.ask))
         return
     if args.download_model:
         ensure_model(download=True, multilingual=mostly_english(cues))
-    index = Retriever(cues, args.retrieval, args.refresh, args.trace or args.prepare)
+    index = None if chapter_only else Retriever(cues, args.retrieval, args.refresh, args.trace or args.prepare)
     scenes = []
     if video and not remote and (args.prepare or (args.vision and args.search is None)):
         try:
@@ -158,6 +179,9 @@ def main():
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             print(f"场景索引不可用，保留字幕和手动抽帧。{exc}", file=sys.stderr)
     if args.prepare:
+        print("本地预估章节（按字幕时间）")
+        for chapter in ChapterBook(cues).chapters:
+            print(chapter.label)
         if scenes:
             folder = cache_dir(video)
             print(f"候选画面 {len(scenes)} 个，预览目录 {folder}")
@@ -176,6 +200,7 @@ def main():
         if guided:
             print("\n资料已准备好，可以开始提问。输入 /exit 退出。")
             print("输入 /demo 根据视频生成交互课，或输入 /demo 三数之和 练习算法。")
+            print("输入 /chapters 生成章节目录，或输入 /chapter 2 单独查看第二章。")
             if not args.vision:
                 print("当前使用字幕问答。查看画面可在下次启动时加 --vision。")
         chat(args, video, cues, scenes, index, memory)
@@ -188,29 +213,51 @@ def chat(args, video, cues, scenes, index, memory):
 
     model = None
     context = ContextBudget(args.context_tokens, args.trace)
+    link = video.link if isinstance(video, OnlineVideo) else None
+    book = ChapterBook(cues, link=link, trace=args.trace, refresh=args.refresh)
+
+    def get_model():
+        nonlocal model
+        if model is None:
+            model = model_from_env()
+        return model
+
     while True:
         question = (args.ask if args.ask is not None else input("提问（/help 帮助，/exit 退出）> ")).strip()
         if not question or question == "/exit":
             return
-        if question.startswith("/") and not demo_command(question):
+        chapter_request = chapter_command(question)
+        if question.startswith("/") and not demo_command(question) and not chapter_request:
             print(memory.command(question))
             if args.ask is not None:
                 return
             continue
-        if model is None:
-            model = model_from_env()
-        history = memory.context(question, args.history_chars, index.encoder)
-        if args.trace:
-            print(f"历史上下文 · {sum(len(m.content) for m in history)}/{args.history_chars} 字符")
         usage = Usage(args.max_calls)
         started = perf_counter()
-        job = job_key(question, history, args.strategy, args.vision, index.backend, args.context_tokens)
         try:
-            answer = ask(MeteredModel(model, usage, context),
+            if chapter_request:
+                number = chapter_number(question)
+                overview = book.outline(MeteredModel(get_model, usage, context, lazy=True), number)
+                if number is not None:
+                    memory.remember_chapter(book.focus(number, overview.title))
+                memory.last_evidence = overview.evidence
+                print(overview.brief)
+                if args.evidence:
+                    print(overview.evidence)
+                elif args.ask is None:
+                    print("输入 /evidence 查看本次章节依据。")
+                if args.ask is not None:
+                    return
+                continue
+            history = memory.context(question, args.history_chars, index.encoder)
+            if args.trace:
+                print(f"历史上下文 · {sum(len(m.content) for m in history)}/{args.history_chars} 字符")
+            job = job_key(question, history, args.strategy, args.vision, index.backend, args.context_tokens)
+            answer = ask(MeteredModel(get_model(), usage, context),
                          cues, question, video if args.vision else None,
                          history, args.trace, scenes, index=index, strategy=args.strategy,
                          memory=memory, job=job, refresh=args.refresh,
-                         link=video.link if isinstance(video, OnlineVideo) else None)
+                         link=link, book=book)
         except APIError as exc:
             message = f"模型请求失败 {type(exc).__name__}，检查服务地址、鉴权、工具和图片支持。"
             if args.ask is not None:

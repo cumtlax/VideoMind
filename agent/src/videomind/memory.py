@@ -100,6 +100,12 @@ class Memory:
         rows = self.db.execute("SELECT field,data FROM study WHERE media=? AND session=?", self.scope)
         return {k: json.loads(data) for k, data in rows}
 
+    def remember_chapter(self, chapter):
+        """显式查看章节时只更新定位信息，避免把整段字幕写入问答历史。"""
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO study VALUES(?,?,?,?)",
+                            (*self.scope, "chapter", json.dumps(chapter, ensure_ascii=False)))
+
     def note(self):
         row = self.db.execute("SELECT note FROM notes WHERE media=? AND session=?", self.scope).fetchone()
         return row[0] if row else ""
@@ -121,6 +127,8 @@ class Memory:
         if op == "/state":
             state = self.study()
             lines = []
+            if chapter := state.get("chapter"):
+                lines.append(f"最近查看　第 {chapter['number']} 章  {chapter['title']}")
             if "summary" in state:
                 lines.append("最近概括　" + state["summary"])
             if demo := state.get("demo"):
@@ -149,7 +157,7 @@ class Memory:
                     self.db.execute("DELETE FROM turns WHERE media=? AND session=?", self.scope)
                     return "已清除本会话的问答、学习状态、断点和备注"
             return "已清除学习备注"
-        return "可用命令：/demo [主题] 生成交互演示，/state 查看学习状态，/evidence 查看最近一次概述的原始依据，/history /memory /remember 内容 /forget /clear /exit"
+        return "可用命令：/chapters 章节目录，/chapter N 单章摘要，/demo [主题] 生成交互演示，/state 查看学习状态，/evidence 查看最近一次概述或章节的原始依据，/history /memory /remember 内容 /forget /clear /exit"
 
     def semantic(self, encoder, question, older):
         """复用字幕编码器。向量只在本次会话中缓存，避免把问答写入公共字幕索引。"""
@@ -178,6 +186,11 @@ class Memory:
             messages.append(HumanMessage(content=content, id="vm-note"))
             budget -= len(content)
         state = self.study()
+        if chapter := state.get("chapter"):
+            content = "最近查看的章节（时间单位为秒，仅供定位，回答需重新取证）" + json.dumps(chapter, ensure_ascii=False)
+            if len(content) <= budget:
+                messages.append(HumanMessage(content=content, id="vm-chapter"))
+                budget -= len(content)
         if demo := state.get("demo"):
             fields = {k: v for k, v in demo.items() if k != "file"}
             content = "上次交付的演示（仅供追问）" + json.dumps(fields, ensure_ascii=False)
