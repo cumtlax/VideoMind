@@ -1,76 +1,345 @@
-# VideoMind v8
+# VideoMind v9
 
-通过视频链接、本地视频或字幕提问，返回带时间戳和原文依据的回答。
+VideoMind 是一个用 Python 和 LangChain 开发的命令行视频学习助手。输入本地视频、在线视频链接或 SRT 字幕，就可以围绕同一段内容连续提问、查看原文和时间点，或生成能在浏览器里操作的教学演示。
 
-## 项目结构
+例如，看完一节双指针算法课，可以先问“这节课的主线是什么”，再问“为什么和偏大时能排除右端点”，最后输入“用数组 [2,3,4,6,8] 演示两数之和，目标值为 9”。这三次请求分别需要理解全片、查找局部证据和生成交互页面。
 
-~~~text
-VideoMind/
-├── agent/                  Python Agent 独立项目
-│   ├── src/videomind/       模型、工具、检索、记忆与媒体处理
-│   ├── tests/              自动化测试
-│   ├── pyproject.toml      包与命令行入口
-│   └── requirements.txt    Python 依赖
-├── frontend/               Vue 前端预留目录
-├── backend/                Spring Boot 业务后端预留目录
-├── examples/               小型演示视频与字幕
-├── evaluation/             检索标注用例与数据来源说明
-├── scripts/                评测命令入口
-├── docs/                   使用说明、架构与实测报告
-├── main.py                 兼容命令行入口
-├── requirements.txt        安装本地 Agent 包
-├── .videomind/             本地模型、视频、会话和缓存（不提交）
-└── .frames/                导出截图（不提交）
+**当前可运行的是 Python Agent。** `frontend/` 和 `backend/` 分别为 Vue 和 Spring Boot 预留。启动时只需要运行 Python 入口。
+
+[快速启动](#快速启动) · [首次安装](#首次安装) · [跟着示例学习](#跟着示例学习) · [项目架构](#项目架构) · [记忆与上下文](#记忆与上下文) · [常见问题](#常见问题)
+
+## 快速启动
+
+以下命令使用 Windows PowerShell。已经安装依赖并配置好模型的用户，直接运行下面两行。首次使用请先看[首次安装](#首次安装)。
+
+~~~powershell
+cd D:\lax\agent\VideoMind
+.\.venv\Scripts\python.exe main.py
 ~~~
 
-目前实现 Python Agent，前后端目录仅用于后续开发。已有模型、视频和会话保持原路径，统一从仓库根目录运行命令。
+如果仓库放在其他目录，请替换第一行路径。所有命令都从仓库根目录运行，方便复用同一份模型、索引和会话。
 
-## 开始使用
+| 菜单选项 | 接下来输入的内容 | 示例 |
+| --- | --- | --- |
+| `1` 本地原始视频文件 | 视频文件路径，可带引号 | `examples\demo.mp4` |
+| `2` 在线视频链接 | 单条视频的 HTTP(S) 地址 | `https://www.bilibili.com/video/BV1bP411c7oJ/` |
 
-需要 Python 3.12+、FFmpeg 和 ffprobe。第一次安装可使用项目虚拟环境。
+等到终端显示“资料已准备好”，再输入问题。第一次处理长视频可能需要下载模型、转写音频和建立索引。输入 `/help` 查看命令，输入 `/exit` 退出。
+
+想观察 Agent 的工具选择、检索结果和模型请求次数，可以这样启动。
+
+~~~powershell
+.\.venv\Scripts\python.exe main.py --trace
+~~~
+
+## 首次安装
+
+### 1. 准备运行环境
+
+安装 Python 3.12 或更高版本，以及包含 FFmpeg 和 ffprobe 的工具包。确保终端能找到这两个媒体命令。下面以 Python 3.12 为例。
+
+~~~powershell
+py -3.12 --version
+ffmpeg -version
+ffprobe -version
+~~~
+
+如果使用其他 Python 版本，请把后续 `py -3.12` 换成对应的解释器命令。
+
+### 2. 创建虚拟环境并安装依赖
 
 ~~~powershell
 cd D:\lax\agent\VideoMind
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe main.py examples/demo.srt --search "空值缓存"
+.\.venv\Scripts\python.exe main.py --help
+~~~
+
+已有 `.venv` 时可跳过创建步骤。根目录的 [requirements.txt](requirements.txt) 以可编辑方式安装 [agent](agent/pyproject.toml)，实际依赖列在 [agent/requirements.txt](agent/requirements.txt)。看到命令行选项列表就说明程序入口可以加载。
+
+### 3. 先做一次离线验证
+
+~~~powershell
+.\.venv\Scripts\python.exe main.py examples/demo.srt --retrieval keyword --search "空值缓存"
+~~~
+
+这条命令直接搜索示例字幕，无需聊天密钥或向量模型。第一条结果应为以下内容。
+
+~~~text
+[S0002 00:00:03.000–00:00:07.000] 针对缓存穿透，本例将空值缓存 60 秒。
+~~~
+
+### 4. 配置聊天模型
+
+问答使用兼容 OpenAI Chat Completions 且支持工具调用的模型。开启画面分析时，模型还需支持图片输入。
+
+| Windows 环境变量 | 填写内容 |
+| --- | --- |
+| `API_KEY` | 模型服务提供的密钥 |
+| `BASE_URL` | 服务商提供的 API 基础地址 |
+| `MODEL` | 服务商支持的模型标识 |
+
+已设置系统变量时，重新打开 PowerShell 即可。下面的检查只输出变量是否有值。
+
+~~~powershell
+foreach ($name in 'API_KEY', 'BASE_URL', 'MODEL') {
+    $configured = -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))
+    Write-Output "$name = $configured"
+}
+~~~
+
+如果尚未配置，可以在当前 PowerShell 窗口临时设置。请把地址和模型名替换为服务商提供的值。
+
+~~~powershell
+$env:API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host '输入 API Key' -AsSecureString)).Password
+$env:BASE_URL = '替换为 API 基础地址'
+$env:MODEL = '替换为模型标识'
+~~~
+
+运行一次真实问答，检查鉴权和工具调用是否可用。
+
+~~~powershell
+.\.venv\Scripts\python.exe main.py examples/demo.srt --ask "示例中的空值缓存多久？" --trace
+~~~
+
+预期答案是 **60 秒**，依据位于第 3 至 7 秒。真实请求可能计费。模型服务会收到问题、选中的历史和相关字幕，概括时可能分批收到全片字幕，开启视觉后还可能收到截图。
+
+## 跟着示例学习
+
+### 区分字幕和画面中的信息
+
+仓库自带 [Redis 演示视频](examples/demo.mp4) 和[同名字幕](examples/demo.srt)。下面的命令会直接打开视频并进入连续问答。
+
+~~~powershell
 .\.venv\Scripts\python.exe main.py examples/demo.mp4 --vision --trace
 ~~~
 
-已经有虚拟环境时，跳过创建步骤，重新执行依赖安装即可更新本地包。你的 Windows 系统变量 API_KEY、BASE_URL、MODEL 可以直接使用，修改系统变量后需重新打开终端。
+在提问处逐行输入下面的内容。
 
-示例字幕第 3 秒描述空值缓存 60 秒，视频第 12 秒开始显示锁的 TTL 为 30 秒。开启视觉后可问“画面中锁的过期时间是多少”。输入 /exit 退出，--trace 显示工具、检索和用量。
-
-也可以运行 python -m videomind，参数与 main.py 相同。依赖安装后提供 videomind 命令。问答读取系统变量 API_KEY、BASE_URL、MODEL，真实请求可能计费，视觉问答需要模型支持图片。纯字幕搜索无需聊天密钥。
-
-~~~powershell
-.\.venv\Scripts\python.exe -m videomind "视频链接" --prepare --trace
-.\.venv\Scripts\python.exe -m videomind "视频链接" --session course --vision --trace
+~~~text
+概括视频内容
+/evidence
+空值缓存设置了多久？
+如果商品编号一直变化，老师建议怎么办？
+画面中锁的过期时间是多少？
+/exit
 ~~~
 
-没有配套字幕的本地视频会自动尝试转写。首次使用 Whisper 模型需要联网下载。语义检索模型需显式使用 --download-model 安装，缺少模型时 auto 可使用关键词检索。
+字幕中空值缓存的时长是 **60 秒**。第 12 秒起，画面里的锁过期时间是 **30 秒**。这两个数字对应不同对象。最后一问需要抽帧，单独传入 SRT 无法查看画面。也可用以下命令单独导出第 14 秒的截图核对。
 
 ~~~powershell
-.\.venv\Scripts\python.exe main.py examples/demo.mp4 --prepare --download-model --trace
-.\.venv\Scripts\python.exe main.py "D:\课程\Redis.mp4" --session redis --strategy deep --vision --trace
-.\.venv\Scripts\python.exe main.py "视频链接" --prepare --download-model --trace
+.\.venv\Scripts\python.exe main.py examples/demo.mp4 --frame 14
 ~~~
 
-YouTube 等平台可能要求登录。可用 --cookies 指定自己导出的 Netscape 格式 Cookie 文件。当前网络环境的公开 YouTube 链接曾触发登录验证，不能保证所有链接都能直接获取。前后端目前是预留目录，运行项目使用上述命令行即可。
+### 学习在线视频并保留进度
 
-## 验证与评测
+~~~powershell
+.\.venv\Scripts\python.exe main.py "https://www.bilibili.com/video/BV1bP411c7oJ/" --session algorithm --trace
+~~~
+
+进入问答后，可以按下面的顺序学习。
+
+~~~text
+/remember 我熟悉 Java，请先解释思路，再讲实现。
+这节课主要解决什么问题？
+老师为什么先讲两数之和？
+动态演示这个算法
+/history
+/exit
+~~~
+
+下一次运行相同命令并使用相同字幕，即可继续该会话。只想预先准备字幕和索引，可以将问答参数换为 `--prepare`。本地视频在预处理时还会扫描场景并生成预览图。
+
+### 生成可以操作的 HTML 演示
+
+在问答中可以自然表达需求，也可以输入 `/demo`。这些请求交给模型选择工具。
+
+~~~text
+概括视频内容，并生成三数之和的动态演示
+/demo 两数之和 [2,3,4,6,8] 目标值为9
+/demo 缓存穿透的处理过程
+~~~
+
+程序会输出 `outputs/demos/` 下的 HTML 文件路径。用浏览器打开后，可以播放、暂停、单步查看和回答练习题。算法页面还可以修改数组和目标值。
+
+内置算法包括**两数之和、三数之和、二分查找**。演示会先排序，指针和下标对应排序后的数组，两数及三数之和按数值去重。其他主题可以根据字幕生成 3 到 7 步的互动课程。演示示例可与视频原例不同。
+
+只想练习内置算法时，以下命令无需视频、聊天密钥或模型请求。
+
+~~~powershell
+.\.venv\Scripts\python.exe main.py --demo "两数之和 [2,3,4,6,8] 目标值为9"
+.\.venv\Scripts\python.exe main.py --demo "三数之和"
+.\.venv\Scripts\python.exe main.py --demo "二分查找 [1,3,5,7,9] 目标值为7"
+~~~
+
+## 项目架构
+
+VideoMind 在一个 Python 进程中完成媒体准备、检索、工具调用和回答校验。LangChain 提供聊天模型接口、消息类型和工具定义。项目自己的 [agent.py](agent/src/videomind/agent.py) 控制每轮执行、调用额度和证据校验。
+
+~~~mermaid
+flowchart TD
+    CLI["main.py → cli.py"] --> Local["本地视频或 SRT"]
+    CLI --> Online["在线视频链接"]
+    Local --> Prep["读取字幕或本地转写"]
+    Online --> Fetch["yt-dlp 获取字幕或媒体"]
+    Fetch --> Prep
+    Prep --> Cues["带编号和起止时间的字幕"]
+    Cues --> Index["BM25 与可选向量检索"]
+    CLI --> Q["用户问题"]
+    Q --> Agent["Agent 工具循环"]
+    Mem["SQLite 历史、备注、断点"] <--> Agent
+    Agent <--> LLM["聊天模型选择工具"]
+    Agent --> Read["搜索字幕或读取时间段"]
+    Index --> Read
+    Agent --> Frame["按需抽帧"]
+    Agent --> Summary["全片概括"]
+    Agent --> Demo["生成交互演示"]
+    Cues --> Summary
+    Cues --> Demo
+    Read --> Result["工具结果"]
+    Frame --> Result
+    Summary --> Result
+    Demo --> Result
+    Result --> Agent
+    Agent --> Verify["核对引用或工具结果编号"]
+    Verify --> Out["带依据的回答、摘要或 HTML 路径"]
+~~~
+
+### 视频如何变成可检索的资料
+
+1. **获取字幕。** 本地视频优先使用 `--srt` 或同名字幕，再尝试缓存、内嵌字幕和本地语音转写。在线链接优先使用指定字幕或缓存，再尝试平台字幕、部分网页的独立字幕和音轨转写。没有独立音轨时可能下载完整媒体。
+2. **统一时间轴。** [media.py](agent/src/videomind/media.py) 将字幕解析成带编号、开始时间、结束时间和原文的记录。例如 `S0002` 就对应前面示例中的第 3 至 7 秒。
+3. **建立索引。** [retrieval.py](agent/src/videomind/retrieval.py) 用 BM25 匹配关键词。启用语义检索后，还会为单段和相邻字幕创建向量，用 RRF 合并两份排名，再映射回原始字幕编号。
+4. **按需获取画面。** 开启 `--vision` 后，模型可以指定时间点。FFmpeg 提取截图，在线来源会尝试获取相关视频片段。模型用图片核对字幕没有说明的内容。
+
+默认 `--retrieval auto` 在语义模型不可用时可退回关键词检索。`keyword` 只用关键词，`hybrid` 要求混合检索可用。首次安装语义模型时需要联网，中文等非英语为主的字幕默认下载 BGE，英语为主的字幕下载多语言 E5。
+
+~~~powershell
+.\.venv\Scripts\python.exe main.py examples/demo.srt --prepare --download-model --trace
+.\.venv\Scripts\python.exe main.py examples/demo.srt --retrieval hybrid --search "缓存穿透"
+~~~
+
+### Agent 如何决定下一步
+
+[cli.py](agent/src/videomind/cli.py) 读取问题和历史，调用 `ask()`。`execute()` 通过 LangChain 的 `@tool` 和 `bind_tools()` 向模型提供下列工具。模型返回工具名和参数，Python 执行工具，再通过 `ToolMessage` 把结果交回模型。
+
+| 工具 | 适合的请求 | 返回内容 |
+| --- | --- | --- |
+| `search_video(query)` | “老师什么时候讲去重？” | 最多 5 段相关字幕 |
+| `get_transcript(start, end)` | “第 7 到第 8 分钟讲了什么？” | 最多 120 秒、30 段字幕，参数单位为秒 |
+| `get_frames(timestamps)` | “屏幕上的 TTL 是多少？” | 指定时间的截图，仅有视频并开启视觉时提供 |
+| `summarize_video(request)` | “用一段话概括整节课” | 按时间顺序处理全片字幕，输出短摘要和关键时间点 |
+| `create_demo(request)` | “把这个算法做成动画” | 本地 HTML 文件路径 |
+
+以“动态演示这个算法”为例，模型可以先调用 `summarize_video` 确定主题，再调用 `create_demo`。假设摘要编号为 `R1`，演示编号为 `R2`，模型可以只选择 `R2` 交付。程序根据编号取回实际路径。用户同时要求概括和演示时，可以交付两份结果。实际调用顺序由模型决定，用 `--trace` 可以查看。
+
+普通问答使用 `S` 编号引用字幕、`F` 编号引用截图。程序会检查编号、引文和部分时长信息。引用通过校验仍可能存在理解偏差，关键细节可以按时间回看。
+
+### 快速问答与深度问答
+
+| 策略 | 执行方式 |
+| --- | --- |
+| `--strategy auto` | 默认按问题形式选择快速或深度流程，例如比较、分别解释等问题可能进入深度流程 |
+| `--strategy fast` | 直接进入工具循环，适合单个问题 |
+| `--strategy deep` | 先拆分为 1 到 3 个子任务，预检索后逐项执行，对普通证据回答进行独立审查，必要时定向补查 |
+
+~~~powershell
+.\.venv\Scripts\python.exe main.py examples/demo.srt --strategy deep --trace --ask "分别说明空值缓存时间和商品编号变化时的处理方案"
+~~~
+
+一轮提问默认最多 22 次模型请求，`--max-calls` 可设置为 1 到 22。各子任务共享 8 次模型发起的工具调用和 4 次抽帧额度。工具内部的概括、演示编排也可能请求模型，因此工具调用次数和模型请求次数通常不同。
+
+## 记忆与上下文
+
+[Memory](agent/src/videomind/memory.py) 使用 SQLite 保存对话。默认会话只在进程内有效。使用 `--session 名称` 后，数据保存在 `.videomind/dialogs.sqlite3`，按视频、字幕内容和会话名隔离。深度模式还会记录任务进度，使用相同会话、问题、历史和配置重试时可恢复已完成的子任务。
+
+| 交互命令 | 作用 |
+| --- | --- |
+| `/history` | 查看最近 10 轮问答 |
+| `/state` | 查看最近交付的全片概括、演示名称、文件位置，以及内置算法的数组和目标值 |
+| `/remember 内容` | 保存一条最多 400 字的学习备注，再次设置会覆盖原备注 |
+| `/memory` | 查看当前备注 |
+| `/forget` | 删除备注，保留历史 |
+| `/evidence` | 查看本次运行最近一次概括的原始字幕、时间和可用链接 |
+| `/clear` | 清除当前会话的历史、备注、任务进度及当前概括证据 |
+| `/exit` | 退出程序 |
+
+用下面的命令体验连续修改演示。示例字幕提供会话来源，算法由用户指定。
+
+~~~powershell
+.\.venv\Scripts\python.exe main.py examples/demo.srt --session practice --context-tokens 16000 --trace
+~~~
+
+~~~text
+/demo 两数之和 [1,3,5,8,11] 目标值为9
+只把目标改成 12，其他不变
+只换成数组 [2,4,8,9]，继续演示
+/state
+~~~
+
+最后一次演示应显示数组 [2,4,8,9] 和目标值 12。每次修改生成新文件。命名会话允许退出后重新执行同一启动命令继续练习。程序记录的是交付时的参数，在浏览器里临时修改的值不会回传。切换算法后使用新算法的参数。模型若误解追问，可以明确指定算法、数组和目标值。
+
+**保存过的内容和模型本轮能看到的内容有区别。** 程序优先加入学习备注、演示参数和概括，再保留最近两轮并补充早期相关问答，总计最多 5 轮。有本地向量模型时，早期问答按关键词和语义联合检索。历史中的原始引用行和生成文件的本机路径会被移除，回答视频事实时仍需获取本轮证据。
+
+`--history-chars` 默认给历史分配 3000 个字符，设为 0 可关闭历史和学习状态注入。`--context-tokens` 默认将每次模型请求的输入预算设为 16000 tokens，包含系统指令、问题、历史、工具定义、工具结果和图片估算。请按模型窗口为输出另留空间。`--trace` 显示估算和压缩情况。首次使用 tiktoken 可能联网下载分词表，无法读取时按 UTF-8 字节数保守估算。
+
+全片概括每批最多约 6500 字符，小预算下会进一步切分。长视频先分段提炼，再汇总并校验引用。中文概述正文最多 250 个字符，附最多 3 个关键时间点。
+
+## 源码阅读路线
+
+建议从 [main.py](main.py) 进入 [cli.py](agent/src/videomind/cli.py)，先看 `main()` 如何准备视频，再看 `chat()` 如何接收连续提问，最后进入 [agent.py](agent/src/videomind/agent.py) 的 `ask()` 和 `execute()`。
+
+| 关注点 | 源码位置 |
+| --- | --- |
+| 在线链接、平台字幕、媒体片段 | [online.py](agent/src/videomind/online.py) |
+| 本地转写、场景扫描、字幕解析与截图 | [prepare.py](agent/src/videomind/prepare.py) · [media.py](agent/src/videomind/media.py) |
+| 检索排序、向量编码和索引缓存 | [retrieval.py](agent/src/videomind/retrieval.py) · [embedding.py](agent/src/videomind/embedding.py) |
+| 任务规划、答案审查、用量统计 | [review.py](agent/src/videomind/review.py) · [runtime.py](agent/src/videomind/runtime.py) |
+| 会话历史、断点与上下文预算 | [memory.py](agent/src/videomind/memory.py) · [context.py](agent/src/videomind/context.py) |
+| 全片概括和教学演示 | [overview.py](agent/src/videomind/overview.py) · [demo.py](agent/src/videomind/demo.py) · [HTML、CSS 和 JavaScript 模板](agent/src/videomind/templates/) |
+| 检索评测和自动化测试 | [evaluate.py](agent/src/videomind/evaluate.py) · [测试目录](agent/tests/) |
+
+## 常见问题
+
+**在线链接要求登录、返回 403 或 429 怎么办？**
+
+先确认自己能在浏览器访问该视频。遇到限流可稍后再试。需要登录的平台可使用自己有权访问的 Netscape 格式 Cookie 文件，或直接指定已有的 UTF-8 SRT。平台限制可能导致字幕、音频或画面获取失败。Cookie 文件保存在仓库外。
+
+~~~powershell
+.\.venv\Scripts\python.exe main.py --cookies "D:\Private\cookies.txt"
+.\.venv\Scripts\python.exe main.py "https://www.bilibili.com/video/BV1bP411c7oJ/" --srt "D:\课程\双指针.srt"
+~~~
+
+**为什么首次处理很慢，字幕还出现错别字或繁体？**
+
+没有可用字幕时，程序会调用本地 faster-whisper 转写，默认使用 `tiny`，首次需要下载模型。可以指定原始语音语言和更大的模型重新处理。中文概括使用 OpenCC 转简体，原始证据保留转写结果。准确性要求高时优先使用校对过的字幕。
+
+~~~powershell
+.\.venv\Scripts\python.exe main.py "D:\课程\Redis.mp4" --asr-lang zh --asr-model small --refresh
+~~~
+
+**为什么能问字幕，却看不到画面？**
+
+请提供视频文件或可读取的视频链接，以 `--vision` 启动，并确认模型支持图片。`--vision` 表示允许查看画面。生成交互演示无需开启这个选项。
+
+**长视频概括提示调用额度不足怎么办？**
+
+如果此前调低了 `--max-calls`，可以恢复为 22。若按默认上限仍无法覆盖全部批次，可分章节处理，或先针对具体知识点提问。用 `--trace` 查看各批次和已用额度。
+
+**生成的文件放在哪里？**
+
+运行目录下的 `.videomind/` 保存模型、索引、媒体缓存和命名会话，`.frames/` 保存手动导出的截图，`outputs/demos/` 保存可离线打开的 HTML。不要把密钥、Cookie 或私有视频提交到 Git。
+
+## 测试与评测
+
+在仓库根目录运行以下命令。JavaScript 算法测试需要 Node.js。最后一条命令使用关键词模式评测检索，无需聊天模型。
 
 ~~~powershell
 .\.venv\Scripts\python.exe -m unittest discover -s agent/tests -t agent -v
-.\.venv\Scripts\python.exe scripts/evaluate.py examples/demo.srt evaluation/demo.json
+node --test agent/tests/algorithm.test.js
+.\.venv\Scripts\python.exe scripts/evaluate.py examples/demo.srt evaluation/demo.json --mode keyword
 ~~~
 
-## 文档
+评测报告中的 `recall@5` 衡量前五条结果覆盖了多少标注时间区间，`mrr@5` 反映首个命中结果的排名，`p95_ms` 表示检索耗时的第 95 百分位，单位为毫秒。示例集用于验证流程，更多数据见[评测说明](evaluation/README.md)和[真实长视频复测报告](docs/reports/fixes5787.md)。
 
-- [完整使用说明](docs/usage.md)
-- [目录与调用关系](docs/architecture.md)
-- [真实长视频修复复测](docs/reports/fixes5787.md)
-- [数据来源与检索基线](evaluation/README.md)
-- [Python 项目说明](agent/README.md)
-
-技术栈由 Python、LangChain、FFmpeg、yt-dlp、faster-whisper、ONNX Runtime、NumPy 和 SQLite 组成。语义检索按字幕语言选择本地 BGE 或 E5，详细边界与成本见使用说明。
+更多细节可查阅[完整使用说明](docs/usage.md)、[目录与调用关系](docs/architecture.md)和 [Python 包说明](agent/README.md)。

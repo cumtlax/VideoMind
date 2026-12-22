@@ -11,17 +11,65 @@ from videomind.media import extract, read_srt
 from videomind.retrieval import Retriever, mostly_english
 from videomind.embedding import ensure_model
 from videomind.prepare import cache_dir, previews, scene_times, subtitles
-from videomind.online import OnlineVideo
+from videomind.online import OnlineVideo, canonical_url
+from videomind.demo import generate_demo, topic
+from videomind.context import DEFAULT_LIMIT, ContextBudget
+
+
+def demo_command(question):
+    """仅识别显式命令，演示意图由 Agent 的工具选择处理。"""
+    return question.strip().split(maxsplit=1)[0].lower() == "/demo" if question.strip() else False
+
+
+def clean_input(value):
+    """接受粘贴的带引号路径，并去掉 Windows 复制路径时可能夹带的方向标记。"""
+    value = value.strip().strip("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+    if len(value) >= 2 and (value[0], value[-1]) in (('"', '"'), ("'", "'"), ("“", "”")):
+        value = value[1:-1]
+    return value.strip()
+
+
+def choose_source():
+    print("\n欢迎使用 VideoMind")
+    print("1. 本地原始视频文件")
+    print("2. 在线视频链接")
+    print("输入 /exit 随时退出")
+    while True:
+        choice = input("请选择 [1/2] > ").strip()
+        if choice == "/exit":
+            return None
+        if choice not in ("1", "2"):
+            print("请输入 1 或 2。")
+            continue
+        break
+    while True:
+        source = clean_input(input("请输入本地视频文件路径 > " if choice == "1" else "请粘贴视频链接 > "))
+        if source == "/exit":
+            return None
+        if choice == "1":
+            path = Path(source).expanduser()
+            if source and path.is_file():
+                return str(path)
+            print("找不到该文件，请输入完整文件路径（含文件名）。")
+        else:
+            try:
+                normalized = canonical_url(source)
+                if normalized != source:
+                    print(f"已识别单视频链接：{normalized}")
+                return normalized
+            except ValueError as exc:
+                print(f"链接无效。{exc}")
 
 
 def main():
     parser = argparse.ArgumentParser(description="VideoMind · 在线和本地视频问答")
-    parser.add_argument("source", help="HTTP(S) 单视频链接、本地视频或 UTF-8 SRT")
+    parser.add_argument("source", nargs="?", help="视频链接、本地视频或 SRT，省略时进入选择菜单")
     parser.add_argument("--sub-lang", default="auto", help="平台字幕语言，如 zh 或 en")
     parser.add_argument("--cookies", type=Path, help="可选的本地 Netscape 格式 Cookie 文件")
     parser.add_argument("--srt", type=Path, help="另行指定字幕，默认与视频同名")
     parser.add_argument("--vision", action="store_true", help="允许将截图发给支持图片的模型")
     parser.add_argument("--trace", action="store_true", help="显示工具调用与结果")
+    parser.add_argument("--evidence", action="store_true", help="概述时展开完整原始字幕依据和链接")
     parser.add_argument("--session", help="指定本地会话名以保存和恢复问答，默认仅在进程内保留")
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=2, help="预览抽帧并发数")
     parser.add_argument("--max-calls", type=int, choices=range(1, 23), default=22,
@@ -29,6 +77,8 @@ def main():
     parser.add_argument("--prices", type=float, nargs=2, metavar=("INPUT", "OUTPUT"),
                         help="每百万输入、输出 token 单价，用于估算费用")
     parser.add_argument("--history-chars", type=int, default=3000, help="发送给模型的历史字符上限（0 禁用）")
+    parser.add_argument("--context-tokens", type=int, default=DEFAULT_LIMIT,
+                        help=f"每次模型请求的估算输入 token 上限（默认 {DEFAULT_LIMIT}，不含输出）")
     parser.add_argument("--strategy", choices=["auto", "fast", "deep"], default="auto",
                         help="自动判断、快速问答或规划后逐项核验")
     parser.add_argument("--retrieval", choices=["auto", "keyword", "hybrid"], default="auto",
@@ -38,16 +88,31 @@ def main():
     parser.add_argument("--asr-model", choices=["tiny", "base", "small"], default="tiny")
     parser.add_argument("--refresh", action="store_true", help="重新生成本次使用的缓存")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--demo", metavar="主题", help="生成离线 HTML 演示，可直接指定三数之和、两数之和、二分查找")
     mode.add_argument("--prepare", action="store_true", help="本地生成字幕和场景索引，导出最多12张预览")
     mode.add_argument("--search", help="仅在本机搜索字幕")
     mode.add_argument("--frame", type=float, help="仅在本机提取指定秒数的截图")
     mode.add_argument("--ask", help="在线单次提问，省略则连续提问")
     args = parser.parse_args()
+    if args.demo is not None:
+        if args.source is None and topic(args.demo):
+            print(generate_demo(args.demo))
+            return
+        args.ask = "/demo " + args.demo.strip()
     if args.prices and not all(math.isfinite(x) and x >= 0 for x in args.prices):
         parser.error("单价必须是非负有限数值")
     started = perf_counter()
     if not 0 <= args.history_chars <= 12000:
         parser.error("--history-chars 范围为 0 到 12000")
+    if args.context_tokens < 1024:
+        parser.error("--context-tokens 至少为 1024")
+    guided = args.source is None
+    if guided:
+        args.source = choose_source()
+        if args.source is None:
+            print("已退出 VideoMind。")
+            return
+        print("正在准备视频资料，首次转写或建索引可能需要一些时间…")
     remote = args.source.lower().startswith(("https://", "http://"))
     if remote:
         if args.cookies and not args.cookies.is_file():
@@ -76,7 +141,7 @@ def main():
         cues, subtitle = read_srt(args.source), args.source
     if args.prepare or args.trace:
         print(f"字幕 {subtitle} · {len(cues)} 段")
-    if args.ask is not None and args.ask.strip().startswith("/"):
+    if args.ask is not None and args.ask.strip().startswith("/") and not demo_command(args.ask):
         from videomind.memory import Memory
         with closing(Memory(args.source, cues, args.session)) as memory:
             print(memory.command(args.ask))
@@ -106,6 +171,11 @@ def main():
 
     from videomind.memory import Memory
     with closing(Memory(args.source, cues, args.session)) as memory:
+        if guided:
+            print("\n资料已准备好，可以开始提问。输入 /exit 退出。")
+            print("输入 /demo 根据视频生成交互课，或输入 /demo 三数之和 练习算法。")
+            if not args.vision:
+                print("当前使用字幕问答。查看画面可在下次启动时加 --vision。")
         chat(args, video, cues, scenes, index, memory)
 
 
@@ -115,36 +185,52 @@ def chat(args, video, cues, scenes, index, memory):
     from videomind.runtime import MeteredModel, Usage, job_key
 
     model = None
+    context = ContextBudget(args.context_tokens, args.trace)
     while True:
         question = (args.ask if args.ask is not None else input("提问（/help 帮助，/exit 退出）> ")).strip()
         if not question or question == "/exit":
             return
-        if question.startswith("/"):
+        if question.startswith("/") and not demo_command(question):
             print(memory.command(question))
             if args.ask is not None:
                 return
             continue
         if model is None:
             model = model_from_env()
-        history = memory.context(question, args.history_chars)
+        history = memory.context(question, args.history_chars, index.encoder)
         if args.trace:
             print(f"历史上下文 · {sum(len(m.content) for m in history)}/{args.history_chars} 字符")
         usage = Usage(args.max_calls)
         started = perf_counter()
-        job = job_key(question, history, args.strategy, args.vision, index.backend)
+        job = job_key(question, history, args.strategy, args.vision, index.backend, args.context_tokens)
         try:
-            answer = ask(MeteredModel(model, usage), cues, question, video if args.vision else None,
+            answer = ask(MeteredModel(model, usage, context),
+                         cues, question, video if args.vision else None,
                          history, args.trace, scenes, index=index, strategy=args.strategy,
                          memory=memory, job=job, refresh=args.refresh,
                          link=video.link if isinstance(video, OnlineVideo) else None)
         except APIError as exc:
-            raise ValueError(f"模型请求失败 {type(exc).__name__}，检查服务地址、鉴权、工具和图片支持。") from None
+            message = f"模型请求失败 {type(exc).__name__}，检查服务地址、鉴权、工具和图片支持。"
+            if args.ask is not None:
+                raise ValueError(message) from None
+            print(message)
+            continue
+        except ValueError as exc:
+            if args.ask is not None:
+                raise
+            print(f"本次回答未完成。{exc}\n可以重新提问，或输入 /exit 退出。")
+            continue
         finally:
             if args.trace or args.prices:
                 print(f"{usage.summary(args.prices)}，耗时 {perf_counter()-started:.3f} 秒",
                       file=sys.stderr)
         memory.save(question, answer, job)
+        has_evidence = bool(memory.answer_evidence)
         print(answer)
+        if args.evidence and has_evidence:
+            print(memory.answer_evidence)
+        elif has_evidence and args.ask is None:
+            print("输入 /evidence 查看本次概述的原始字幕和链接。")
         if args.ask is not None:
             return
 

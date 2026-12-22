@@ -3,8 +3,19 @@ from dataclasses import dataclass
 import json
 import re
 from decimal import Decimal
+from functools import lru_cache
 
 from langchain_core.messages import HumanMessage, SystemMessage
+from opencc import OpenCC
+
+
+@lru_cache(maxsize=1)
+def _converter():
+    return OpenCC("t2s")
+
+
+def simplified(text):
+    return _converter().convert(text) if not text.isascii() else text
 
 
 PLAN = """把用户的最后一个问题拆成 1 到 3 个可独立核实的子问题，覆盖所有要求。
@@ -77,7 +88,7 @@ FACTORS = {"毫秒": 1, "秒": 1000, "分钟": 60000, "小时": 3600000}
 
 
 def values(text):
-    return {Decimal(n)*FACTORS[u] for n, u in TIME.findall(text)}
+    return {Decimal(n)*FACTORS[u] for n, u in TIME.findall(simplified(text))}
 
 
 def check_bindings(claims):
@@ -88,10 +99,11 @@ def check_bindings(claims):
         return
     for claim in timed:
         subject = claim.get("subject")
-        if (not isinstance(subject, str) or not subject.strip() or subject not in claim["answer"]
-                or not re.search(r"[A-Za-z\u4e00-\u9fff]", subject) or subject in FACTORS):
+        if (not isinstance(subject, str) or not subject.strip()
+                or simplified(subject) not in simplified(claim["answer"])
+                or not re.search(r"[A-Za-z\u4e00-\u9fff]", subject) or simplified(subject) in FACTORS):
             raise ValueError("不同时长的每个 claim 都需要 subject，且对象名应出现在回答中")
-        if not any(subject in s["quote"] and values(s["quote"]) == values(claim["answer"])
+        if not any(simplified(subject) in simplified(s["quote"]) and values(s["quote"]) == values(claim["answer"])
                    for s in claim["sources"]):
             raise ValueError("对象和时长必须出现在同一条对应引文中")
 

@@ -46,6 +46,25 @@ class OnlineTests(unittest.TestCase):
         self.assertIsNone(choose_track(info, "de"))
         self.assertIn("--cookies", download_error("Sign in to confirm you're not a bot"))
 
+    def test_douyin_modal_identity_and_extractor(self):
+        from yt_dlp.extractor.tiktok import DouyinIE
+
+        target = "https://www.douyin.com/video/7721007001358742948"
+        variants = [target, "https://www.douyin.com/jingxuan?modal_id=7721007001358742948",
+                    "https://www.douyin.com/?recommend=1&modal_id=7721007001358742948"]
+        for url in variants:
+            self.assertEqual(canonical_url(url), target)
+            self.assertEqual(OnlineVideo(url).folder, OnlineVideo(target).folder)
+            self.assertTrue(DouyinIE.suitable(canonical_url(url)))
+        with self.assertRaisesRegex(ValueError, "单条视频"):
+            canonical_url("https://www.douyin.com/jingxuan")
+        self.assertEqual(canonical_url("https://v.douyin.com/short/"), "https://v.douyin.com/short/")
+
+    def test_platform_errors_are_not_confused(self):
+        self.assertIn("HTTP 429", download_error("HTTP Error 429: Too Many Requests"))
+        self.assertNotIn("429", download_error("unavailable video 77214291234"))
+        self.assertIn("--cookies", download_error("Fresh cookies (not necessarily logged in) are needed"))
+
     def test_search_and_ask_links(self):
         with patch.object(OnlineVideo, "run", side_effect=AssertionError), \
                 patch.object(sys, "argv", ["main.py", SHORT, "--srt", str(ROOT / "demo.srt"),

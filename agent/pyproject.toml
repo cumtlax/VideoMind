@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "videomind-agent"
-version = "0.8.0"
+version = "0.9.0"
 description = "VideoMind video question answering core"
 requires-python = ">=3.12"
 dynamic = ["dependencies"]
@@ -14,6 +14,9 @@ videomind = "videomind.cli:run"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+videomind = ["templates/*.html", "templates/*.js", "templates/*.css"]
 
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements.txt"]}

@@ -4,11 +4,18 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import sys
 
 from langchain_core.messages import AIMessage, HumanMessage
 
-from videomind.retrieval import terms
+from videomind.retrieval import fuse, terms
 from videomind.online import OnlineVideo
+
+
+def for_model(answer):
+    """保留回答正文。历史证据和本机演示路径只在本地展示。"""
+    answer = re.sub(r"(?m)^\[(?:S|F)\d+(?:-\d+)?\].*$", "", answer)
+    return re.sub(r"(?m)^.*[\\/]outputs[\\/]demos[\\/][^\r\n]+\.html$", "（本地演示文件）", answer).strip()
 
 
 def media_key(source, cues):
@@ -34,6 +41,10 @@ def excerpt(answer, keys):
 
 class Memory:
     def __init__(self, source, cues, session=None):
+        self.last_evidence = ""
+        self.answer_evidence = ""
+        self.updates = {}
+        self.vectors = {}
         path = ":memory:"
         if session is not None:
             if not session.strip() or len(session) > 64:
@@ -53,6 +64,10 @@ class Memory:
             CREATE TABLE IF NOT EXISTS pending (
                 media TEXT, session TEXT, job TEXT, state TEXT,
                 PRIMARY KEY(media,session,job)
+            );
+            CREATE TABLE IF NOT EXISTS study (
+                media TEXT, session TEXT, field TEXT, data TEXT,
+                PRIMARY KEY(media, session, field)
             );
         """)
 
@@ -76,6 +91,14 @@ class Memory:
                                 (*self.scope, job))
             self.db.execute("INSERT INTO turns(media,session,question,answer) VALUES(?,?,?,?)",
                             (*self.scope, question, answer))
+            self.db.executemany("INSERT OR REPLACE INTO study VALUES(?,?,?,?)",
+                                [(*self.scope, k, json.dumps(v, ensure_ascii=False))
+                                 for k, v in self.updates.items()])
+        self.updates.clear()
+
+    def study(self):
+        rows = self.db.execute("SELECT field,data FROM study WHERE media=? AND session=?", self.scope)
+        return {k: json.loads(data) for k, data in rows}
 
     def note(self):
         row = self.db.execute("SELECT note FROM notes WHERE media=? AND session=?", self.scope).fetchone()
@@ -91,8 +114,22 @@ class Memory:
         value = value.strip()
         if op == "/history":
             return "\n\n".join(f"问：{q}\n答：{a}" for q, a in reversed(self.rows(10))) or "暂无历史问答"
+        if op == "/evidence":
+            return self.last_evidence or "当前进程还没有概述证据，请先提问“概括视频内容”。"
         if op == "/memory":
             return self.note() or "暂无学习备注"
+        if op == "/state":
+            state = self.study()
+            lines = []
+            if "summary" in state:
+                lines.append("最近概括　" + state["summary"])
+            if demo := state.get("demo"):
+                lines.append("最近演示　" + demo["title"])
+                if "values" in demo:
+                    lines.append(f"数组 {demo['values']}　目标值 {demo['goal']}")
+                path = Path("outputs/demos") / demo["file"]
+                lines.append(str(path.resolve()) + ("" if path.is_file() else "（文件已移走）"))
+            return "\n".join(lines) or "暂无学习状态"
         if op == "/remember":
             if not 1 <= len(value) <= 400:
                 return "用法：/remember 学习备注（最多 400 字，覆盖原备注）"
@@ -103,13 +140,33 @@ class Memory:
             with self.db:
                 self.db.execute("DELETE FROM notes WHERE media=? AND session=?", self.scope)
                 if op == "/clear":
+                    self.last_evidence = ""
+                    self.answer_evidence = ""
+                    self.updates.clear()
+                    self.vectors.clear()
+                    self.db.execute("DELETE FROM study WHERE media=? AND session=?", self.scope)
                     self.db.execute("DELETE FROM pending WHERE media=? AND session=?", self.scope)
                     self.db.execute("DELETE FROM turns WHERE media=? AND session=?", self.scope)
-                    return "已清除本会话的问答和备注"
+                    return "已清除本会话的问答、学习状态、断点和备注"
             return "已清除学习备注"
-        return "可用命令：/history /memory /remember 内容 /forget /clear /exit"
+        return "可用命令：/demo [主题] 生成交互演示，/state 查看学习状态，/evidence 查看最近一次概述的原始依据，/history /memory /remember 内容 /forget /clear /exit"
 
-    def context(self, question, budget=3000):
+    def semantic(self, encoder, question, older):
+        """复用字幕编码器。向量只在本次会话中缓存，避免把问答写入公共字幕索引。"""
+        if encoder is None or not older:
+            return []
+        prefix = "query: " if encoder.multilingual else "为这个句子生成表示以用于检索相关文章："
+        passage = "passage: " if encoder.multilingual else ""
+        texts = {i: passage + q[:160] + "\n" + a[:300] for i, q, a in older}
+        missing = list(dict.fromkeys(s for s in texts.values() if s not in self.vectors))
+        vectors = encoder.encode([prefix + question[:400], *missing])
+        self.vectors.update(zip(missing, vectors[1:]))
+        self.vectors = {s: self.vectors[s] for s in texts.values()}
+        scores = {i: float(vectors[0] @ self.vectors[s]) for i, s in texts.items()}
+        threshold = 0.84 if encoder.multilingual else 0.5
+        return [i for i in sorted(scores, key=scores.get, reverse=True) if scores[i] >= threshold]
+
+    def context(self, question, budget=3000, encoder=None):
         """新近问答优先，再按当前问题选取较早的相关摘录，保持原始顺序。"""
         if budget <= 0:
             return []
@@ -118,32 +175,44 @@ class Memory:
         messages = []
         if note:
             content = clip("学习备注（仅供理解偏好，不作视频证据）：" + note, budget)
-            messages.append(HumanMessage(content=content))
+            messages.append(HumanMessage(content=content, id="vm-note"))
             budget -= len(content)
+        state = self.study()
+        if demo := state.get("demo"):
+            fields = {k: v for k, v in demo.items() if k != "file"}
+            content = "上次交付的演示（仅供追问）" + json.dumps(fields, ensure_ascii=False)
+            if len(content) <= budget:
+                messages.append(HumanMessage(content=content, id="vm-demo"))
+                budget -= len(content)
+        summary = state.get("summary")
+        if summary and not any(summary in a for _, a in rows[:2]):
+            content = "之前的全片概括（仅作背景）" + summary
+            if len(content) <= budget:
+                messages.append(HumanMessage(content=content, id="vm-summary"))
+                budget -= len(content)
         keys = set(terms(question))
-        candidates = []
-        for i, (q, a) in enumerate(rows):
-            # 展示时由 render 追加的原文、来源编号不进入新一轮上下文。
-            a = re.sub(r"(?m)^\[(?:S|F)\d+(?:-\d+)?\].*$", "", a).strip()
-            if i >= 2:
-                a = excerpt(a[:2000], keys)
-            score = len(keys.intersection(terms(q + " " + a)))
-            if i < 2 or score:
-                candidates.append((i, score, q, a))
+        rows = [(q, for_model(a)) for q, a in rows]
+        older = [(i, q, a) for i, (q, a) in enumerate(rows) if i >= 2]
+        scores = {i: len(keys.intersection(terms(q + " " + a[:2000]))) for i, q, a in older}
+        lexical = [i for i in sorted(scores, key=scores.get, reverse=True) if scores[i]]
+        try:
+            semantic = self.semantic(encoder, question, older) if budget >= 100 else []
+        except (ValueError, RuntimeError, OSError) as exc:
+            print(f"历史语义检索不可用（{type(exc).__name__}），保留关键词匹配。", file=sys.stderr)
+            semantic = []
+        candidates = list(range(min(2, len(rows)))) + fuse(lexical, semantic)
         chosen = []
-
-        def priority(row):
-            i, score, _, _ = row
-            return (0, i) if i < 2 else (1, -score)
-
-        for i, _, q, a in sorted(candidates, key=priority):
+        for i in candidates:
             if budget < 100 or len(chosen) >= 5:
                 break
+            q, a = rows[i]
+            if i >= 2 and scores[i]:
+                a = excerpt(a[:2000], keys)
             size = min(budget, 900 if i < 2 else 250)
             prompt = clip(q, size // 2)
             reply = clip(a or "无正文", size - len(prompt))
             chosen.append((i, prompt, reply))
             budget -= len(prompt) + len(reply)
-        for _, q, a in sorted(chosen, reverse=True):
-            messages.extend([HumanMessage(content=q), AIMessage(content=a)])
+        for i, q, a in sorted(chosen, reverse=True):
+            messages.extend([HumanMessage(content=q, id=f"vm-q-{i}"), AIMessage(content=a, id=f"vm-a-{i}")])
         return messages

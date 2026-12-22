@@ -1,5 +1,6 @@
 langchain-core==1.9.5
 langchain-openai==1.8.11
+tiktoken>=0.7,<1
 openai==3.73.0
 httpx2==2.18.1
 faster-whisper==1.2.1
@@ -7,3 +8,4 @@ numpy>=2,<3
 onnxruntime==1.32.0
 tokenizers==0.23.3
 yt-dlp[default]>=2026.12.12
+opencc-python-reimplemented==0.1.7

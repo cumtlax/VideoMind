@@ -86,6 +86,11 @@ def canonical_url(url):
     host = parts.hostname.removeprefix("www.")
     path = parts.path.strip("/").split("/")
     query = parse_qs(parts.query)
+    if host == "douyin.com":
+        key = path[1] if len(path) == 2 and path[0] == "video" else query.get("modal_id", [""])[0]
+        if re.fullmatch(r"\d+", key):
+            return f"https://www.douyin.com/video/{key}"
+        raise ValueError("请提供抖音单条视频链接，或包含 modal_id 的视频页面")
     if host in ("youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be",
                 "youtube-nocookie.com"):
         if host == "youtu.be":
@@ -130,8 +135,11 @@ def download_error(detail):
     msg = detail.lower()
     if any(word in msg for word in ("sign in", "login", "not a bot", "authentication")):
         return "平台要求登录或验证。可提供有访问权限的 --cookies 文件，或用 --srt 指定字幕。"
-    if "429" in msg:
-        return "平台限流（429），请稍后重试"
+    if "fresh cookies" in msg or "cookies are needed" in msg:
+        return "平台要求有效的 Cookie。请先在浏览器正常打开视频，再用 --cookies 指定本地 Cookie 文件。"
+    if re.search(r"\b429\b", msg):
+        return ("平台返回限流（HTTP 429），请稍后再试。"
+                "若浏览器也出现验证，请先在浏览器完成平台验证；本程序无法保证受限链接可用。")
     if "403" in msg:
         return "平台拒绝访问（403），请检查视频权限和 yt-dlp 版本"
     if "no module named yt_dlp" in msg:

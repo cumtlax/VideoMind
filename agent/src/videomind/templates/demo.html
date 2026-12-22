@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>交互演示 · VideoMind</title>
+<style>{{demo.css}}</style>
+</head>
+<body>
+<header><div class="bar"><strong><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#145048"/><path d="M7 9l7 15L25 8h-6l-5 8-3-7z" fill="#c7f883"/></svg>VideoMind</strong><span>互动课堂　/　<span id="mode"></span></span></div></header>
+<main>
+<noscript>请在浏览器中启用 JavaScript 来操作演示。</noscript>
+<div class="intro"><div><h1 id="title"></h1><p id="lead"></p></div><button id="reset" type="button">↺　重新开始</button></div>
+<div class="layout">
+<div class="board">
+<div class="board-head"><b id="phase"></b><span id="count"></span></div>
+<div id="visual">
+<div id="cells"></div>
+<div id="equation"></div>
+</div>
+<ol id="path" hidden></ol>
+<div class="explain" aria-live="polite" aria-atomic="true"><h2 id="action"></h2><p id="why"></p></div>
+<div id="options"></div>
+<p id="feedback" role="status"></p>
+<div class="controls">
+<input id="seek" type="range" min="0" value="0" step="1" aria-label="跳转到步骤">
+<div class="buttons">
+<button type="button" id="prev">← 上一步</button>
+<button type="button" id="play" class="primary">▶ 播放</button>
+<button type="button" id="next">下一步 →</button>
+<select id="speed" aria-label="播放速度"><option value="4000">0.5×</option><option value="2000" selected>1×</option><option value="1000">2×</option></select>
+</div></div>
+</div>
+<aside>
+<section id="codeBlock"><h2>执行逻辑</h2><ol id="code"></ol></section>
+<section id="resultBlock"><h2>已找到的结果</h2><div id="results"></div></section>
+<section id="practice" hidden><h2>随堂练习</h2><p id="quiz"></p><div id="choices"></div><p id="verdict" role="status"></p></section>
+<section id="sources" hidden><h2>回看视频</h2><div id="refs"></div></section>
+</aside>
+</div>
+<form id="edit" action="#" novalidate>
+<div><label for="numbers">输入数组</label><input id="numbers" name="numbers" required maxlength="112" aria-describedby="hint error" autocomplete="off" spellcheck="false"></div>
+<div><label for="target">目标值</label><input type="number" id="target" name="target" required min="-9999" max="9999" step="1" aria-describedby="error"></div>
+<button type="submit" class="primary">重新计算</button>
+<p id="hint"></p><p id="error" role="alert"></p>
+</form>
+<footer>← → 切换步骤　·　空格播放或暂停　·　示例可离线使用</footer>
+</main>
+<script type="application/json" id="spec">{{data}}</script>
+<script>{{algorithm.js}}</script>
+<script>{{player.js}}</script>
+</body></html>
