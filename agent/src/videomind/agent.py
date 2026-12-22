@@ -15,7 +15,8 @@ from videomind.media import extract, interval, stamp
 from videomind.retrieval import Retriever, excerpt, terms
 from videomind.prepare import sample
 from videomind.online import OnlineVideo
-from videomind.review import Task, check_bindings, check_durations, critique, needs_frame, needs_plan, parse, plan, rewrite
+from videomind.review import Task, critique, needs_frame, needs_plan, parse, plan, requested_outputs, rewrite
+from videomind.evidence import render, validate
 from videomind.runtime import MeteredModel
 from videomind.context import ContextLimitError
 from videomind.overview import summarize
@@ -29,12 +30,12 @@ create_demo 的 request 保留用户的主题、数组、目标值和其他要�
 询问视频是否有动画、老师演示了什么时正常检索，不能自动创建演示。概括和生成演示均不要求截图。
 summarize_video 和 create_demo 返回带 R 编号的结果。先完成用户全部要求，再输出 {"results":["R1","R2"]} 选择要交付的结果，程序保留原文和真实路径。
 为确定演示主题而概括视频只是中间步骤，仍须调用 create_demo。用户仅要演示时最终仅选择演示结果。
-使用 results 交付时只返回该数组，不要另写 answer、sources 或重新概括，以免重复输出和改写路径。
+通常只返回 results 数组，不要重新概括或改写路径。如果还要求回答画面问题或提供具体原文，在同一个 JSON 中另给 answer 和 sources，其中画面回答必须引用实际取得的 F 编号。
 历史问答和学习备注可能被截断，仅用于理解指代和表达偏好。回答必须重新取得本轮证据。
 检索时保留问题中的关键概念，可换词重试。时间参数单位为秒。
 涉及屏幕、图表、代码时需要图片，禁止凭字幕猜画面。没有抽帧工具时说明无法核实画面。
 最后直接输出纯 JSON，格式 {"answer":"回答","sources":[{"id":"S0001","quote":"连续原文"}]}。
-不同对象的时长必须分开，格式 {"claims":[{"subject":"对象原名","answer":"对象及单个时长","sources":[{"id":"S0001","quote":"含对象与时长的原文"}]}]}。
+时长回答要给出原文对象名 subject，不同对象分开，格式 {"claims":[{"subject":"对象原名","answer":"对象及单个时长","sources":[{"id":"S0001","quote":"含对象与时长的原文"}]}]}。
 每条结论只能引用自身的依据。时长来自图片时单独引用图片。不要使用省略号拼接引文。
 仅引用本轮返回的编号。图片引用使用 F 编号，quote 留空。证据不足时 sources 为空列表。
 禁止编造引文或时间，程序会补充出处。"""
@@ -47,66 +48,6 @@ def model_from_env():
         raise ValueError("请设置环境变量 API_KEY、BASE_URL、MODEL")
     return ChatOpenAI(api_key=values[0], base_url=values[1], model=values[2],
                       timeout=45, max_retries=0)
-
-
-def render_claim(data, seen, link=None):
-    if not isinstance(data, dict) or not isinstance(data.get("sources"), list):
-        raise ValueError("缺少来源列表")
-    if not data["sources"]:
-        return "当前证据不足，无法确认。"
-    answer = data.get("answer")
-    if not isinstance(answer, str) or not answer.strip():
-        raise ValueError("缺少回答")
-    out = [answer.strip()]
-    for item in data["sources"]:
-        if not isinstance(item, dict):
-            raise ValueError("来源格式错误")
-        key, quote = item.get("id"), item.get("quote", "")
-        if not isinstance(key, str) or key not in seen or not isinstance(quote, str):
-            raise ValueError("引用未知证据")
-        source = seen[key]
-        if key.startswith("F"):
-            if quote:
-                raise ValueError("图片引用请留空 quote")
-            out.append(f"[{key}] 画面采样位置 {stamp(source)}")
-        else:
-            if not quote.strip() or quote not in source.text:
-                raise ValueError("引文与字幕不符")
-            literal = re.escape(quote.strip())
-            if quote.strip()[0].isdigit():
-                literal = r"(?<!\d)(?<!\d[.,])" + literal
-            if quote.strip()[-1].isdigit():
-                literal += r"(?!\d|[.,]\d)"
-            if not re.search(literal, source.text):
-                raise ValueError("引文截断了原始数字")
-            out.append(f"[{key}] {stamp(source.start)}–{stamp(source.end)}  {quote}")
-        if link:
-            url = link(source if key.startswith("F") else source.start)
-            if url:
-                out[-1] += " " + url
-    check_durations(data)
-    return "\n".join(out)
-
-
-def validate(data, seen, link=None):
-    if "claims" not in data:
-        return render_claim(data, seen, link), data
-    claims = data["claims"]
-    if not isinstance(claims, list) or not 1 <= len(claims) <= 12:
-        raise ValueError("需要 1 到 12 条独立结论")
-    lines = []
-    sources = []
-    for claim in claims:
-        if not isinstance(claim, dict) or not claim.get("sources"):
-            raise ValueError("每条结论都需要自己的来源")
-        lines.append(render_claim(claim, seen, link))
-        sources.extend(claim["sources"])
-    check_bindings(claims)
-    return "\n".join(lines), {"claims": claims, "sources": sources}
-
-
-def render(raw, seen):
-    return validate(parse(raw), seen)[0]
 
 
 @dataclass
@@ -135,6 +76,9 @@ def ask(model, cues, question, video=None, history=(), trace=False, scenes=(), *
         answers = saved["answers"]
         budget = Budget(**saved["budget"])
         memory.updates = saved.get("study", {})
+        memory.answer_evidence = saved.get("evidence", "")
+        if memory.answer_evidence:
+            memory.last_evidence = memory.answer_evidence
         if trace:
             print(f"恢复已完成子任务 {len(answers)}/{len(tasks)}")
     else:
@@ -144,7 +88,8 @@ def ask(model, cues, question, video=None, history=(), trace=False, scenes=(), *
     def checkpoint():
         if memory and job:
             memory.store(job, {"tasks": [asdict(t) for t in tasks], "answers": answers,
-                               "budget": asdict(budget), "study": memory.updates})
+                               "budget": asdict(budget), "study": memory.updates,
+                               "evidence": memory.answer_evidence})
 
     checkpoint()
     for n, task in enumerate(tasks, 1):
@@ -165,6 +110,8 @@ def ask(model, cues, question, video=None, history=(), trace=False, scenes=(), *
 def execute(model, cues, question, video, history, trace, scenes, index, budget,
             task=None, link=None, memory=None):
     visual = needs_frame(question) or (task is not None and task.visual)
+    required = requested_outputs(question)
+    need_quote = bool(required and re.search(r"原文|原话|逐字引[用述]", question))
     if visual and not video:
         return "需要查看画面，请提供视频并开启 --vision。"
     seen = {}
@@ -174,6 +121,7 @@ def execute(model, cues, question, video, history, trace, scenes, index, budget,
     results = {}
     result_evidence = {}
     result_state = {}
+    summary_key = None
     tool_errors = {}
 
     def record_result(text, state, evidence="", preview=None):
@@ -183,18 +131,37 @@ def execute(model, cues, question, video, history, trace, scenes, index, budget,
         result_state[key] = state
         return f"[{key}]\n{preview or text}\n如用户要求已全部完成，可输出 JSON results 数组引用该编号。"
 
-    def deliver(keys):
+    def deliver(keys, *, partial=False, extra=""):
         if (not isinstance(keys, list) or not keys or len(set(k for k in keys if isinstance(k, str))) != len(keys)
                 or any(not isinstance(k, str) or k not in results for k in keys)):
             raise ValueError("只能交付本轮工具实际返回的 R 编号")
+        missing = []
+        for kind, name in (("summary", "全片概括"), ("demo", "交互演示")):
+            if kind not in required or any(kind in result_state[k] for k in keys):
+                continue
+            existing = next((k for k in reversed(results) if kind in result_state[k]), None)
+            if existing:
+                keys = [existing, *keys] if kind == "summary" else [*keys, existing]
+            else:
+                missing.append(name)
+        if not extra and (visual or need_quote):
+            missing.append("带截图引用的回答" if visual else "字幕原文")
+        if missing and not partial and not (missing == ["全片概括"] and summary_key in keys):
+            raise ValueError("尚未完成：" + "、".join(missing) + "。请继续取证或调用工具。")
+        if partial and visual and not required:
+            return "缺少可核实的画面回答，无法确认。"
         evidence = "\n\n".join(result_evidence[k] for k in keys if result_evidence[k])
         if memory is not None:
             if evidence:
-                memory.answer_evidence = evidence
+                memory.answer_evidence = "\n\n".join(filter(None, (memory.answer_evidence, evidence)))
                 memory.last_evidence = evidence
             for key in keys:
                 memory.updates.update(result_state[key])
-        return "\n\n".join([*(results[k] for k in keys), *tool_errors.values()])
+        parts = [extra, *(results[k] for k in keys), *tool_errors.values()]
+        if missing:
+            parts.append("未完成：" + "、".join(missing))
+        return "\n\n".join(filter(None, parts))
+
     def search(query):
         translated = query
         if (index.english and re.search(r"[\u4e00-\u9fff]", query)
@@ -273,9 +240,14 @@ def execute(model, cues, question, video, history, trace, scenes, index, budget,
     @tool
     def summarize_video(request: str) -> str:
         """概括整段视频的主题、脉络和结论。request 保留用户的概括要求。遍历全片字幕并校验引用，返回简短概述。"""
+        nonlocal summary_key
+        if summary_key is not None:
+            return f"[{summary_key}]\n{results[summary_key]}\n本任务已经概括过全片，请复用该结果。"
         overview = summarize(model, cues, request, history, link, trace)
-        state = {"summary": overview.brief} if overview.evidence else {}
-        return record_result(overview.brief, state, overview.evidence)
+        state = {"summary": overview.brief} if overview.evidence and overview.complete else {}
+        response = record_result(overview.brief, state, overview.evidence)
+        summary_key = next(reversed(results))
+        return response
 
     @tool
     def create_demo(request: str, reuse_previous: bool = False) -> str:
@@ -290,7 +262,9 @@ def execute(model, cues, question, video, history, trace, scenes, index, budget,
         result = f"已生成交互演示，用浏览器打开以下文件：\n{path}"
         return record_result(result, {"demo": state}, preview="已生成本地演示：" + state["title"])
 
-    tools = [search_video, get_transcript, summarize_video, create_demo]
+    tools = [search_video, get_transcript]
+    if not visual or required:
+        tools.extend([summarize_video, create_demo])
     if video:
         tools.append(get_frames)
     registry = {t.name: t for t in tools}
@@ -305,6 +279,8 @@ def execute(model, cues, question, video, history, trace, scenes, index, budget,
         rules += "每次先用工具获取本轮证据。"
     if visual:
         rules += "此题必须调用 get_frames 并引用截图。"
+    if required:
+        rules += "交付前检查本次明确要求：" + "、".join(sorted(required)) + "。已有结果请复用编号。"
     if index.english:
         rules += "字幕是英语，优先用英文检索词。不得用字幕语言推断用户希望的回答语言。"
     messages = [SystemMessage(content=rules), *history,
@@ -328,7 +304,7 @@ def execute(model, cues, question, video, history, trace, scenes, index, budget,
             reply = (model if finish else chat).invoke(messages)
         except ContextLimitError as exc:
             if results:
-                return f"{exc}\n以下为已完成的工具结果，可能未覆盖全部要求。\n" + deliver(list(results))
+                return f"{exc}\n以下为已完成的工具结果，可能未覆盖全部要求。\n" + deliver(list(results), partial=True)
             raise
         ids = [call.get("id") for call in reply.tool_calls]
         if (reply.invalid_tool_calls or any(not i or not i.strip() for i in ids)
@@ -341,10 +317,17 @@ def execute(model, cues, question, video, history, trace, scenes, index, budget,
             try:
                 raw = parse(reply.content)
                 if "results" in raw:
-                    return deliver(raw["results"])
-                if results:
-                    raise ValueError("已有工具结果，请用 results 数组选择需要交付的 R 编号")
-                answer, data = validate(raw, seen, link)
+                    extra = ""
+                    if visual or need_quote:
+                        extra, checked = validate(raw, seen, link, question)
+                        if not checked["sources"] or (visual and not any(s["id"] in pictures for s in checked["sources"])):
+                            raise ValueError("需要引用本轮实际取得的证据，画面问题必须引用截图")
+                        if need_quote and not any(s["id"].startswith("S") for s in checked["sources"]):
+                            raise ValueError("缺少字幕原文")
+                    return deliver(raw["results"], extra=extra)
+                if results or (required and not tool_errors):
+                    raise ValueError("请完成所需工具调用，用 results 数组交付实际生成的 R 编号")
+                answer, data = validate(raw, seen, link, question)
                 if visual and data["sources"] and not any(s["id"] in pictures for s in data["sources"]):
                     raise ValueError("需要引用本轮实际取得的画面")
                 if not task:
@@ -352,7 +335,7 @@ def execute(model, cues, question, video, history, trace, scenes, index, budget,
                 if not data["sources"]:
                     raise ValueError("缺少证据")
             except (ValueError, TypeError) as exc:
-                if not task:
+                if not task or results or required:
                     messages.append(HumanMessage(content=f"格式或引用无效，请核对并重答。{exc}"))
                     continue
                 issue = (str(exc), task.question)
@@ -360,7 +343,7 @@ def execute(model, cues, question, video, history, trace, scenes, index, budget,
                 issue = critique(model, task, data, seen, pictures)
                 if isinstance(issue, dict):
                     try:
-                        partial, checked = validate(issue, seen, link)
+                        partial, checked = validate(issue, seen, link, question)
                         if visual and not any(s["id"] in pictures for s in checked["sources"]):
                             raise ValueError("缺少视觉证据")
                         return partial + "\n已删去证据未直接支持的推断。"
@@ -369,9 +352,13 @@ def execute(model, cues, question, video, history, trace, scenes, index, budget,
                 if isinstance(issue, list):
                     kept = issue
                     if kept:
-                        partial, checked = validate({"claims": kept}, seen, link)
-                        if not visual or any(s["id"] in pictures for s in checked["sources"]):
-                            return partial + "\n部分结论证据不足，已省略。"
+                        try:
+                            partial, checked = validate({"claims": kept}, seen, link, question)
+                        except (TypeError, ValueError):
+                            pass
+                        else:
+                            if not visual or any(s["id"] in pictures for s in checked["sources"]):
+                                return partial + "\n部分结论证据不足，已省略。"
                     issue = ("全部结论未通过审查", task.question)
                 if issue is None:
                     if trace:
@@ -425,5 +412,5 @@ def execute(model, cues, question, video, history, trace, scenes, index, budget,
             messages.append(HumanMessage(content=images.copy()))
             images.clear()
     if results:
-        return "达到调用上限，以下为已完成的工具结果，可能未覆盖全部要求。\n" + deliver(list(results))
+        return "达到调用上限，以下为已完成的工具结果，可能未覆盖全部要求。\n" + deliver(list(results), partial=True)
     return "\n\n".join(["达到调用上限，当前证据不足，无法确认。", *tool_errors.values()])

@@ -72,8 +72,8 @@ def main():
     parser.add_argument("--evidence", action="store_true", help="概述时展开完整原始字幕依据和链接")
     parser.add_argument("--session", help="指定本地会话名以保存和恢复问答，默认仅在进程内保留")
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=2, help="预览抽帧并发数")
-    parser.add_argument("--max-calls", type=int, choices=range(1, 23), default=22,
-                        help="单次提问的模型调用上限")
+    parser.add_argument("--max-calls", type=int, default=22,
+                        help="单次提问的模型调用上限（正整数，默认 22）")
     parser.add_argument("--prices", type=float, nargs=2, metavar=("INPUT", "OUTPUT"),
                         help="每百万输入、输出 token 单价，用于估算费用")
     parser.add_argument("--history-chars", type=int, default=3000, help="发送给模型的历史字符上限（0 禁用）")
@@ -94,6 +94,10 @@ def main():
     mode.add_argument("--frame", type=float, help="仅在本机提取指定秒数的截图")
     mode.add_argument("--ask", help="在线单次提问，省略则连续提问")
     args = parser.parse_args()
+    if args.max_calls < 1:
+        parser.error("--max-calls 必须为正整数")
+    if args.context_tokens < 2048:
+        parser.error("--context-tokens 至少为 2048，请为系统提示和工具定义留出空间")
     if args.demo is not None:
         if args.source is None and topic(args.demo):
             print(generate_demo(args.demo))
@@ -104,8 +108,6 @@ def main():
     started = perf_counter()
     if not 0 <= args.history_chars <= 12000:
         parser.error("--history-chars 范围为 0 到 12000")
-    if args.context_tokens < 1024:
-        parser.error("--context-tokens 至少为 1024")
     guided = args.source is None
     if guided:
         args.source = choose_source()

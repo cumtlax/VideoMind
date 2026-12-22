@@ -5,14 +5,17 @@ import re
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from videomind.media import stamp
-from videomind.review import simplified
-from videomind.context import tokens
+from videomind.review import parse, simplified
+from videomind.context import ContextLimitError, message_cost, tokens
+from videomind.evidence import validate
+from videomind.runtime import MeteredModel
 
 
 @dataclass(frozen=True)
 class Overview:
     brief: str
     evidence: str = ""
+    complete: bool = True
 
 
 def batches(cues, limit=6500, token_limit=None):
@@ -84,10 +87,22 @@ def present(parsed, seen, detailed):
     return Overview(body.strip() + "\n关键时间点  " + times, detailed)
 
 
+def merge_messages(question, groups, evidence, available):
+    """每个阶段保留要点和来源 ID。完整原文在本地校验，只发送预算能容纳的原文。"""
+    system = SystemMessage(content=RULES)
+    prompt = (f"整合以下各阶段的要点，不要遗漏后半段主题。仅引用要点中给出的 ids。\n用户问题：{question}\n"
+              + json.dumps(groups, ensure_ascii=False, separators=(",", ":")))
+    message = HumanMessage(content=prompt)
+    room = available - message_cost(system) - message_cost(message) - 16
+    if room < 0:
+        return None
+    excerpts = "\n".join(f"[{k}] {simplified(c.text)}" for k, c in evidence.items())
+    if tokens(excerpts) + 16 <= room:
+        message = HumanMessage(content=prompt + "\n可引用原文：\n" + excerpts)
+    return [system, message]
+
+
 def summarize(model, cues, question, history=(), link=None, trace=False):
-    from videomind.agent import validate
-    from videomind.review import parse
-    from videomind.runtime import MeteredModel
 
     def verify(raw, seen):
         data = parse(raw)
@@ -105,17 +120,39 @@ def summarize(model, cues, question, history=(), link=None, trace=False):
                         ref["quote"] = seen[ref["id"]].text
         return validate(data, seen, link)
 
+    def compact(parsed):
+        return [{"answer": item["answer"], "ids": [s["id"] for s in item["sources"]]}
+                for item in parsed.get("claims", [parsed])]
+
+    metered = isinstance(model, MeteredModel)
     token_limit = None
-    if isinstance(model, MeteredModel):
-        token_limit = max(128, model.context.available - tokens(RULES) - tokens(question) - 160)
+    if metered:
+        token_limit = model.context.available - tokens(RULES) - tokens(question) - 160
+        if token_limit < 128:
+            raise ContextLimitError("全片概述无法容纳必要提示，请缩短问题或提高 --context-tokens。")
+    available = model.remaining if metered else float("inf")
     packets = list(batches(cues, token_limit=token_limit))
+    if metered and len(packets) + 2 > available:
+        # 英文字幕每字符占用较少，优先利用已有窗口，避免仅因固定字符数耗尽额度。
+        packets = list(batches(cues, limit=max(6500, token_limit * 5), token_limit=token_limit))
     required = len(packets) + (1 if len(packets) > 1 else 0)
-    available = model.remaining if isinstance(model, MeteredModel) else 22
     if required > available:
         raise ValueError(f"全片概述至少需要 {required} 次模型请求，当前剩余 {available} 次。"
                          "请提高 --max-calls，或使用较短的字幕文件。")
     summaries, evidence = [], {}
-    for n, packet in enumerate(packets, 1):
+    n = 0
+    while n < len(packets):
+        # 服务端反馈可能在处理期间调低可用输入量。只重分未处理的批次。
+        if metered:
+            current = model.context.available - tokens(RULES) - tokens(question) - 160
+            if current < token_limit:
+                if current < 128:
+                    raise ContextLimitError("校正后的窗口无法容纳字幕，请提高 --context-tokens。")
+                token_limit = current
+                rest = [c for packet in packets[n:] for c in packet]
+                packets[n:] = batches(rest, limit=max(6500, token_limit * 5), token_limit=token_limit)
+        packet = packets[n]
+        n += 1
         seen = {c.id: c for c in packet}
         if trace:
             print(f"全片概述 {n}/{len(packets)} · {len(packet)} 段 · "
@@ -131,16 +168,45 @@ def summarize(model, cues, question, history=(), link=None, trace=False):
         if parsed["sources"]:
             if len(packets) == 1:
                 return present(parsed, seen, answer)
-            summaries.append([{"answer": item["answer"], "ids": [s["id"] for s in item["sources"]]}
-                              for item in parsed.get("claims", [parsed])])
+            summaries.append(compact(parsed))
             evidence.update({s["id"]: seen[s["id"]] for s in parsed["sources"]})
     if not evidence:
         return Overview("当前字幕证据不足，无法概括。")
-    # 最终回答只能引用分段阶段已通过原文校验的证据。
-    content = json.dumps({"阶段概述": summaries,
-                          "可引用原文": [f"[{k}] {simplified(c.text)}" for k, c in evidence.items()]},
-                         ensure_ascii=False)
-    reply = model.invoke([SystemMessage(content=RULES),
-                          HumanMessage(content=f"整合所有阶段，不要遗漏后半段主题。\n用户问题：{question}\n{content}")])
-    answer, parsed = verify(reply.content, evidence)
+
+    def merge(groups):
+        # 每次只允许引用本组实际出现的字幕，禁止跨组借用原文。
+        refs = {k: evidence[k] for group in groups for item in group for k in item["ids"]}
+        room = model.context.available if metered else float("inf")
+        messages = merge_messages(question, groups, refs, room)
+        if messages is None:
+            if len(groups) <= 2:
+                raise ContextLimitError("两个阶段的要点无法同时放入上下文")
+            middle = len(groups) // 2
+            reduced = []
+            for part in (groups[:middle], groups[middle:]):
+                if len(part) == 1:
+                    reduced.extend(part)
+                else:
+                    _, data = merge(part)
+                    if data["sources"]:
+                        reduced.append(compact(data))
+            if not reduced:
+                return "当前字幕证据不足，无法概括。", {"sources": []}
+            return merge(reduced)
+        if metered and not model.remaining:
+            raise ContextLimitError("分层汇总的请求额度已用完")
+        if trace:
+            print(f"汇总 {len(groups)} 个阶段 · {len(refs)} 条候选证据")
+        return verify(model.invoke(messages).content, refs)
+
+    try:
+        answer, parsed = merge(summaries)
+    except ContextLimitError as exc:
+        # 已完成的工作仍可查看，明确标注为摘录，不伪装成全片结论。
+        from videomind.prepare import sample
+        selected = [group[0] for group in sample(summaries, 3)]
+        details = [verify(json.dumps({"answer": row["answer"], "sources": [{"id": k} for k in row["ids"]]}),
+                          evidence)[0] for row in selected]
+        return Overview(f"仅展示分段摘录，未完成全片汇总（{exc}）。\n" +
+                        "\n".join(row["answer"] for row in selected), "\n".join(details), complete=False)
     return present(parsed, evidence, answer) if parsed["sources"] else Overview(answer)

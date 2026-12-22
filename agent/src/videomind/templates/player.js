@@ -132,15 +132,19 @@ function render() {
   el('seek').setAttribute('aria-valuetext','第 ' + (pos+1) + ' 步，共 ' + steps.length + ' 步')
   el('prev').disabled = pos === 0
   el('next').disabled = pos === steps.length - 1
+  el('play').disabled = steps.length < 2
   if (lesson) drawLesson(step)
   else drawArray(step)
   if (pos === steps.length-1) pause()
-  el('play').textContent = timer ? 'Ⅱ 暂停' : pos === steps.length-1 ? '▶ 重播' : '▶ 播放'
+  updatePlayback()
+}
+function updatePlayback() {
+  el('play').textContent = steps.length < 2 ? '已完成' : timer ? 'Ⅱ 暂停' : pos === steps.length-1 ? '▶ 重播' : '▶ 播放'
 }
 function pause() {
   clearInterval(timer)
   timer = null
-  el('play').textContent = pos === steps.length-1 ? '▶ 重播' : '▶ 播放'
+  updatePlayback()
 }
 function jump(i) {
   pause()
@@ -148,10 +152,15 @@ function jump(i) {
   render()
 }
 function toggle() {
+  if (steps.length < 2) return
   if (timer) return pause()
   if (pos === steps.length-1) jump(0)
-  timer = setInterval(() => { pos++; render() }, Number(el('speed').value))
-  el('play').textContent = 'Ⅱ 暂停'
+  timer = setInterval(() => {
+    if (pos >= steps.length-1) return pause()
+    pos++
+    render()
+  }, Number(el('speed').value))
+  updatePlayback()
 }
 function calculate(nums, target) {
   const run = simulate(spec.kind,nums,target)

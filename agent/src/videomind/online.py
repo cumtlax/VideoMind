@@ -109,7 +109,7 @@ def canonical_url(url):
     return url
 
 
-def choose_track(info, language):
+def caption_tracks(info, language):
     manual = info.get("subtitles") or {}
     auto = info.get("automatic_captions") or {}
     original = next((k[:-5] for k in auto if k.endswith("-orig")), None)
@@ -128,7 +128,17 @@ def choose_track(info, language):
             rank = (not matches, automatic, base != target.lower(),
                     not key.endswith("-orig"), not base.startswith("zh"), base != "en", key)
             choices.append((rank, key, automatic))
-    return min(choices)[1:] if choices else None
+    # 自动模式下只重试首选语言，避免逐条下载几十种机器翻译。
+    ranked = sorted(choices)
+    if not ranked:
+        return []
+    primary = ranked[0][1].lower().split("-")[0]
+    return [(key, automatic) for _, key, automatic in ranked
+            if key.lower().split("-")[0] == primary]
+
+
+def choose_track(info, language):
+    return next(iter(caption_tracks(info, language)), None)
 
 
 def download_error(detail):
@@ -221,20 +231,20 @@ class OnlineVideo:
                 except ValueError:
                     pass
         info = self.metadata()
-        track = choose_track(info, language)
+        for key, automatic in caption_tracks(info, language):
+            print(f"读取平台字幕 {key}（{'自动' if automatic else '人工'}）", file=sys.stderr)
+            # 每次尝试独立目录，避免前一个失败的字幕文件被误读。
+            with TemporaryDirectory(dir=self.folder) as tmp:
+                try:
+                    path = self.captions(Path(tmp), key, automatic)
+                    cues = read_srt(path)
+                except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                    print(f"字幕不可用。{exc}", file=sys.stderr)
+                    continue
+                path.replace(caption)
+                return cues, caption
         with TemporaryDirectory(dir=self.folder) as tmp:
             work = Path(tmp)
-            if track:
-                key, automatic = track
-                print(f"读取平台字幕 {key}（{'自动' if automatic else '人工'}）", file=sys.stderr)
-                try:
-                    path = self.captions(work, key, automatic)
-                    cues = read_srt(path)
-                except ValueError as exc:
-                    print(f"字幕不可用。{exc}", file=sys.stderr)
-                else:
-                    path.replace(caption)
-                    return cues, caption
             if info.get("extractor", "").lower() in ("generic", "html5") and not info.get("direct"):
                 try:
                     path = page_caption(self.url, language, work)

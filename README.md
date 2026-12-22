@@ -1,4 +1,4 @@
-# VideoMind v9
+# VideoMind v10
 
 VideoMind 是一个用 Python 和 LangChain 开发的命令行视频学习助手。输入本地视频、在线视频链接或 SRT 字幕，就可以围绕同一段内容连续提问、查看原文和时间点，或生成能在浏览器里操作的教学演示。
 
@@ -233,7 +233,7 @@ flowchart TD
 
 以“动态演示这个算法”为例，模型可以先调用 `summarize_video` 确定主题，再调用 `create_demo`。假设摘要编号为 `R1`，演示编号为 `R2`，模型可以只选择 `R2` 交付。程序根据编号取回实际路径。用户同时要求概括和演示时，可以交付两份结果。实际调用顺序由模型决定，用 `--trace` 可以查看。
 
-普通问答使用 `S` 编号引用字幕、`F` 编号引用截图。程序会检查编号、引文和部分时长信息。引用通过校验仍可能存在理解偏差，关键细节可以按时间回看。
+普通问答使用 `S` 编号引用字幕、`F` 编号引用截图。画面回答需要本轮截图。程序检查编号、引文、时长和可识别的对象名，例如“空值缓存 60 秒”不能证明“锁过期时间为 60 秒”。引用通过校验仍可能存在理解偏差，关键细节可以按时间回看。
 
 ### 快速问答与深度问答
 
@@ -247,7 +247,7 @@ flowchart TD
 .\.venv\Scripts\python.exe main.py examples/demo.srt --strategy deep --trace --ask "分别说明空值缓存时间和商品编号变化时的处理方案"
 ~~~
 
-一轮提问默认最多 22 次模型请求，`--max-calls` 可设置为 1 到 22。各子任务共享 8 次模型发起的工具调用和 4 次抽帧额度。工具内部的概括、演示编排也可能请求模型，因此工具调用次数和模型请求次数通常不同。
+一轮提问默认最多 22 次模型请求，`--max-calls` 可设置为任意正整数。各子任务共享 8 次模型发起的工具调用和 4 次抽帧额度。工具内部的概括、演示编排也可能请求模型，因此工具调用次数和模型请求次数通常不同。
 
 ## 记忆与上下文
 
@@ -283,7 +283,7 @@ flowchart TD
 
 `--history-chars` 默认给历史分配 3000 个字符，设为 0 可关闭历史和学习状态注入。`--context-tokens` 默认将每次模型请求的输入预算设为 16000 tokens，包含系统指令、问题、历史、工具定义、工具结果和图片估算。请按模型窗口为输出另留空间。`--trace` 显示估算和压缩情况。首次使用 tiktoken 可能联网下载分词表，无法读取时按 UTF-8 字节数保守估算。
 
-全片概括每批最多约 6500 字符，小预算下会进一步切分。长视频先分段提炼，再汇总并校验引用。中文概述正文最多 250 个字符，附最多 3 个关键时间点。
+全片概括以约 6500 字符为起点，按输入预算和剩余调用次数调整批次大小。阶段要点过长时分层合并，原始引文留在本地校验。中文概述正文最多 250 个字符，附最多 3 个关键时间点。
 
 ## 源码阅读路线
 
@@ -294,7 +294,7 @@ flowchart TD
 | 在线链接、平台字幕、媒体片段 | [online.py](agent/src/videomind/online.py) |
 | 本地转写、场景扫描、字幕解析与截图 | [prepare.py](agent/src/videomind/prepare.py) · [media.py](agent/src/videomind/media.py) |
 | 检索排序、向量编码和索引缓存 | [retrieval.py](agent/src/videomind/retrieval.py) · [embedding.py](agent/src/videomind/embedding.py) |
-| 任务规划、答案审查、用量统计 | [review.py](agent/src/videomind/review.py) · [runtime.py](agent/src/videomind/runtime.py) |
+| 任务规划、答案审查、用量统计 | [review.py](agent/src/videomind/review.py) · [evidence.py](agent/src/videomind/evidence.py) · [runtime.py](agent/src/videomind/runtime.py) |
 | 会话历史、断点与上下文预算 | [memory.py](agent/src/videomind/memory.py) · [context.py](agent/src/videomind/context.py) |
 | 全片概括和教学演示 | [overview.py](agent/src/videomind/overview.py) · [demo.py](agent/src/videomind/demo.py) · [HTML、CSS 和 JavaScript 模板](agent/src/videomind/templates/) |
 | 检索评测和自动化测试 | [evaluate.py](agent/src/videomind/evaluate.py) · [测试目录](agent/tests/) |
@@ -324,7 +324,7 @@ flowchart TD
 
 **长视频概括提示调用额度不足怎么办？**
 
-如果此前调低了 `--max-calls`，可以恢复为 22。若按默认上限仍无法覆盖全部批次，可分章节处理，或先针对具体知识点提问。用 `--trace` 查看各批次和已用额度。
+可按提示提高上限，例如 `python main.py --max-calls 48 --trace`。分段、合并和最终交付均消耗额度，提高上限可能增加费用。也可以分章节处理。用 `--trace` 查看各批次和已用额度。
 
 **生成的文件放在哪里？**
 
