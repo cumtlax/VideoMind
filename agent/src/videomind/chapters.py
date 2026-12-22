@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from videomind.evidence import validate
 from videomind.media import stamp
 from videomind.overview import Overview, RULES, combine, compact, present, summarize
-from videomind.retrieval import terms
+from videomind.tokenization import terms
 from videomind.review import simplified
 
 

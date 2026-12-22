@@ -69,7 +69,7 @@ class RegressionTests(unittest.TestCase):
         model = scripted(request("缓存时长"), "cache duration", GOOD)
         usage = Usage(limit=4)
         self.assertIn("60 秒", ask(MeteredModel(model, usage), CUES, "多久？", index=index))
-        index.search.assert_called_once_with("cache duration")
+        index.search.assert_called_once_with("cache duration", original="缓存时长")
         self.assertEqual(usage.calls, 3)
 
     def test_critic_keeps_supported_portion(self):

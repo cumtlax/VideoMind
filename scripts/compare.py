@@ -26,7 +26,7 @@ def main():
 
         usage = Usage(limit=sum(bool(re.search(r"[\u4e00-\u9fff]", c["query"])) for c in cases))
         model = MeteredModel(model_from_env(), usage)
-        translated = [dict(c, query=rewrite(model, c["query"]))
+        translated = [dict(c, query=rewrite(model, c["query"]), original=c["query"])
                       if index.english and re.search(r"[\u4e00-\u9fff]", c["query"]) else c for c in cases]
         result["queries"] = translated
         result["rewritten"] = evaluate(index, translated, 5)

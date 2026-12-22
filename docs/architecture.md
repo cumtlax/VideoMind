@@ -10,6 +10,8 @@ Agent 的工具包括 search_video、get_transcript、summarize_video、create_d
 
 应用入口负责输入、输出和参数。核心 ask 函数可以被后续服务适配层调用，当前不添加 HTTP 服务。根目录 main.py 仅作兼容入口。
 
+检索与章节模块共用 tokenization.py 的分词和 chapters.py 的边界算法。Retriever.search 返回按相关性排序的原始字幕，Retriever.expand 为 Agent 补充相邻依据。初次检索、深度预检索和审查后的补查共用同一条检索路径。模型可用 search_video 的 chapter 参数限定章节。历史只用于理解指代，引用仍需匹配本轮返回的字幕原文。检索评测只统计直接命中。
+
 CLI 为每次打开的视频创建一个 ChapterBook，首次访问章节时才计算边界。Python 集成可通过 `ask(..., book=ChapterBook(cues))` 开启相同的跨会话复用。自然语言请求由模型选择 summarize_video 的全片、目录或单章模式。显式章节命令直接访问 ChapterBook，全部命中时无需初始化聊天客户端。
 
 章节与模型输入批次独立。chapters.py 用前后各最多 8 条字幕的词频余弦相似度估计主题变化，同时考虑停顿、转场语、句末和时长。以约 6 分半为目标，在通常 3 至 9 分钟的窗口内挑选边界，尽量避免过短的尾章。稀疏字幕和长时间无语音时只能在已有字幕间切分。

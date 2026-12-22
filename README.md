@@ -1,4 +1,4 @@
-# VideoMind v11
+# VideoMind v12
 
 VideoMind 是一个用 Python 和 LangChain 开发的命令行视频学习助手。输入本地视频、在线视频链接或 SRT 字幕，就可以围绕同一段内容连续提问、查看原文和时间点，或生成能在浏览器里操作的教学演示。
 
@@ -234,7 +234,7 @@ flowchart TD
 
 1. **获取字幕。** 本地视频优先使用 `--srt` 或同名字幕，再尝试缓存、内嵌字幕和本地语音转写。在线链接优先使用指定字幕或缓存，再尝试平台字幕、部分网页的独立字幕和音轨转写。没有独立音轨时可能下载完整媒体。
 2. **统一时间轴。** [media.py](agent/src/videomind/media.py) 将字幕解析成带编号、开始时间、结束时间和原文的记录。例如 `S0002` 就对应前面示例中的第 3 至 7 秒。
-3. **建立索引。** [retrieval.py](agent/src/videomind/retrieval.py) 用 BM25 匹配关键词。启用语义检索后，还会为单段和相邻字幕创建向量，用 RRF 合并两份排名，再映射回原始字幕编号。
+3. **建立索引。** [retrieval.py](agent/src/videomind/retrieval.py) 按章节、停顿和转场组合短语段，用 BM25 检索原始字幕。启用向量检索后，系统还会编码单条字幕、相邻窗口和语段。RRF 合并候选后，再按关键词覆盖、短语命中、向量相似度和邻近内容重排序。
 4. **按需获取画面。** 开启 `--vision` 后，模型可以指定时间点。FFmpeg 提取截图，在线来源会尝试获取相关视频片段。模型用图片核对字幕没有说明的内容。
 
 默认 `--retrieval auto` 在语义模型不可用时可退回关键词检索。`keyword` 只用关键词，`hybrid` 要求混合检索可用。首次安装语义模型时需要联网，中文等非英语为主的字幕默认下载 BGE，英语为主的字幕下载多语言 E5。
@@ -244,13 +244,23 @@ flowchart TD
 .\.venv\Scripts\python.exe main.py examples/demo.srt --retrieval hybrid --search "缓存穿透"
 ~~~
 
+### 查看检索依据
+
+默认 `--search` 显示最多 5 条直接命中。配合 `--with-context` 可以补全同一语段里解释原因的字幕，最多共 12 条。`--within-chapter` 从 1 开始，限定搜索范围。以下命令使用示例字幕，无需聊天模型。
+
+~~~powershell
+.\.venv\Scripts\python.exe main.py examples/demo.srt --retrieval keyword --search "空值" --within-chapter 1 --with-context --trace
+~~~
+
+交互问答会自动补充邻近字幕。对英文课程的中文检索词和部分指代不清的追问，Agent 可在预算足够时调用模型生成独立检索词，同时保留原词。查看[检索评测与限制](docs/reports/rag-v12.md)。
+
 ### Agent 如何决定下一步
 
 [cli.py](agent/src/videomind/cli.py) 读取问题和历史，调用 `ask()`。`execute()` 通过 LangChain 的 `@tool` 和 `bind_tools()` 向模型提供下列工具。模型返回工具名和参数，Python 执行工具，再通过 `ToolMessage` 把结果交回模型。
 
 | 工具 | 适合的请求 | 返回内容 |
 | --- | --- | --- |
-| `search_video(query)` | “老师什么时候讲去重？” | 最多 5 段相关字幕 |
+| `search_video(query, chapter=0)` | “第 2 章为什么要去重？” | 前 5 条候选和同一语段中的补充字幕，0 表示全片 |
 | `get_transcript(start, end)` | “第 7 到第 8 分钟讲了什么？” | 最多 120 秒、30 段字幕，参数单位为秒 |
 | `get_frames(timestamps)` | “屏幕上的 TTL 是多少？” | 指定时间的截图，仅有视频并开启视觉时提供 |
 | `summarize_video(request, chapter=0, outline=False)` | “概括第 2 章”或“列出章节目录” | 全片短摘要、单章解读或章节目录 |

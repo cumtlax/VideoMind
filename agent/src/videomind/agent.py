@@ -12,7 +12,8 @@ from langchain_openai import ChatOpenAI
 from openai import APIError
 
 from videomind.media import extract, interval, stamp
-from videomind.retrieval import Retriever, excerpt, terms
+from videomind.retrieval import Retriever, excerpt
+from videomind.tokenization import normalize, terms
 from videomind.prepare import sample
 from videomind.online import OnlineVideo
 from videomind.review import Task, critique, needs_frame, needs_plan, parse, plan, requested_outputs, rewrite
@@ -35,7 +36,7 @@ summarize_video 和 create_demo 返回带 R 编号的结果。先完成用户全
 为确定演示主题而概括视频只是中间步骤，仍须调用 create_demo。用户仅要演示时最终仅选择演示结果。
 通常只返回 results 数组，不要重新概括或改写路径。如果还要求回答画面问题或提供具体原文，在同一个 JSON 中另给 answer 和 sources，其中画面回答必须引用实际取得的 F 编号。
 历史问答和学习备注可能被截断，仅用于理解指代和表达偏好。回答必须重新取得本轮证据。
-检索时保留问题中的关键概念，可换词重试。时间参数单位为秒。
+检索时保留问题中的关键概念，可换词重试。先补全追问的指代。限定某一章时给 search_video 传 chapter。检索结果先列直接命中，再列邻近原文，按时间理解前后关系。时间参数单位为秒。
 涉及屏幕、图表、代码时需要图片，禁止凭字幕猜画面。没有抽帧工具时说明无法核实画面。
 最后直接输出纯 JSON，格式 {"answer":"回答","sources":[{"id":"S0001","quote":"连续原文"}]}。
 时长回答要给出原文对象名 subject，不同对象分开，格式 {"claims":[{"subject":"对象原名","answer":"对象及单个时长","sources":[{"id":"S0001","quote":"含对象与时长的原文"}]}]}。
@@ -165,21 +166,48 @@ def execute(model, cues, question, video, history, trace, scenes, index, budget,
             parts.append("未完成：" + "、".join(missing))
         return "\n\n".join(filter(None, parts))
 
-    def search(query):
-        translated = query
-        if (index.english and re.search(r"[\u4e00-\u9fff]", query)
-                and isinstance(model, MeteredModel) and model.remaining > 2):
-            if query not in queries:
-                queries[query] = rewrite(model, query)
-            translated = queries[query]
+    restricted = 0
+    requested = re.findall(r"第\s*(\d+)\s*章", question)
+    if not re.search(r"全片|其他章|其余章|跨章", question):
+        if len(requested) == 1:
+            restricted = int(requested[0])
+            if not restricted:
+                raise ValueError("章节编号从 1 开始")
+        elif (not requested and memory is not None and re.search(r"这(?:一|个)?章|本章", question)
+              and any(msg.id == "vm-chapter" for msg in history)):
+            restricted = memory.study().get("chapter", {}).get("number", 0)
+    scope = index.scope(restricted) if restricted else None
+
+    def search(query, chapter=0):
+        query = query.strip()
+        chapter = restricted or chapter
+        cross = index.english and re.search(r"[\u4e00-\u9fff]", query)
+        follow = history and re.search(r"这个|那个|这一步|这种|它|刚才|上述|这样|为什么呢|^那.{0,10}呢", query)
+        if query not in queries:
+            rewritten = query
+            if (cross or follow) and isinstance(model, MeteredModel) and model.remaining > 2:
+                try:
+                    rewritten = rewrite(model, query, history if follow else (), english=index.english)
+                except (APIError, ValueError):
+                    if trace:
+                        print("查询改写失败，保留原检索词")
+            queries[query] = rewritten
+        rewritten = queries[query]
+        options = {}
+        if rewritten != query:
+            options["original"] = query
             if trace:
-                print("跨语言查询", translated)
-        return index.search(translated)
+                print("检索改写", query, "→", rewritten)
+        if chapter:
+            options["chapter"] = chapter
+            if trace:
+                print("限定检索章节", chapter)
+        return index.expand(index.search(rewritten, **options))
 
     def show(rows):
         lines = []
         remaining = 6000
-        keys = set(terms(question))
+        keys = set(terms(normalize(question)))
         for c in rows:
             if remaining < 150:
                 lines.append("已截断，请缩小时间范围。")
@@ -200,14 +228,15 @@ def execute(model, cues, question, video, history, trace, scenes, index, budget,
         return "\n".join(lines) or "没有匹配字幕"
 
     @tool
-    def search_video(query: str) -> str:
-        """按问题或关键词搜索字幕，返回最多五段候选。仅引用确实支持回答的原文。"""
-        return show(search(query))
+    def search_video(query: str, chapter: int = 0) -> str:
+        """搜索字幕，返回前五条命中和邻近原文。chapter=0 搜索全片，正整数限定章节。"""
+        return show(search(query, chapter))
 
     @tool
     def get_transcript(start: float, end: float) -> str:
         """读取与指定秒数范围重叠的字幕，最多120秒、30段。"""
-        return show(interval(cues, start, end))
+        source = cues[scope.start:scope.stop] if scope else cues
+        return show(interval(source, start, end))
 
     @tool
     def get_frames(timestamps: list[float]) -> str:

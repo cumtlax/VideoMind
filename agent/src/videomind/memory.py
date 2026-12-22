@@ -8,7 +8,8 @@ import sys
 
 from langchain_core.messages import AIMessage, HumanMessage
 
-from videomind.retrieval import fuse, terms
+from videomind.retrieval import fuse
+from videomind.tokenization import terms
 from videomind.online import OnlineVideo
 
 

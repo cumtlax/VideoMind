@@ -18,7 +18,8 @@ def evaluate(index, cases, repeat):
                 raise ValueError(f"标注区间无字幕：{query} {start}–{end}")
         for _ in range(repeat):
             before = perf_counter()
-            hits = index.search(query)
+            hits = (index.search(query, original=case["original"]) if case.get("original")
+                    else index.search(query))
             latencies.append((perf_counter() - before) * 1000)
         matches = [next((i for i, c in enumerate(hits, 1) if c.start < end and c.end > start), 0)
                    for start, end in windows]
@@ -27,7 +28,8 @@ def evaluate(index, cases, repeat):
             ranks.append(max(1/rank if rank else 0 for rank in matches))
         else:
             negatives.append(int(not hits))
-        details.append({"query": query, "ranks": matches, "hits": [c.id for c in hits]})
+        details.append({"query": case.get("original", query), "search_query": query,
+                        "ranks": matches, "hits": [c.id for c in hits]})
     if not latencies:
         raise ValueError("评测集为空")
 
@@ -46,11 +48,16 @@ def main():
     parser.add_argument("cases", type=Path)
     parser.add_argument("--mode", choices=["keyword", "hybrid", "both"], default="both")
     parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--rewrites", type=Path, help="固定检索改写映射，离线比较原词与双查询")
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat 至少为 1")
     cues = read_srt(args.srt)
     cases = json.loads(args.cases.read_text(encoding="utf-8"))
+    if args.rewrites:
+        translations = json.loads(args.rewrites.read_text(encoding="utf-8"))
+        cases = [dict(c, query=translations[c["query"]], original=c["query"])
+                 if c["query"] in translations else c for c in cases]
     report = {}
     for mode in (["keyword", "hybrid"] if args.mode == "both" else [args.mode]):
         before = perf_counter()

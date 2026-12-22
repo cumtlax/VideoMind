@@ -176,7 +176,18 @@ python main.py examples/demo.srt --search "空值缓存多久" --retrieval keywo
 python main.py examples/demo.srt --search "空值缓存多久" --retrieval hybrid --trace
 ```
 
-检索过程见 [retrieval.py](../agent/src/videomind/retrieval.py)。BM25 按中文双字词、英文和数字匹配。语义检索将长字幕按 240 字符切分，重叠 32 字符，同时为间隔不超过 3 秒的相邻字幕构建跨句窗口。BGE 余弦相似度达到 0.5 的候选映射回原始字幕。这个阈值是经验值，仍可能漏检或误匹配。两路各取前 20 名，用倒数排名融合（RRF）返回最多 5 段。Agent 和命令行共用检索器，引用时间取自 SRT。
+详见 [retrieval.py](../agent/src/videomind/retrieval.py)。BM25 在检索时统一简繁和英文大小写，对部分英语词形做低权重匹配。跨两条字幕的中文双字词在同一语段内可共同命中。模型看到的引文仍保留原字形和原时间戳。
+
+长字幕优先按句末或空格切分，单块最长 240 字符、重叠 32 字符。相邻窗口不跨章。连续字幕还会按停顿、转场和句末组合成父语段，通常不超过 7 条、40 秒、480 字符，单条超长字幕独立处理。两路候选各取前 20 名，用 RRF 融合，再依据向量相似度、关键词覆盖、连续短语等信号重排序。相同文本优先只选一处。默认保留前 5 条，再按距离补充同一父语段的原文，总数最多 12 条。工具回包仍受字符和 token 预算限制。
+
+交互检索会在模型额度允许时补全部分追问里的指代。改写失败时沿用原词。改写后的词和原词共同参与召回。对缺少共同语段支持的英文改写，系统会限制孤立匹配。规则和相似度门槛都可能漏检。纯 `--search` 无额外聊天请求。以下命令先查看分章，再查询指定范围。
+
+~~~powershell
+python main.py examples/demo.srt --prepare --retrieval keyword
+python main.py examples/demo.srt --search "空值" --within-chapter 1 --with-context --trace
+~~~
+
+在交互模式下，先用 `/chapter 2` 查看第二章，再问“这一章为什么要这样做”。若启用了历史上下文，Agent 可以利用会话中的章号和先前问题定位。检索词、候选排名和语段补充可通过 `--trace` 检查。参见 [v12 检索报告](reports/rag-v12.md)。
 
 [embedding.py](../agent/src/videomind/embedding.py) 按分块文本和模型版本缓存向量到 .videomind/index/。连续提问复用同一份内存索引。改动字幕文字会重新编码，仅调整时间且分块内容不变时可复用向量。--refresh 可强制重建。使用 NumPy 全量计算相似度，适合单个视频。
 

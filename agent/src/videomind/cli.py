@@ -101,6 +101,8 @@ def main():
     parser.add_argument("--asr-lang", help="可选的原始语音语言代码，如 en 或 zh")
     parser.add_argument("--asr-model", choices=["tiny", "base", "small"], default="tiny")
     parser.add_argument("--refresh", action="store_true", help="重新生成本次使用的缓存")
+    parser.add_argument("--with-context", action="store_true", help="--search 时补充命中语段的相邻原文")
+    parser.add_argument("--within-chapter", type=int, metavar="N", help="--search 时限定检索第 N 章")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--chapters", action="store_true", help="生成或读取带时间的章节目录和摘要")
     mode.add_argument("--chapter", type=int, metavar="N", help="只生成或读取第 N 章，从 1 开始")
@@ -110,6 +112,10 @@ def main():
     mode.add_argument("--frame", type=float, help="仅在本机提取指定秒数的截图")
     mode.add_argument("--ask", help="在线单次提问，省略则连续提问")
     args = parser.parse_args()
+    if (args.with_context or args.within_chapter is not None) and args.search is None:
+        parser.error("--with-context 和 --within-chapter 需配合 --search")
+    if args.within_chapter is not None and args.within_chapter < 1:
+        parser.error("--within-chapter 从 1 开始")
     if args.chapters:
         args.ask = "/chapters"
     if args.chapter is not None:
@@ -190,7 +196,9 @@ def main():
         print(f"预处理耗时 {perf_counter() - started:.3f} 秒")
         return
     if args.search is not None:
-        hits = index.search(args.search)
+        hits = index.search(args.search, chapter=args.within_chapter or 0)
+        if args.with_context:
+            hits = index.expand(hits)
         print("\n".join((c.render() + " " + video.link(c.start)).rstrip() if remote else c.render()
                         for c in hits) or "没有匹配字幕")
         return

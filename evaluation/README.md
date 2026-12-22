@@ -1,5 +1,7 @@
 # 视频检索回归集
 
+v12 增加了 [RedisJSON 中文问题](redisjson_zh.json)、[PostgreSQL 中文问题](postgres_zh.json) 和[固定检索改写](rewrites.json)。改写仅由中文问题生成，用于离线复测，不参与生产查询。运行 `python scripts/benchmark_rag.py` 需要下文两份本地 SRT、逻辑复制讲座的 reference.srt 和 segmented.srt，以及本地 BGE 和 E5 模型。单个数据集可用 `python scripts/evaluate.py .videomind/dataset/postgres.srt evaluation/postgres_zh.json --mode hybrid --rewrites evaluation/rewrites.json` 评测。参见[回归对比与复现说明](../docs/reports/rag-v12.md)。
+
 从项目根目录执行。两段英文讲座来自 FOSDEM。仓库仅收录问题及时间区间，视频与字幕保存在本地 .videomind/dataset/。先按项目 README 安装环境及 BGE 模型。
 
 | 文件 | 来源 | 时长 | 字幕 |
