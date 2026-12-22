@@ -1,8 +1,24 @@
 """校验本轮原文、数值和证据编号，供问答及全片概述共用。"""
 import re
+from langchain_core.messages import HumanMessage, ToolMessage
 
 from videomind.media import stamp
 from videomind.review import check_bindings, check_durations, parse
+
+
+def visible_sources(messages, seen, pictures):
+    """只允许引用执行模型在本轮实际收到的字幕和图片，忽略历史与本地被裁掉的候选。"""
+    lines, frames = set(), {}
+    for msg in messages:
+        if isinstance(msg.content, str) and (isinstance(msg, ToolMessage) or msg.id == "vm-retrieval"):
+            lines.update(line for line in msg.content.splitlines() if line.startswith("["))
+        if isinstance(msg, HumanMessage) and isinstance(msg.content, list) and msg.id == "vm-frames":
+            for label, image in zip(msg.content[::2], msg.content[1::2]):
+                if isinstance(label, dict) and isinstance(image, dict):
+                    frames[label.get("text")] = image
+    return {key: item for key, item in seen.items()
+            if (frames.get(pictures[key][0]["text"]) == pictures[key][1]
+                if key in pictures else item.render() in lines)}
 
 
 def render_claim(data, seen, link=None, question=""):

@@ -100,8 +100,26 @@ def fit(messages, limit, schema=0):
         match = re.fullmatch(r"vm-[qa]-(\d+)", msg.id or "")
         if match:
             pairs.setdefault(int(match[1]), []).append(i)
-        elif msg.id in ("vm-note", "vm-summary", "vm-demo", "vm-chapter"):
+        elif msg.id in ("vm-note", "vm-summary", "vm-demo", "vm-chapter", "vm-progress",
+                        "vm-profile", "vm-preferences") or (msg.id or "").startswith("vm-recap-"):
             background.append(i)
+    # 相同原文在多轮工具回包中重复时保留最后一次。保留所有工具 ID，避免破坏协议。
+    if total > limit:
+        seen = set()
+        for i in reversed(range(len(rows))):
+            msg = rows[i]
+            if not isinstance(msg, ToolMessage) or not isinstance(msg.content, str):
+                continue
+            kept = []
+            for line in msg.content.splitlines():
+                if re.match(r"^\[S\d+(?:-\d+)* ", line):
+                    if line in seen:
+                        continue
+                    seen.add(line)
+                kept.append(line)
+            content = "\n".join(kept) or "重复字幕见后续工具结果。"
+            if len(content) < len(msg.content):
+                replace(i, msg.model_copy(update={"content": content}))
     rounds = [i for i, msg in enumerate(rows) if isinstance(msg, AIMessage) and msg.tool_calls]
     for n in sorted(pairs, reverse=True):
         if total <= limit:
@@ -109,6 +127,9 @@ def fit(messages, limit, schema=0):
         if n >= 2:
             for i in pairs[n]:
                 replace(i)
+    for i in reversed(background):
+        if total > limit and ((rows[i].id or "").startswith("vm-recap-") or rows[i].id == "vm-summary"):
+            replace(i)
     for start, end in zip(rounds, rounds[1:]):
         if total <= limit:
             break
@@ -124,14 +145,9 @@ def fit(messages, limit, schema=0):
                 replace(i)
         names = "、".join(call["name"] for call in rows[start].tool_calls)
         replace(start, HumanMessage(content=f"较早工具记录已压缩（仅作提示）：{names}\n" + "\n".join(handles)))
-    for n in (1, 0):
-        if total > limit:
-            for i in pairs.get(n, []):
-                replace(i)
-    for i in sorted(background, key=lambda j: rows[j].id != "vm-summary"):
-        if total <= limit:
-            break
-        replace(i)
+    if total > limit:
+        for i in pairs.get(1, []):
+            replace(i)
     # 最新回包仍过长时只裁掉完整字幕行，保留工具 ID、完整数字和原始引文。
     for i, msg in enumerate(rows):
         if total <= limit:
@@ -144,6 +160,16 @@ def fit(messages, limit, schema=0):
         while total > limit and sum(line.startswith("[S") for line in lines) > 1:
             lines.pop()
             replace(i, msg.model_copy(update={"content": "\n".join(lines) + "\n部分字幕已省略。"}))
+    # 在删除最近一轮指代信息前先尝试释放低优先级背景。
+    for kind in ("vm-profile", "vm-progress", "vm-preferences", "vm-note", "vm-chapter", "vm-demo"):
+        if total <= limit:
+            break
+        for i in background:
+            if rows[i] is not None and rows[i].id == kind:
+                replace(i)
+    if total > limit:
+        for i in pairs.get(0, []):
+            replace(i)
     if total > limit:
         raise ContextLimitError(f"必要输入约 {total} tokens，预留余量后可用 {limit}。"
                                 "请缩短问题或减少截图，或在模型支持范围内提高 --context-tokens。")

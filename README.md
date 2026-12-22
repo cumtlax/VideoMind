@@ -1,4 +1,4 @@
-# VideoMind v12
+# VideoMind v13
 
 VideoMind 是一个用 Python 和 LangChain 开发的命令行视频学习助手。输入本地视频、在线视频链接或 SRT 字幕，就可以围绕同一段内容连续提问、查看原文和时间点，或生成能在浏览器里操作的教学演示。
 
@@ -291,14 +291,18 @@ flowchart TD
 | 交互命令 | 作用 |
 | --- | --- |
 | `/history` | 查看最近 10 轮问答 |
+| `/recap [关键词]` | 查看最近或匹配关键词的早期问答摘录，最多 6 条 |
+| `/turn N` | 根据摘录中的编号查看完整原问答，例如 `/turn 2` |
 | `/state` | 查看最近查看的章节、全片概括、演示名称、文件位置及算法参数 |
 | `/chapters` | 生成或读取全部章节标题、时间范围和摘要 |
 | `/chapter N` | 查看第 N 章，从 1 起，支持继续追问 |
 | `/remember 内容` | 保存一条最多 400 字的学习备注，再次设置会覆盖原备注 |
-| `/memory` | 查看当前备注 |
-| `/forget` | 删除备注，保留历史 |
+| `/memory` | 查看手动备注、自动记录的偏好和自述学习进度 |
+| `/forget` | 删除当前视频会话的备注、自动偏好和进度，保留原问答 |
+| `/profile [内容]` | 查看或显式设置同名会话跨视频共享的偏好，最多 400 字 |
+| `/unprofile` | 删除同名会话的共享偏好 |
 | `/evidence` | 查看最近一次概括或章节摘要的原始字幕、时间和可用链接 |
-| `/clear` | 清除当前会话的历史、备注、任务进度及当前概括证据 |
+| `/clear` | 清除当前视频会话的历史、摘录、学习记录和断点，保留共享偏好和章节缓存 |
 | `/exit` | 退出程序 |
 
 用下面的命令体验连续修改演示。示例字幕提供会话来源，算法由用户指定。
@@ -316,9 +320,22 @@ flowchart TD
 
 最后一次演示应显示数组 [2,4,8,9] 和目标值 12。每次修改生成新文件。命名会话允许退出后重新执行同一启动命令继续练习。程序记录的是交付时的参数，在浏览器里临时修改的值不会回传。切换算法后使用新算法的参数。模型若误解追问，可以明确指定算法、数组和目标值。
 
-**保存过的内容和模型本轮能看到的内容有区别。** 程序优先加入学习备注、演示参数和概括，再保留最近两轮并补充早期相关问答，总计最多 5 轮。有本地向量模型时，早期问答按关键词和语义联合检索。历史中的原始引用行和生成文件的本机路径会被移除，回答视频事实时仍需获取本轮证据。
+也可以在提问处直接说明学习偏好和进度。
 
-`--history-chars` 默认给历史分配 3000 个字符，设为 0 可关闭历史和学习状态注入。`--context-tokens` 默认将每次模型请求的输入预算设为 16000 tokens，包含系统指令、问题、历史、工具定义、工具结果和图片估算。请按模型窗口为输出另留空间。`--trace` 显示估算和压缩情况。首次使用 tiktoken 可能联网下载分词表，无法读取时按 UTF-8 字节数保守估算。
+~~~text
+以后请用 Java 举例
+以后回答简洁一点
+我还没理解双指针
+我已经掌握了双指针
+/memory
+/recap 双指针
+~~~
+
+本地规则只识别部分明确的中文自述。同类偏好以后一次声明为准。“这次用 Java 举例”只用于本轮。“我还没理解双指针”会请求讲解，并在本次问答保存时标为待复习。课程进度由用户自述，系统不评定掌握程度。跨视频共享需要用 `--session` 指定同一名称，并显式输入 `/profile 先讲原理，再给例子`。
+
+历史窗口最多选入最近两轮和三条相关旧问答。更早的问答会生成可回查的本地摘录，即使超过 102 轮也能按关键词召回。原始历史可用 `/turn` 查看。历史和摘录只帮助理解问题，回答视频事实仍需取得本轮证据。详见[长对话验证](docs/reports/memory-v13.md)。
+
+`--history-chars` 默认限制历史为 3000 字符。`--history-tokens` 默认分配校正后可用输入预算的三分之一。任一上限设为 0 都能关闭历史注入，仍保存新问答。`--context-tokens` 默认给整个请求分配 16000 tokens，包含系统指令、问题、历史、工具定义、工具结果和图片估算。请为输出另留空间。使用 `--trace` 查看选中的记录和压缩情况。首次使用 tiktoken 可能联网下载分词表，无法读取时按 UTF-8 字节数保守估算。
 
 多章视频先生成各章要点，再按本轮问题分层合并。长章节可按输入预算继续拆批。单章视频的普通全片概括沿用直接分批流程。原始引文在本地校验。中文全片概述正文最多 250 个字符，附最多 3 个关键时间点。
 
@@ -332,7 +349,7 @@ flowchart TD
 | 本地转写、场景扫描、字幕解析与截图 | [prepare.py](agent/src/videomind/prepare.py) · [media.py](agent/src/videomind/media.py) |
 | 检索排序、向量编码和索引缓存 | [retrieval.py](agent/src/videomind/retrieval.py) · [embedding.py](agent/src/videomind/embedding.py) |
 | 任务规划、答案审查、用量统计 | [review.py](agent/src/videomind/review.py) · [evidence.py](agent/src/videomind/evidence.py) · [runtime.py](agent/src/videomind/runtime.py) |
-| 会话历史、断点与上下文预算 | [memory.py](agent/src/videomind/memory.py) · [context.py](agent/src/videomind/context.py) |
+| 学习记录、会话历史、断点与上下文预算 | [learning.py](agent/src/videomind/learning.py) · [memory.py](agent/src/videomind/memory.py) · [context.py](agent/src/videomind/context.py) |
 | 自动分章、章节摘要缓存与恢复 | [chapters.py](agent/src/videomind/chapters.py) |
 | 全片概括和教学演示 | [overview.py](agent/src/videomind/overview.py) · [demo.py](agent/src/videomind/demo.py) · [HTML、CSS 和 JavaScript 模板](agent/src/videomind/templates/) |
 | 检索评测和自动化测试 | [evaluate.py](agent/src/videomind/evaluate.py) · [测试目录](agent/tests/) |

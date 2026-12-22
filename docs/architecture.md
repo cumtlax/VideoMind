@@ -10,6 +10,10 @@ Agent 的工具包括 search_video、get_transcript、summarize_video、create_d
 
 应用入口负责输入、输出和参数。核心 ask 函数可以被后续服务适配层调用，当前不添加 HTTP 服务。根目录 main.py 仅作兼容入口。
 
+learning.py 从用户明确自述中提取偏好与学习进度，并为离开最近两轮的问答选取一句相关原文作为摘录。SQLite 的 extracts 和 extract_terms 保存摘录及倒排索引，指向原始 turns 编号。第一次打开旧会话时自动补建，后续随问答提交递增更新。profiles 仅保存用户主动设置的同名跨视频偏好。
+
+memory.py 先按字符和 token 两种上限选择历史。context.py 再为完整请求计算输入量、消除重复字幕并按优先级压缩。执行模型调用时记录实际输入，evidence.py 将可引用的字幕行和图片限定在本轮已送达的集合内。旧问答和摘要只能提供背景。
+
 检索与章节模块共用 tokenization.py 的分词和 chapters.py 的边界算法。Retriever.search 返回按相关性排序的原始字幕，Retriever.expand 为 Agent 补充相邻依据。初次检索、深度预检索和审查后的补查共用同一条检索路径。模型可用 search_video 的 chapter 参数限定章节。历史只用于理解指代，引用仍需匹配本轮返回的字幕原文。检索评测只统计直接命中。
 
 CLI 为每次打开的视频创建一个 ChapterBook，首次访问章节时才计算边界。Python 集成可通过 `ask(..., book=ChapterBook(cues))` 开启相同的跨会话复用。自然语言请求由模型选择 summarize_video 的全片、目录或单章模式。显式章节命令直接访问 ChapterBook，全部命中时无需初始化聊天客户端。

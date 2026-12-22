@@ -7,7 +7,7 @@ from videomind.context import DEFAULT_LIMIT, ContextBudget, schema_cost
 
 
 def job_key(question, history, strategy, vision, retrieval, context_tokens=DEFAULT_LIMIT):
-    fields = ["agent-context-v5", context_tokens, question, [(m.type, m.content) for m in history], strategy, vision,
+    fields = ["agent-context-v6", context_tokens, question, [(m.type, m.content) for m in history], strategy, vision,
               retrieval, os.getenv("BASE_URL"), os.getenv("MODEL")]
     return sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
 
@@ -37,6 +37,7 @@ class MeteredModel:
         self.usage = usage
         self.context = context or ContextBudget()
         self.schema = schema
+        self.last_input = ()
 
     @property
     def model(self):
@@ -57,6 +58,7 @@ class MeteredModel:
         if u.calls >= u.limit:
             raise ValueError("达到本次模型请求上限，可提高 --max-calls 后重试")
         messages, estimated = self.context.prepare(messages, self.schema)
+        self.last_input = tuple(messages)
         model = self.model
         u.calls += 1
         reply = model.invoke(messages)

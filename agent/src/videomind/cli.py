@@ -91,6 +91,7 @@ def main():
     parser.add_argument("--prices", type=float, nargs=2, metavar=("INPUT", "OUTPUT"),
                         help="每百万输入、输出 token 单价，用于估算费用")
     parser.add_argument("--history-chars", type=int, default=3000, help="发送给模型的历史字符上限（0 禁用）")
+    parser.add_argument("--history-tokens", type=int, help="历史输入的 token 上限，默认使用可用预算的三分之一，0 禁用")
     parser.add_argument("--context-tokens", type=int, default=DEFAULT_LIMIT,
                         help=f"每次模型请求的估算输入 token 上限（默认 {DEFAULT_LIMIT}，不含输出）")
     parser.add_argument("--strategy", choices=["auto", "fast", "deep"], default="auto",
@@ -134,6 +135,8 @@ def main():
     started = perf_counter()
     if not 0 <= args.history_chars <= 12000:
         parser.error("--history-chars 范围为 0 到 12000")
+    if args.history_tokens is not None and args.history_tokens < 0:
+        parser.error("--history-tokens 不能为负数")
     guided = args.source is None
     if guided:
         args.source = choose_source()
@@ -209,6 +212,7 @@ def main():
             print("\n资料已准备好，可以开始提问。输入 /exit 退出。")
             print("输入 /demo 根据视频生成交互课，或输入 /demo 三数之和 练习算法。")
             print("输入 /chapters 生成章节目录，或输入 /chapter 2 单独查看第二章。")
+            print("输入 /memory 查看学习偏好和进度，/recap 回顾早期对话。")
             if not args.vision:
                 print("当前使用字幕问答。查看画面可在下次启动时加 --vision。")
         chat(args, video, cues, scenes, index, memory)
@@ -257,9 +261,19 @@ def chat(args, video, cues, scenes, index, memory):
                 if args.ask is not None:
                     return
                 continue
-            history = memory.context(question, args.history_chars, index.encoder)
+            if declaration := memory.record_declaration(question):
+                print(declaration)
+                if args.ask is not None:
+                    return
+                continue
+            history_limit = (context.available // 3 if args.history_tokens is None
+                             else min(context.available, args.history_tokens))
+            history = memory.context(question, args.history_chars, index.encoder, token_budget=history_limit)
             if args.trace:
-                print(f"历史上下文 · {sum(len(m.content) for m in history)}/{args.history_chars} 字符")
+                from videomind.context import message_cost
+                print(f"历史上下文 · {sum(len(m.content) for m in history)}/{args.history_chars} 字符"
+                      f" · {sum(map(message_cost, history))}/{history_limit} tokens"
+                      f" · 选中 {', '.join(m.id for m in history) or '无'}")
             job = job_key(question, history, args.strategy, args.vision, index.backend, args.context_tokens)
             answer = ask(MeteredModel(get_model(), usage, context),
                          cues, question, video if args.vision else None,
