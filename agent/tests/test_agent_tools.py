@@ -6,6 +6,7 @@ import unittest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from videomind.core.agent import ask
+from videomind.core.context import ContextBudget
 from videomind.memory import Memory
 from videomind.rag.retrieval import Retriever
 from videomind.core.runtime import MeteredModel, Usage
@@ -42,7 +43,7 @@ class AgentToolsTests(unittest.TestCase):
         usage = Usage(limit=2)
         # 选择工具本身和工具内部的请求使用同一个计数器。
         cues = CUES * 800
-        result = ask(MeteredModel(raw, usage), cues, "写段导读",
+        result = ask(MeteredModel(raw, usage, ContextBudget(16000)), cues, "写段导读",
                      index=Retriever(cues, "keyword"))
         self.assertIn("至少需要", result)
         self.assertNotIn("关键时间点", result)

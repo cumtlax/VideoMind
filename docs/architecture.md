@@ -1,6 +1,12 @@
-# VideoMind v21 架构
+# VideoMind v22 架构
 
 VideoMind 在一个 Python 进程中处理视频和连续问答。命令行负责接收输入和显示结果，问答服务负责一次学习会话，Agent 负责决定如何取证和交付答案。PostgreSQL 和 pgvector 保存字幕、向量与命名会话。后台线程可以在用户提问时继续转写。
+
+## 会话和视频边界
+
+`conversation.py` 管理一个对话，`service.Session` 管理一个视频。来源从用户输入中提取，模型的 `load_video` 只能选择已有编号。新视频成功准备后关闭旧时间轴的后台任务，保留分段缓存。命名会话由 PostgreSQL 的 `session_videos` 保存来源及最近访问顺序，匿名会话共享临时表。学习位置保存在对应媒体的 `study.cursor`，与后台转写进度分别记录。跨视频比较分别检索并为证据编号加 A、B 前缀，比较结果不写入单视频的历史。
+
+全片摘要先逐章校验。超过 8 章时以连续 6 章为一组生成阶段摘要，缓存到 `.videomind/stages/`。缓存键包含章节指纹和实际摘要，最后一次汇总才加入用户问题及历史。默认输入预算 128000 tokens，默认每轮最多 96 次模型请求。
 
 ## 一次提问如何执行
 
@@ -8,7 +14,9 @@ VideoMind 在一个 Python 进程中处理视频和连续问答。命令行负�
 
 ~~~mermaid
 flowchart TD
-    CLI["main.py → cli.py"] --> S["service.py · Session"]
+    CLI["main.py → cli.py"] --> C["conversation.py · Conversation"]
+    C --> D
+    C --> S["service.py · Session"]
     S --> V["video · 字幕、分段和时间轴"]
     V --> R["rag · 检索索引"]
     S --> M["memory · 学习记录和历史"]

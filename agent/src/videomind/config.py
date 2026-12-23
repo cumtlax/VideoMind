@@ -17,14 +17,22 @@ def load_environment(path=Path(".env")):
         os.environ.update({key: value for key, value in values.items() if value and value.strip()})
 
 
+def setting(name, default, minimum=0):
+    key = "VIDEOMIND_" + name
+    raw = os.getenv(key, str(default)).strip()
+    if not raw.isascii() or not raw.isdecimal() or len(raw) > 9 or int(raw) < minimum:
+        raise ValueError(f".env 中 {key} 需要填写不小于 {minimum} 的整数")
+    return int(raw)
+
+
 @dataclass(frozen=True)
 class SessionOptions:
     """可独立于命令行构造的问答设置。"""
 
     strategy: str = "auto"
-    max_calls: int = 22
-    history_chars: int = 3000
-    history_tokens: int | None = None
+    max_calls: int = 96
+    history_chars: int = 30000
+    history_tokens: int | None = 32000
     context_tokens: int = DEFAULT_LIMIT
     vision: bool = False
     trace: bool = False
@@ -53,7 +61,8 @@ def model_from_env():
     values = [(value or "").strip() for value in (os.getenv("API_KEY"), *model_identity())]
     if not all(values):
         raise ValueError("请设置环境变量 API_KEY、BASE_URL、MODEL")
-    return ChatOpenAI(api_key=values[0], base_url=values[1], model=values[2], timeout=45, max_retries=0)
+    return ChatOpenAI(api_key=values[0], base_url=values[1], model=values[2], timeout=120, max_retries=0,
+                      max_tokens=setting("MAX_OUTPUT_TOKENS", 8192, 1))
 
 
 def configure_memory(args):

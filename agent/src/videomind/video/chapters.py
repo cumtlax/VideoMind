@@ -47,7 +47,7 @@ class Chapter:
                 key, quote = ref["id"], ref["quote"]
                 if not isinstance(key, str) or not re.fullmatch(r"S\d+(?:-\d+)*", key):
                     raise ValueError("无效字幕编号")
-                base = originals[key.split("-")[0]]
+                base = originals.get(key) or originals[key.split("-")[0]]
                 if (not isinstance(quote, str) or not quote.strip() or quote not in base.text
                         or (base.id == key and quote != base.text)):
                     raise ValueError("缓存引用与当前字幕不一致")
@@ -70,6 +70,9 @@ class Chapter:
 
     def build(self, model, link, trace):
         overview = summarize(model, self.cues, PROMPT, trace=trace, chapter=True)
+        return self.save(overview, link)
+
+    def save(self, overview, link):
         if not overview.complete or not overview.claims:
             raise ValueError(overview.brief)
         # 只保留经过校验的字段，不缓存聊天历史、模型原始响应或带来源参数的链接。
@@ -153,6 +156,25 @@ class ChapterBook:
         if len(self.chapters) == 1:
             return summarize(model, self.cues, question, history, self.link, self.trace)
         rows = self.prepare(model)
+        # 长课先按连续章节汇总，阶段缓存仅依赖已校验的章摘要，不混入个人提问。
+        if len(rows) > 8:
+            stages = []
+            for start in range(0, len(rows), 6):
+                block = rows[start:start + 6]
+                if len(block) == 1:
+                    stages.extend(block)
+                    continue
+                prompt = "按时间顺序归纳这组章节的核心概念、步骤与结论，保留各章关键依据。"
+                key = digest(["stage-v1", prompt, [(ch.path.stem, row.claims) for ch, row, _ in block]])
+                refs = {k: cue for _, _, seen in block for k, cue in seen.items()}
+                stage = Chapter(start, list(refs.values()), Path(".videomind/stages") / f"{key}.json")
+                cached = None if self.refresh else stage.load(self.link)
+                if cached is None:
+                    claims = [compact({"claims": row.claims}) for _, row, _ in block]
+                    result = combine(model, claims, refs, prompt, self.link, self.trace)
+                    cached = stage.save(result, self.link)
+                stages.append((stage, *cached))
+            rows = stages
         groups = [compact({"claims": row.claims}) for _, row, _ in rows]
         evidence = {k: cue for _, _, seen in rows for k, cue in seen.items()}
         return combine(model, groups, evidence, question, self.link, self.trace, history=history)

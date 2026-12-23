@@ -6,6 +6,14 @@ from videomind.storage.postgres import Postgres
 
 
 class MemoryStore(Postgres):
+    def for_media(self, scope):
+        """匿名对话切换视频时共享临时表，只由最初的连接持有者释放。"""
+        if self.scope[1] or scope[1]:
+            raise ValueError("仅匿名会话可复用临时表")
+        store = object.__new__(type(self))
+        store.scope, store.conn, store.pool = scope, self.conn, self.pool
+        return store
+
     def checkpoint(self, job):
         row = self.execute(
             "SELECT state FROM pending WHERE media=%s AND session=%s AND job=%s", (*self.scope, job)
@@ -136,6 +144,6 @@ class MemoryStore(Postgres):
             self.execute("DELETE FROM turns WHERE media=%s AND session=%s", self.scope)
         else:
             self.execute(
-                "DELETE FROM study WHERE media=%s AND session=%s AND field IN ('preferences','progress')",
+                "DELETE FROM study WHERE media=%s AND session=%s AND field IN ('preferences','progress','cursor','chapter')",
                 self.scope,
             )

@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from videomind.core.agent import ask
+from videomind.core.context import ContextBudget
 from videomind.video.media import Cue
 from videomind.generation.overview import batches, summarize
 from videomind.rag.retrieval import Retriever
@@ -53,7 +54,7 @@ class OverviewTests(unittest.TestCase):
         model = scripted(GOOD)
         cues = [Cue(f"S{i}", i, i+1, "很多资料"*700) for i in range(10)]
         with self.assertRaisesRegex(ValueError, "至少需要"):
-            summarize(MeteredModel(model, Usage(limit=1)), cues, "总结这个视频")
+            summarize(MeteredModel(model, Usage(limit=1), ContextBudget(16000)), cues, "总结这个视频")
         model.invoke.assert_not_called()
 
     def test_hallucinated_citation_rejected(self):

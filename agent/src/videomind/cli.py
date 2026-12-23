@@ -8,7 +8,7 @@ from time import perf_counter
 from openai import APIError
 
 from videomind.commands import expand_shortcut
-from videomind.config import SessionOptions, configure_memory, load_environment
+from videomind.config import SessionOptions, configure_memory, load_environment, setting
 from videomind.core.context import DEFAULT_LIMIT
 from videomind.core.evidence import wants_evidence
 from videomind.core.runtime import Usage
@@ -26,7 +26,6 @@ from videomind.video.chapters import ChapterBook
 from videomind.video.media import extract
 from videomind.video.online import OnlineVideo, canonical_url
 from videomind.video.prepare import cache_dir, previews, scene_times
-from videomind.video.timeline import time_range
 
 
 def clean_input(value):
@@ -71,7 +70,7 @@ def choose_source():
 
 def build_parser():
     parser = argparse.ArgumentParser(description="VideoMind · 在线和本地视频问答")
-    parser.add_argument("source", nargs="?", help="视频链接、本地视频或 SRT，省略时进入选择菜单")
+    parser.add_argument("source", nargs="?", help="视频链接、本地视频或 SRT，省略时直接对话")
     parser.add_argument("--sub-lang", default="auto", help="平台字幕语言，如 zh 或 en")
     parser.add_argument("--cookies", type=Path, help="可选的本地 Netscape 格式 Cookie 文件")
     parser.add_argument("--srt", type=Path, help="另行指定字幕，默认与视频同名")
@@ -80,13 +79,13 @@ def build_parser():
     parser.add_argument("--evidence", action="store_true", help="回答时展开原始字幕依据和链接")
     parser.add_argument("--session", help="指定会话名以保存和恢复问答，默认仅在进程内保留")
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=2, help="预览抽帧并发数")
-    parser.add_argument("--max-calls", type=int, default=22,
-                        help="单次提问的模型调用上限（正整数，默认 22）")
+    parser.add_argument("--max-calls", type=int, default=setting("MAX_CALLS", 96, 1),
+                        help="单次提问的模型调用上限（正整数，默认 96）")
     parser.add_argument("--prices", type=float, nargs=2, metavar=("INPUT", "OUTPUT"),
                         help="每百万输入、输出 token 单价，用于估算费用")
-    parser.add_argument("--history-chars", type=int, default=3000, help="发送给模型的历史字符上限（0 禁用）")
-    parser.add_argument("--history-tokens", type=int, help="历史输入的 token 上限，默认使用可用预算的三分之一，0 禁用")
-    parser.add_argument("--context-tokens", type=int, default=DEFAULT_LIMIT,
+    parser.add_argument("--history-chars", type=int, default=setting("HISTORY_CHARS", 30000), help="发送给模型的历史字符上限（0 禁用）")
+    parser.add_argument("--history-tokens", type=int, default=setting("HISTORY_TOKENS", 32000), help="历史输入的 token 上限，默认 32000，0 禁用")
+    parser.add_argument("--context-tokens", type=int, default=setting("CONTEXT_TOKENS", DEFAULT_LIMIT, 2048),
                         help=f"每次模型请求的估算输入 token 上限（默认 {DEFAULT_LIMIT}，不含输出）")
     parser.add_argument("--strategy", choices=["auto", "fast", "deep"], default="auto",
                         help="自动判断、快速问答或规划后逐项核验")
@@ -141,17 +140,22 @@ def main():
     if args.prices and not all(math.isfinite(x) and x >= 0 for x in args.prices):
         parser.error("单价必须是非负有限数值")
     started = perf_counter()
-    if not 0 <= args.history_chars <= 12000:
-        parser.error("--history-chars 范围为 0 到 12000")
+    if not 0 <= args.history_chars <= 1000000:
+        parser.error("--history-chars 范围为 0 到 1000000")
     if args.history_tokens is not None and args.history_tokens < 0:
         parser.error("--history-tokens 不能为负数")
-    guided = args.source is None
-    if guided:
+    conversation_request = (args.ask is None or not args.source or
+                            args.ask.strip().partition(" ")[0] in {"/resume", "/switch", "/videos", "/chat"})
+    if not args.prepare and args.search is None and args.frame is None and conversation_request:
+        from videomind.conversation import dialogue
+        configure_memory(args)
+        with use_database(args.memory_dsn):
+            dialogue(args)
+        return
+    if not args.source:
         args.source = choose_source()
-        if args.source is None:
-            print("已退出 VideoMind。")
+        if not args.source:
             return
-        print("正在准备视频资料，首次转写或建索引可能需要一些时间…")
     remote = args.source.lower().startswith(("https://", "http://"))
     if remote:
         if args.cookies and not args.cookies.is_file():
@@ -178,14 +182,13 @@ def main():
         parser.error(str(exc))
     with use_database(args.memory_dsn):
         with prepare_video(args, video) as (timeline, subtitle, region):
-            ready(args, video, timeline, subtitle, region, guided, started)
+            ready(args, video, timeline, subtitle, region, started)
 
 
-def ready(args, video, timeline, subtitle, region, guided, started):
+def ready(args, video, timeline, subtitle, region, started):
     remote = isinstance(video, OnlineVideo)
     stream = timeline.stream
     chapter_only = chapter_command(args.ask)
-    interactive = args.ask is None and not args.prepare and args.search is None
     if args.ask is not None and args.ask.strip().startswith("/") and not demo_command(args.ask) and not chapter_only:
         with open_memory(args, timeline) as memory:
             if args.ask.strip() == "/progress":
@@ -195,14 +198,11 @@ def ready(args, video, timeline, subtitle, region, guided, started):
                 print(memory.command(args.ask))
         return
     view = initial_view(args, timeline, region)
-    lazy = args.on_demand and interactive and not region
     cues, index = view.cues, view.index
     if args.prepare or args.trace:
         print(f"字幕 {subtitle} · {len(cues)} 段")
     if stream:
         print(timeline.status())
-    if lazy:
-        print("按需模式，请先输入 /range 00:00 01:30 或直接询问带时间范围的问题。")
     if view.coverage and region:
         print(view.coverage)
     scenes = []
@@ -234,77 +234,19 @@ def ready(args, video, timeline, subtitle, region, guided, started):
         return
 
     with open_memory(args, timeline) as memory:
-        if stream and interactive and not region and not args.on_demand:
-            timeline.background()
-        if interactive:
-            print("输入 /progress 查看进度，/range 10:00 12:00 定位时间，/all 处理全片。")
-        if guided:
-            print("可以开始提问。输入 /exit 退出。" if stream or region or lazy else "\n资料已准备好，可以开始提问。输入 /exit 退出。")
-            print("输入 /demo 根据视频生成交互课，或输入 /demo 三数之和 练习算法。")
-            print("输入 /chapters 生成章节目录，或输入 /chapter 2 单独查看第二章。")
-            print("输入 /memory 查看学习偏好和进度，/recap 回顾早期对话。")
-            if not args.vision:
-                print("当前使用字幕问答。查看画面可在下次启动时加 --vision。")
         session = Session(timeline, view, memory, video=video, scenes=scenes, region=region,
                           options=SessionOptions.from_args(args))
-        chat(args, session)
-
-
-def chat(args, session):
-    timeline, memory = session.timeline, session.memory
-    if args.ask is None:
-        from videomind.terminal import question_reader
-        read = question_reader()
-    while True:
-        view, region = session.view, session.region
-        question = (args.ask if args.ask is not None else expand_shortcut(read())).strip()
-        if not question or question == "/exit":
-            return
-        if question == "/progress":
-            print(timeline.status())
-            if region:
-                print(view.coverage)
-            continue
-        if question == "/all" or question.split()[0] == "/range":
-            try:
-                selected = None if question == "/all" else time_range(question.split()[1:])
-                view = session.select(selected)
-                print(view.coverage or timeline.status())
-            except (OSError, ValueError) as exc:
-                print(exc)
-            continue
-        chapter_request = chapter_command(question)
-        if question.startswith("/") and not demo_command(question) and not chapter_request:
-            print(memory.command(question, encoder=view.index.encoder if view.index else None))
-            if args.ask is not None:
-                return
-            continue
         usage = Usage(args.max_calls)
-        started = perf_counter()
         try:
-            result = session.answer(question, usage)
+            result = session.answer(args.ask, usage)
             print(result.text)
-            if result.evidence and (args.evidence or wants_evidence(question)):
+            if result.evidence and (args.evidence or wants_evidence(args.ask)):
                 print(result.evidence)
-            elif args.ask is None and result.chapter:
-                print("输入 /evidence 查看本次章节依据。")
         except APIError as exc:
-            message = f"模型请求失败 {type(exc).__name__}，检查服务地址、鉴权、工具和图片支持。"
-            if args.ask is not None:
-                raise ValueError(message) from None
-            print(message)
-            continue
-        except ValueError as exc:
-            if args.ask is not None:
-                raise
-            print(f"本次回答未完成。{exc}\n可以重新提问，或输入 /exit 退出。")
-            continue
+            raise ValueError(f"模型请求失败 {type(exc).__name__}，检查服务地址、鉴权、工具和图片支持。") from None
         finally:
             if args.trace or args.prices:
-                print(f"{usage.summary(args.prices)}，耗时 {perf_counter()-started:.3f} 秒",
-                      file=sys.stderr)
-        if args.ask is not None:
-            return
+                print(f"{usage.summary(args.prices)}，耗时 {perf_counter()-started:.3f} 秒", file=sys.stderr)
 
 
 def run():

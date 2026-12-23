@@ -9,7 +9,7 @@ import tiktoken
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
-DEFAULT_LIMIT = 16000
+DEFAULT_LIMIT = 128000
 IMAGE_COST = 1024
 
 

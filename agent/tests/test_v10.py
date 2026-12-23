@@ -107,12 +107,12 @@ class ReliabilityTests(unittest.TestCase):
         model = scripted({"tasks": [task, FILTER]}, calls(("summarize_video", "概括")), GOOD,
                          {"results": ["R1"]})
         args = dict(job="resume", strategy="deep", index=self.index)
-        with closing(Memory(ROOT / "demo.srt", CUES, "course")) as m:
+        with closing(Memory(ROOT / "demo.srt", CUES, Path.cwd().name)) as m:
             with self.assertRaisesRegex(ValueError, "模型请求上限"):
                 ask(MeteredModel(model, Usage(4)), CUES, "分别介绍", memory=m, **args)
             expected = m.command("/evidence")
             self.assertIn("[S0002]", expected)
-        with closing(Memory(ROOT / "demo.srt", CUES, "course")) as m:
+        with closing(Memory(ROOT / "demo.srt", CUES, Path.cwd().name)) as m:
             second = scripted({"answer":"布隆过滤器","sources":[{"id":"S0003","quote":"布隆过滤器"}]}, PASS)
             ask(second, CUES, "分别介绍", memory=m, **args)
             self.assertIn(expected, m.command("/evidence"))

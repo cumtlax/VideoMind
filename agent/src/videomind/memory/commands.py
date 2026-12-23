@@ -4,6 +4,7 @@ from pathlib import Path
 
 from videomind.commands import help_text
 from videomind.memory.learning import progress_text
+from videomind.video.media import stamp
 
 
 def command(memory, line, *, encoder=None):
@@ -51,6 +52,8 @@ def command(memory, line, *, encoder=None):
         lines = []
         if progress := progress_text(state):
             lines.append(progress)
+        if cursor := state.get("cursor"):
+            lines.append(f"上次学到　{stamp(cursor)}")
         if chapter := state.get("chapter"):
             lines.append(f"最近查看　第 {chapter['number']} 章  {chapter['title']}")
         if "summary" in state:

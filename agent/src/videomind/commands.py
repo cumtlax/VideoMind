@@ -17,9 +17,13 @@ class Command:
 
 COMMANDS = (
     Command("/help", "查看全部命令"),
+    Command("/videos", "查看当前会话的视频"),
+    Command("/switch", "切换视频", "编号或标题"),
+    Command("/resume", "继续上次学习"),
     Command("/summary", "概括视频内容"),
     Command("/chapters", "查看章节目录"),
     Command("/chapter", "概括指定章节", "章号"),
+    Command("/chat", "普通聊天", "问题"),
     Command("/demo", "生成交互演示", "[主题]"),
     Command("/memory", "查看学习记忆"),
     Command("/history", "查看近期问答"),

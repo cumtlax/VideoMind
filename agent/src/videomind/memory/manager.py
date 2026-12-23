@@ -33,14 +33,15 @@ def media_key(source, cues):
 
 
 class Memory:
-    def __init__(self, source, cues, session=None, *, media_id=None):
+    def __init__(self, source, cues, session=None, *, media_id=None, temporary=None):
         self.last_evidence = ""
         self.answer_evidence = ""
         self.updates = {}
         if session is not None and (not session.strip() or len(session) > 64):
             raise ValueError("会话名需要 1 到 64 个字符")
         self.scope = (media_id or media_key(source, cues), (session or "").strip())
-        self.db = MemoryStore(self.scope)
+        self.db = MemoryStore(self.scope) if temporary is None else temporary.for_media(self.scope)
+        self.owns_connection = temporary is None
         try:
             self.archive = Archive(self.db, self.scope, digest, usable, detail)
             with self.db:
@@ -50,7 +51,8 @@ class Memory:
             raise
 
     def close(self):
-        self.db.close()
+        if self.owns_connection:
+            self.db.close()
 
     def checkpoint(self, job):
         return self.db.checkpoint(job)

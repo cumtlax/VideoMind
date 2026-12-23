@@ -15,6 +15,11 @@ _pools = {}
 _lock = Lock()
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS session_videos (
+    id BIGSERIAL PRIMARY KEY, session TEXT NOT NULL, source TEXT NOT NULL,
+    subtitle TEXT, title TEXT NOT NULL, touched TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE(session, source)
+);
 CREATE TABLE IF NOT EXISTS turns (
     id BIGSERIAL PRIMARY KEY, media TEXT, session TEXT, question TEXT, answer TEXT
 );
