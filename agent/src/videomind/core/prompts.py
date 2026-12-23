@@ -1,5 +1,3 @@
-import re
-
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from videomind.tools.search import search
@@ -27,7 +25,7 @@ summarize_video 和 create_demo 返回带 R 编号的结果。先完成用户全
 检索时保留问题中的关键概念，可换词重试。先补全追问的指代。限定某一章时给 search_video 传 chapter。检索结果先列直接命中，再列邻近原文，按时间理解前后关系。时间参数单位为秒。
 涉及屏幕、图表、代码时需要图片，禁止凭字幕猜画面。没有抽帧工具时说明无法核实画面。
 最后直接输出纯 JSON，格式 {"answer":"回答","sources":[{"id":"S0001","quote":"连续原文"}]}。
-时长回答要给出原文对象名 subject，不同对象分开，格式 {"claims":[{"subject":"对象原名","answer":"对象及单个时长","sources":[{"id":"S0001","quote":"含对象与时长的原文"}]}]}。
+时长回答请直接写“对象原名 数字 单位”，不要加解释前缀，并给出原文对象名 subject，不同对象分开，格式 {"claims":[{"subject":"对象原名","answer":"对象及单个时长","sources":[{"id":"S0001","quote":"含对象与时长的原文"}]}]}。
 每条结论只能引用自身的依据。时长来自图片时单独引用图片。不要使用省略号拼接引文。
 仅引用本轮返回的编号。图片引用使用 F 编号，quote 留空。证据不足时 sources 为空列表。
 禁止编造引文或时间，程序会补充出处。"""
@@ -35,11 +33,7 @@ summarize_video 和 create_demo 返回带 R 编号的结果。先完成用户全
 
 def initial_messages(ctx: ToolContext, task, scenes):
     hints = ""
-    if (
-        not ctx.coverage
-        and ctx.book is not None
-        and re.search(r"章节|第.{1,4}章|目录|chapter", ctx.question, re.I)
-    ):
+    if not ctx.coverage and ctx.book is not None:
         chapters = ctx.book.chapters
         hints = f"本视频共 {len(chapters)} 章。" + " ".join(c.label for c in sample(chapters, 12))
     if ctx.video and scenes:

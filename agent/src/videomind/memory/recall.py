@@ -1,7 +1,7 @@
 """分段语义检索与按意图加权的历史召回。"""
 
 from videomind.memory.learning import usable
-from videomind.memory.policy import intent, score
+from videomind.memory.policy import score
 from videomind.rag.embedding import E5_REVISION, REVISION
 from videomind.rag.rerank import fuse
 from videomind.rag.tokenization import normalize
@@ -33,10 +33,10 @@ def semantic(db, query, encoder):
     return [(i, q, a) for i, q, a, distance in hits if 1 - distance >= threshold]
 
 
-def recall(archive, query, encoder, limit=3):
+def recall(archive, query, encoder, limit=3, kind="topic"):
     if limit <= 0:
         return []
-    kind = intent(query).kind if query else "review"
+    kind = kind if query else "review"
     lexical = archive.find(query, limit=20)
     dense = semantic(archive.db, query, encoder) if encoder is not None and query else []
     # 同时命中时保留实际包含查询词的原句。

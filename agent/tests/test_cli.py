@@ -5,6 +5,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
+from videomind.core.decision import video_task, load_video
 from videomind.cli import choose_source, main
 from videomind.video.online import OnlineVideo
 from tests.test_review import CUES, GOOD, scripted
@@ -15,6 +16,9 @@ EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 
 
 class CliTests(unittest.TestCase):
+    def setUp(self):
+        self.decide = self.enterContext(patch("videomind.conversation.Conversation.decide", return_value=video_task()))
+
     def test_evidence_command_reuses_checked_answer(self):
         model = summary_model(GOOD)
         argv = ["main.py", str(EXAMPLES / "demo.srt"), "--retrieval", "keyword"]
@@ -63,7 +67,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(choose_source(), "https://www.youtube.com/watch?v=abcdefghijk")
 
     def test_exit_before_preprocessing(self):
-        for answers in [["/exit"], ["1", "/exit"], ["2", "/exit"]]:
+        for answers in [["/exit"]]:
             with patch.object(sys, "argv", ["main.py"]), \
                     patch("builtins.input", side_effect=answers), \
                     patch("videomind.video.timeline.Retriever") as index, redirect_stdout(StringIO()):
@@ -71,7 +75,8 @@ class CliTests(unittest.TestCase):
                 index.assert_not_called()
 
     def test_menu_local_then_question(self):
-        answers = ["1", str(EXAMPLES / "demo.mp4"), "空值缓存多久", "/exit"]
+        self.decide.side_effect = [load_video(), video_task(), video_task()]
+        answers = [str(EXAMPLES / "demo.mp4"), "空值缓存多久", "/exit"]
         with patch.object(sys, "argv", ["main.py", "--retrieval", "keyword"]), \
                 patch("builtins.input", side_effect=answers), \
                 patch("videomind.config.model_from_env"), \
@@ -84,7 +89,8 @@ class CliTests(unittest.TestCase):
         self.assertIn("缓存60秒", output.getvalue())
 
     def test_menu_link_then_question(self):
-        answers = ["2", "https://youtu.be/abcdefghijk", "视频讲什么", "/exit"]
+        self.decide.side_effect = [load_video(), video_task()]
+        answers = ["https://youtu.be/abcdefghijk", "视频讲什么", "/exit"]
         with patch.object(sys, "argv", ["main.py", "--vision", "--retrieval", "keyword"]), \
                 patch("builtins.input", side_effect=answers), \
                 patch.object(OnlineVideo, "subtitles", return_value=(CUES, EXAMPLES / "demo.srt")), \
@@ -96,7 +102,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(ask.call_args.args[2], "视频讲什么")
 
     def test_interactive_error_keeps_question_loop(self):
-        answers = ["1", str(EXAMPLES / "demo.mp4"), "第一次", "再问一次", "/exit"]
+        self.decide.side_effect = [load_video(), video_task(), video_task()]
+        answers = [str(EXAMPLES / "demo.mp4"), "第一次", "再问一次", "/exit"]
         with patch.object(sys, "argv", ["main.py", "--retrieval", "keyword"]), \
                 patch("builtins.input", side_effect=answers), \
                 patch("videomind.config.model_from_env"), \

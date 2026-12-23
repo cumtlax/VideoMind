@@ -20,7 +20,7 @@ from videomind.memory import Memory
 from videomind.video.online import OnlineVideo
 from videomind.generation.overview import summarize
 from videomind.rag.retrieval import Retriever
-from videomind.core.planner import requested_outputs
+from videomind.core.decision import video_task
 from videomind.core.runtime import MeteredModel, Usage
 from tests.test_agent_tools import calls
 from tests.test_evidence import request
@@ -47,12 +47,12 @@ class ReliabilityTests(unittest.TestCase):
 
     def test_local_question_and_negation_do_not_force_outputs(self):
         for q in ["概括视频中关于缓存穿透的那一段", "不要生成动画", "老师演示了什么？"]:
-            self.assertFalse(requested_outputs(q), q)
+            self.assertFalse(video_task().required, q)
 
     def test_combination_keeps_requested_literal_quote(self):
         model = scripted(request("空值缓存"), calls(("summarize_video", "概括")), GOOD,
                          dict(GOOD, results=["R1"]))
-        answer = ask(model, CUES, "概括视频内容，附空值缓存的原文", index=self.index)
+        answer = ask(model, CUES, "概括视频内容，附空值缓存的原文", decision=video_task(summary=True, evidence=True), index=self.index)
         self.assertIn("关键时间点", answer)
         self.assertIn("[S0002]", answer)
 
@@ -66,7 +66,7 @@ class ReliabilityTests(unittest.TestCase):
     def test_cli_accepts_explicit_budget_above_22(self):
         argv = ["main.py", str(ROOT / "demo.srt"), "--max-calls", "48",
                 "--retrieval", "keyword", "--ask", "空值缓存多久"]
-        with patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as out, \
+        with patch("videomind.conversation.Conversation.decide", return_value=video_task()), patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as out, \
                 patch("videomind.config.model_from_env", return_value=scripted(request("空值缓存"), GOOD)):
             main()
         self.assertIn("60 秒", out.getvalue())
@@ -74,7 +74,7 @@ class ReliabilityTests(unittest.TestCase):
     def test_visual_question_cannot_finish_with_subtitle_summary(self):
         model = scripted(calls(("summarize_video", "概括")), GOOD, {"results": ["R1"]},
                          {"sources": []}, {"sources": []})
-        answer = ask(model, CUES, "画面中的锁过期时间是多少？", video=ROOT / "demo.mp4", index=self.index)
+        answer = ask(model, CUES, "画面中的锁过期时间是多少？", video=ROOT / "demo.mp4", decision=video_task(visual=True), index=self.index)
         self.assertNotIn("60 秒", answer)
         self.assertNotIn("关键时间点", answer)
 
@@ -83,21 +83,21 @@ class ReliabilityTests(unittest.TestCase):
                                                   "args":{"timestamps":[14]}}])
         model = scripted(calls(("summarize_video", "概括全片")), GOOD, {"results":["R1"]},
                          frame, {"results":["R1"],"answer":"锁过期为30秒","sources":[{"id":"F1"}]})
-        answer = ask(model, CUES, "概括视频，并说明画面中的锁过期时间", ROOT / "demo.mp4", index=self.index, include_evidence=True)
+        answer = ask(model, CUES, "概括视频，并说明画面中的锁过期时间", ROOT / "demo.mp4", decision=video_task(visual=True, summary=True), index=self.index, include_evidence=True)
         self.assertIn("[F1]", answer)
         self.assertIn("关键时间点", answer)
 
     def test_combined_request_recovers_omitted_demo(self):
         model = scripted(calls(("summarize_video", "概括")), GOOD, {"results": ["R1"]},
                          calls(("create_demo", "三数之和")), {"results": ["R1", "R2"]})
-        result = ask(model, CUES, "概括视频内容，并生成三数之和的动态演示", index=self.index)
+        result = ask(model, CUES, "概括视频内容，并生成三数之和的动态演示", decision=video_task(summary=True, demo=True), index=self.index)
         self.assertTrue(Path(result.splitlines()[-1]).is_file())
         self.assertIn("关键时间点", result)
 
     def test_partial_selection_uses_existing_outputs_without_repeating_tools(self):
         model = scripted(calls(("summarize_video", "概括"), ("create_demo", "两数之和")), GOOD,
                          {"results": ["R2"]})
-        result = ask(model, CUES, "概括视频并生成动态演示", index=self.index)
+        result = ask(model, CUES, "概括视频并生成动态演示", decision=video_task(summary=True, demo=True), index=self.index)
         self.assertIn("关键时间点", result)
         self.assertIn(".html", result)
         self.assertEqual(model.invoke.call_count, 3)

@@ -6,6 +6,7 @@ from unittest.mock import Mock
 from langchain_core.messages import AIMessage
 
 from videomind.core.agent import ask
+from videomind.core.decision import video_task
 from videomind.video.media import read_srt
 from videomind.rag.retrieval import Retriever
 
@@ -36,7 +37,7 @@ class ReviewTests(unittest.TestCase):
         model = scripted({"tasks": [TTL, FILTER]}, GOOD, PASS, bad,
                          {"passed": False, "reason": "否定与原文冲突", "query": "商品编号"},
                          dict(bad, answer="考虑布隆过滤器"), PASS)
-        answer = ask(model, CUES, "分别说明空值缓存时长和编号变化的处理", index=self.index, include_evidence=True)
+        answer = ask(model, CUES, "分别说明空值缓存时长和编号变化的处理", decision=video_task(deep=True), index=self.index, include_evidence=True)
         self.assertIn("00:00:03.000", answer)
         self.assertIn("考虑布隆过滤器", answer)
         self.assertNotIn("不用过滤器", answer)
@@ -47,7 +48,7 @@ class ReviewTests(unittest.TestCase):
     def test_one_failed_task_keeps_verified_answer(self):
         empty = {"answer": "未知", "sources": []}
         model = scripted({"tasks": [TTL, FILTER]}, GOOD, PASS, empty, empty)
-        result = ask(model, CUES, "分别说明两项", index=self.index)
+        result = ask(model, CUES, "分别说明两项", decision=video_task(deep=True), index=self.index)
         self.assertIn("60 秒", result)
         self.assertIn("无法确认", result)
         self.assertEqual(model.invoke.call_count, 5)

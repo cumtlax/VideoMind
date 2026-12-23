@@ -30,6 +30,7 @@ class ToolContext:
     visual: bool
     required: set
     need_quote: bool
+    rewrite_followup: bool = False
     seen: dict = field(default_factory=dict)
     images: list = field(default_factory=list)
     pictures: dict = field(default_factory=dict)

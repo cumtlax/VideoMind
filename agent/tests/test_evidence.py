@@ -8,7 +8,8 @@ from langchain_core.messages import AIMessage
 import numpy as np
 
 from videomind.core.agent import ask
-from videomind.core.evidence import render, wants_evidence
+from videomind.core.evidence import render
+from videomind.core.decision import video_task
 from videomind.video.media import Cue
 from videomind.rag.retrieval import Retriever
 from videomind.core.claims import check_durations
@@ -28,17 +29,15 @@ class EvidenceTests(unittest.TestCase):
                  "sources": [{"id": "S400042", "quote": cues[0].text}]}
         for question in ("最后一段字幕讲了什么？", "不用展示字幕原文", "请列出字幕原文"):
             answer = ask(scripted(request("切分器"), draft), cues, question,
+                         decision=video_task(evidence=question == "请列出字幕原文"),
                          index=Retriever(cues, "keyword"), link=lambda t: f"https://example.org?t={t}")
             self.assertTrue(answer.startswith("老师接着讲解如何切分文档。"))
             for part in ("[S400042]", "https://", cues[0].text, "00:07:18"):
                 self.assertEqual(part in answer, question == "请列出字幕原文")
 
-    def test_evidence_requests_exclude_negations(self):
-        for question in ("给出依据", "附上原文", "请给我字幕", "老師的原話是什麼？"):
-            self.assertTrue(wants_evidence(question), question)
-        for question in ("请给我解释这段字幕", "最后一段字幕是什么意思", "概括一下，不需要展示具体的字幕", "不显示字幕",
-                         "根据字幕说明", "总结视频，不要逐字引用"):
-            self.assertFalse(wants_evidence(question), question)
+    def test_no_implicit_evidence_override(self):
+        model = scripted(request("缓存"), GOOD)
+        self.assertNotIn("[S0002]", ask(model, CUES, "请给我字幕", decision=video_task(evidence=False)))
 
     def test_fast_retries_wrong_unit(self):
         model = scripted(request("空值缓存"), dict(GOOD, answer="60 分钟"), GOOD)
@@ -110,9 +109,14 @@ class EvidenceTests(unittest.TestCase):
         answer = ask(model, cues, "缓存和锁", index=Retriever(cues, "keyword"), include_evidence=True)
         self.assertIn("[S0002-2]", answer)
 
+    def test_duration_object_with_particle(self):
+        check_durations(GOOD, "空值的缓存留多久？请展示原文")
+        with self.assertRaises(ValueError):
+            check_durations(GOOD, "锁留多久？")
+
     def test_visual_fast_needs_pixels(self):
         model = scripted(request("空值缓存"), GOOD)
-        result = ask(model, CUES, "画面中的锁过期时间是多少？", index=Retriever(CUES, "keyword"))
+        result = ask(model, CUES, "画面中的锁过期时间是多少？", decision=video_task(visual=True), index=Retriever(CUES, "keyword"))
         self.assertIn("--vision", result)
 
     def test_semantic_hit_preserves_winning_chunk(self):

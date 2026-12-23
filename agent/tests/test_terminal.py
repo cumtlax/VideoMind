@@ -11,6 +11,7 @@ from prompt_toolkit.document import Document
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from videomind.cli import main
+from videomind.core.decision import video_task
 from videomind.commands import BY_NAME, COMMANDS, help_text
 from videomind.terminal import SlashCompleter, create_session, question_reader
 
@@ -144,6 +145,7 @@ class CommandTests(unittest.TestCase):
             redirect_stdout(StringIO()) as output,
             patch("videomind.terminal.question_reader", side_effect=AssertionError),
             patch("videomind.config.model_from_env"),
+            patch("videomind.conversation.Conversation.decide", return_value=video_task(summary=True)),
             patch("videomind.core.agent.ask", return_value="概括完成") as ask,
         ):
             main()

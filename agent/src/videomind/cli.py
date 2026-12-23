@@ -10,7 +10,6 @@ from openai import APIError
 from videomind.commands import expand_shortcut
 from videomind.config import SessionOptions, configure_memory, load_environment, setting
 from videomind.core.context import DEFAULT_LIMIT
-from videomind.core.evidence import wants_evidence
 from videomind.core.runtime import Usage
 from videomind.generation.demo import generate_demo, topic
 from videomind.service import (
@@ -144,8 +143,8 @@ def main():
         parser.error("--history-chars 范围为 0 到 1000000")
     if args.history_tokens is not None and args.history_tokens < 0:
         parser.error("--history-tokens 不能为负数")
-    conversation_request = (args.ask is None or not args.source or
-                            args.ask.strip().partition(" ")[0] in {"/resume", "/switch", "/videos", "/chat"})
+    conversation_request = (args.ask is None or not args.source or not args.ask.startswith("/")
+                            or args.ask.strip().partition(" ")[0] in {"/resume", "/switch", "/videos", "/chat"})
     if not args.prepare and args.search is None and args.frame is None and conversation_request:
         from videomind.conversation import dialogue
         configure_memory(args)
@@ -240,7 +239,7 @@ def ready(args, video, timeline, subtitle, region, started):
         try:
             result = session.answer(args.ask, usage)
             print(result.text)
-            if result.evidence and (args.evidence or wants_evidence(args.ask)):
+            if result.evidence and (args.evidence or result.show_evidence):
                 print(result.evidence)
         except APIError as exc:
             raise ValueError(f"模型请求失败 {type(exc).__name__}，检查服务地址、鉴权、工具和图片支持。") from None

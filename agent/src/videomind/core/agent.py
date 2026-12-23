@@ -6,15 +6,9 @@ from langchain_core.messages import HumanMessage
 
 from videomind.core.answer import check_answer
 from videomind.core.context import ContextLimitError
-from videomind.core.evidence import clean_answer, visible_sources, wants_evidence
-from videomind.core.planner import (
-    Task,
-    needs_frame,
-    needs_plan,
-    plan,
-    requested_chapter,
-    requested_outputs,
-)
+from videomind.core.decision import video_task
+from videomind.core.evidence import clean_answer, visible_sources
+from videomind.core.planner import Task, plan
 from videomind.core.prompts import initial_messages
 from videomind.core.runtime import MeteredModel
 from videomind.rag.retrieval import Retriever
@@ -43,26 +37,28 @@ def ask(
     coverage="",
     region=None,
     include_evidence=None,
+    decision=None,
 ):
+    decision = decision or video_task()
     if include_evidence is None:
-        include_evidence = wants_evidence(question)
+        include_evidence = decision.evidence
     if memory is not None:
         memory.answer_evidence = ""
         memory.updates = {}
     if index is None:
         index = Retriever(cues, trace=trace)
-    deep = strategy == "deep" or (strategy == "auto" and needs_plan(question))
+    deep = strategy == "deep" or (strategy == "auto" and decision.deep)
     if trace:
         print("问答模式", "规划与审查" if deep else "快速")
     budget = Budget()
 
     def run_task(question, task=None):
-        visual = needs_frame(question) or (task is not None and task.visual)
-        required = requested_outputs(question)
-        need_quote = bool(required and wants_evidence(question))
+        visual = task.visual if task else decision.visual
+        required = set(task.outputs) if task else decision.required
+        need_quote = bool(required and decision.evidence)
         if visual and not video:
             return "需要查看画面，请提供视频并开启 --vision。"
-        restricted = requested_chapter(question, memory, history)
+        restricted = decision.chapter
         if coverage and restricted:
             return "当前只有部分字幕，章节定位需要完整时间轴。请先输入 /all。"
         scope = index.scope(restricted) if restricted else None
@@ -85,6 +81,7 @@ def ask(
             visual=visual,
             required=required,
             need_quote=need_quote,
+            rewrite_followup=bool(history) and decision.recall in ("reference", "follow"),
         )
         return execute(ctx, task, scenes, include_evidence)
 
@@ -103,6 +100,9 @@ def ask(
             print(f"恢复已完成子任务 {len(answers)}/{len(tasks)}")
     else:
         tasks = plan(model, question, history, english=index.english)
+        covered = {output for task in tasks for output in task.outputs}
+        if decision.required - covered or (decision.visual and not any(t.visual for t in tasks)):
+            tasks = [Task(question, question, decision.visual, sorted(decision.required))]
         answers = []
 
     def checkpoint():

@@ -1,7 +1,6 @@
 """在字符与 token 双预算下选取可供当前问题参考的历史。"""
 
 import json
-import re
 
 from langchain_core.messages import AIMessage, HumanMessage
 
@@ -10,25 +9,24 @@ from videomind.memory.learning import (
     clip,
     history_question,
     progress_text,
-    signals,
     usable,
 )
 from videomind.memory.policy import intent, referenced_item
 from videomind.rag.tokenization import normalize
 
 
-def build_history(memory, question, budget=3000, encoder=None, *, token_budget=None):
+def build_history(memory, question, budget=3000, encoder=None, *, token_budget=None, decision=None):
     """先为追问保留最近对话和定位状态，再召回旧摘录。字符和 token 两项上限同时生效。"""
     if budget <= 0 or (token_budget is not None and token_budget <= 0):
         return []
     messages, chosen = [], []
     remaining = token_budget
     state = memory.study()
-    current = signals(question)
-    state.update(current.update(state))
-    query = current.question or question
-    plan = intent(query)
-    disputed = memory.correction_target(question)
+    query = question
+    if decision:
+        state.update(decision.signals(question).update(state))
+    plan = intent(decision.recall, decision.ordinal) if decision else intent()
+    disputed = memory.correction_target(decision.correction) if decision else None
     raw = memory.db.recent()
     rows = []
     for turn, q, a in raw:
@@ -81,16 +79,8 @@ def build_history(memory, question, budget=3000, encoder=None, *, token_budget=N
     if demo := state.get("demo"):
         values = {k: v for k, v in demo.items() if k != "file"}
         fields.append(("demo", "上次交付的演示（仅供追问）" + json.dumps(values, ensure_ascii=False)))
-    focus = (
-        "demo"
-        if re.search(r"演示|数组|目标|指针|demo", query, re.I)
-        else "chapter"
-        if re.search(r"章|上节|这一节|chapter", query, re.I)
-        else ""
-    )
     for name, content in fields:
-        if name == focus:
-            add(name, content)
+        add(name, content)
     if disputed:
         add("recap-disputed", "用户正在质疑上次的回答，请重新核对视频。原问题：" + clip(disputed[1], 180))
     # 序号指代优先保留对应段落，防止固定的前缀裁剪丢失第二种方案。
@@ -103,13 +93,6 @@ def build_history(memory, question, budget=3000, encoder=None, *, token_budget=N
                 break
     progress = progress_text(state, query)
     if plan.kind == "progress" and progress:
-        pending = [
-            item["topic"]
-            for item in reversed(list(state.get("progress", {}).values()))
-            if item["status"] == "待复习"
-        ]
-        if pending and re.search("没|不懂|待复习|薄弱", query):
-            progress = "待复习 " + "、".join(pending)
         add("progress", "学习进度（用户自述）：" + clip(progress, min(600, budget // 2)))
     if note := memory.note():
         add("note", "手动学习备注（仅供理解偏好）：" + note)
@@ -119,9 +102,6 @@ def build_history(memory, question, budget=3000, encoder=None, *, token_budget=N
         pair(0, min(1200 if plan.kind == "follow" else 900, max(100, budget // 2)))
     if profile := memory.profile():
         add("profile", "通用学习偏好：" + profile)
-    for name, content in fields:
-        if name != focus:
-            add(name, content)
     if progress and plan.kind != "progress":
         add("progress", "学习进度（用户自述）：" + clip(progress, 240))
     included = set()
@@ -141,7 +121,7 @@ def build_history(memory, question, budget=3000, encoder=None, *, token_budget=N
     # 最近一轮保留指代。若旧问题高度匹配，先为它保留一个位置，避免被无关近邻挤掉。
     recap = []
     if budget >= 48 and len(raw) > 2:
-        recap = memory.recall(query, encoder, limit=plan.limit + 2)
+        recap = memory.recall(query, encoder, limit=plan.limit + 2, kind=plan.kind)
         if recap:
             add_recap(recap[0])
     if len(rows) > 1 and reference != 1:
@@ -151,7 +131,7 @@ def build_history(memory, question, budget=3000, encoder=None, *, token_budget=N
         add("summary", "之前的全片概括（仅作背景）" + summary)
 
     # 已归档的早期内容可跨越最近 102 轮。继续学习时，额外提供去重的近期主题回顾。
-    if plan.kind == "review" or (len(raw) >= 8 and re.search(r"继续|接着", query)):
+    if plan.kind == "review":
         recap += memory.recall("", None, limit=plan.limit + 2)
     for row in recap:
         add_recap(row)

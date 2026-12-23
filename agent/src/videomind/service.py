@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from videomind import config
 from videomind.core.context import ContextBudget, message_cost
+from videomind.core.decision import video_task
 from videomind.core.runtime import MeteredModel, Usage, job_key
 from videomind.memory import Memory, media_key
 from videomind.rag.embedding import ensure_model
@@ -14,7 +15,7 @@ from videomind.video.chapters import ChapterBook
 from videomind.video.media import read_srt
 from videomind.video.online import OnlineVideo
 from videomind.video.prepare import subtitles
-from videomind.video.timeline import Snapshot, Timeline, question_range, time_range
+from videomind.video.timeline import Snapshot, Timeline, time_range
 
 
 def demo_command(question):
@@ -39,8 +40,6 @@ def chapter_command(text):
 def prepare_video(args, video):
     remote = isinstance(video, OnlineVideo)
     region = time_range(args.region) if args.region else None
-    if not region and args.ask and not args.ask.startswith("/"):
-        region = question_range(args.ask)
     policy = False if args.full_audio else ("range" if region or args.on_demand else True)
     if remote:
         source, subtitle = video.subtitles(
@@ -99,6 +98,7 @@ class Response:
     text: str
     evidence: str | None = None
     chapter: bool = False
+    show_evidence: bool = False
 
 
 class Session:
@@ -138,17 +138,19 @@ class Session:
         self.region = region
         return self.view
 
-    def answer(self, question, usage=None):
+    def answer(self, question, usage=None, *, decision=None):
         from videomind.core.agent import ask
 
         args, memory, context = self.options, self.memory, self.context
         usage = usage or Usage(args.max_calls)
         chapter_request = chapter_command(question)
-        if not chapter_request and (declaration := memory.record_declaration(question, encoder=self.view.index.encoder if self.view.index else None)):
-            return Response(declaration)
-        requested = question_range(question) if not question.startswith("/") else None
-        if requested and requested != self.region and not args.fixed_range:
-            self.select(requested)
+        decision = decision or video_task(demo=demo_command(question))
+        if decision.start is not None:
+            requested = (decision.start, decision.end)
+            if args.fixed_range and requested != self.region:
+                raise ValueError("不能超出 --range 指定的范围")
+            if requested != self.region:
+                self.select(requested)
         elif not self.region and self.timeline.stream:
             self.view = self.timeline.current
         view = self.view
@@ -172,8 +174,8 @@ class Session:
             if args.history_tokens is None
             else min(context.available, args.history_tokens)
         )
-        target = memory.correction_target(question)
-        history = memory.context(question, args.history_chars, index.encoder, token_budget=history_limit)
+        target = memory.correction_target(decision.correction)
+        history = memory.context(question, args.history_chars, index.encoder, token_budget=history_limit, decision=decision)
         if args.trace:
             print(
                 f"历史上下文 · {sum(len(m.content) for m in history)}/{args.history_chars} 字符"
@@ -187,7 +189,7 @@ class Session:
             args.vision,
             index.backend,
             args.context_tokens,
-            coverage=view.coverage,
+            coverage=view.coverage + decision.model_dump_json(),
         )
         answer = ask(
             MeteredModel(self.get_model(), usage, context),
@@ -207,9 +209,10 @@ class Session:
             coverage=view.coverage,
             region=self.region,
             include_evidence=False,
+            decision=decision,
         )
         if view.coverage:
             answer = f"【{view.coverage}，未覆盖全片】\n{answer}"
-        memory.save(question, answer, job, expected_target=target[0] if target else 0)
+        memory.save(question, answer, job, expected_target=target[0] if target else 0, decision=decision)
         memory.last_evidence = memory.answer_evidence
-        return Response(answer, memory.answer_evidence or None)
+        return Response(answer, memory.answer_evidence or None, show_evidence=decision.evidence)

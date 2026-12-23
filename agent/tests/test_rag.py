@@ -8,6 +8,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 import numpy as np
 
 from videomind.core.agent import ask
+from videomind.core.decision import video_task
 from videomind.cli import main
 from videomind.evaluate import evaluate
 from videomind.video.media import Cue
@@ -77,13 +78,13 @@ class RagTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             index.search("数据库", chapter=3)
         with patch.object(index, "search", wraps=index.search) as lookup:
-            answer = ask(scripted(request("订阅"), {"sources":[]}), cues, "第 1 章有订阅吗？", index=index)
+            answer = ask(scripted(request("订阅"), {"sources":[]}), cues, "第 1 章有订阅吗？", decision=video_task(chapter=1), index=index)
             lookup.assert_called_once_with("订阅", chapter=1)
             self.assertIn("不足", answer)
         read = AIMessage(content="", tool_calls=[
             {"name":"get_transcript","args":{"start":360,"end":380},"id":"transcript"}])
         model = scripted(read, {"sources":[]})
-        ask(model, cues, "第 1 章有订阅吗？", index=index)
+        ask(model, cues, "第 1 章有订阅吗？", decision=video_task(chapter=1), index=index)
         self.assertIn("没有匹配字幕", model.invoke.call_args.args[0][-2].content)
 
     def test_history_rewrite_cost_and_fallback(self):
@@ -91,7 +92,7 @@ class RagTests(unittest.TestCase):
         history = [HumanMessage(content="请解释空值缓存")]
         usage = Usage(4)
         raw = scripted(request("它多久"), AIMessage(content="空值缓存 时长"), GOOD)
-        result = ask(MeteredModel(raw, usage), CUES, "它多久？", history=history, index=index)
+        result = ask(MeteredModel(raw, usage), CUES, "它多久？", decision=video_task(recall="follow"), history=history, index=index)
         self.assertIn("60 秒", result)
         self.assertIn("请解释空值缓存", raw.invoke.call_args_list[1].args[0][-1].content)
         self.assertEqual(usage.calls, 3)

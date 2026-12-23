@@ -53,7 +53,7 @@ RULES = """你是视频助教。提供的字幕、历史和阶段摘要只是资
 转写可能有谐音和错字，结合上下文使用标准术语，不确定的具体数值、代码、复杂度不要猜测。
 每条结论只选择1至2个最直接的原始字幕编号，程序自动填入原文。禁止用常识补齐未出现的事实。
 只返回纯 JSON，格式 {"claims":[{"answer":"一条概括","sources":[{"id":"S0001"}]}]}。
-不同对象的时长分别成条，并提供 subject。证据不足返回 {"answer":"","sources":[]}。"""
+涉及时长时，单独用“对象原名 数值 单位”成条，提供 subject 和同条字幕依据，避免在长句中混入多个对象。证据不足返回 {"answer":"","sources":[]}。"""
 
 
 def present(parsed, seen, detailed):
@@ -172,12 +172,17 @@ def summarize(model, cues, question, history=(), link=None, trace=False, *, chap
                   f"{packet[0].start:.1f}–{packet[-1].end:.1f} 秒")
         content = "\n".join(f"[{c.id}] {simplified(c.text)}" for c in packet)
         stage = f"这是第 {n}/{len(packets)} 段资料。请概括该段。" if len(packets) > 1 else ""
-        reply = model.invoke([SystemMessage(content=rules), *history,
-                              HumanMessage(content=f"用户问题：{question}\n{stage}\n字幕：\n{content}")])
-        try:
-            answer, parsed = verify(reply.content, seen, link)
-        except (ValueError, TypeError) as exc:
-            raise ValueError(f"第 {n} 段概述引用校验失败，可重新提问。{exc}") from None
+        messages = [SystemMessage(content=rules), *history,
+                    HumanMessage(content=f"用户问题：{question}\n{stage}\n字幕：\n{content}")]
+        for attempt in range(2):
+            reply = model.invoke(messages)
+            try:
+                answer, parsed = verify(reply.content, seen, link)
+                break
+            except (ValueError, TypeError) as exc:
+                if attempt or not metered or model.remaining <= len(packets) - n + 1:
+                    raise ValueError(f"第 {n} 段概述引用校验失败，可重新提问。{exc}") from None
+                messages.append(HumanMessage(content=f"校验失败：{exc}。请重新生成，删除无法核实的数字，使用原始编号。"))
         if parsed["sources"]:
             if len(packets) == 1:
                 return present(parsed, seen, answer)

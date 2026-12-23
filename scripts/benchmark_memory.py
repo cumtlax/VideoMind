@@ -6,6 +6,7 @@ import os
 from contextlib import closing
 from pathlib import Path
 
+from videomind.core.decision import video_task
 from videomind.memory import Memory
 from videomind.rag.embedding import Encoder
 from videomind.storage.database import use_database
@@ -13,24 +14,28 @@ from videomind.video.media import read_srt
 
 
 def benchmark(m, encoder=None):
-    def history(query):
-        return "\n".join(x.content for x in m.context(query, encoder=encoder))
+    # 固定模型的结构化输出，仅测量记忆的写入和召回。
+    def history(query, **kwargs):
+        return "\n".join(x.content for x in m.context(query, encoder=encoder, decision=video_task(**kwargs)))
+
+    def declare(text, field, value):
+        m.record_declaration(text, video_task(learning=[dict(quote=text, field=field, value=value)]))
 
     results = {}
     m.save("列出解决办法", "第一种是加锁。" + "具体说明。" * 200 + "第二种是逻辑过期。")
-    results["ordinal"] = "逻辑过期" in history("第二种有什么缺点？")
+    results["ordinal"] = "逻辑过期" in history("第二种有什么缺点？", recall="reference", ordinal=2)
     m.save("缓存多长时间", "旧答案是30秒。")
-    m.save("你刚才说错了，其实是60秒", "核对后，正确值是60秒。")
+    m.save("你刚才说错了，其实是60秒", "核对后，正确值是60秒。", decision=video_task(correction=0))
     reply = history("到底多久")
     results["correction"] = "60秒" in reply and "30秒" not in reply
     m.save("解释原理", "使用临时互斥锁。但是成本无法确认。")
     results["partial"] = "临时互斥锁" in history("刚才的原理是什么？")
-    m.record_declaration("我更习惯看 Java 的例子")
+    declare("我更习惯看 Java 的例子", "示例语言", "Java")
     results["preference"] = "Java" in m.learning()
-    m.record_declaration("以后请用 Java 举例")
-    m.record_declaration("以后不要再用 Java 举例了")
+    declare("以后请用 Java 举例", "示例语言", "Java")
+    declare("以后不要再用 Java 举例了", "撤销示例语言", "Java")
     results["revocation"] = "Java" not in m.learning()
-    m.record_declaration("缓存穿透我已经懂了")
+    declare("缓存穿透我已经懂了", "已掌握", "缓存穿透")
     results["progress"] = "已掌握 缓存穿透" in m.learning()
     m.command("/clear")
 

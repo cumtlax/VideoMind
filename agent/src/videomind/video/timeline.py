@@ -36,23 +36,6 @@ def time_range(values):
     return start, end
 
 
-def question_range(text):
-    """只识别显式的时间定位，不把目标值、缓存时长等数字当成播放位置。"""
-    clock = r"(?<![\d:])(?:\d+:){1,2}\d{2}(?:\.\d+)?(?![\d:])"
-    match = re.search(f"({clock})\\s*(?:至|到|[-–~])\\s*({clock})", text)
-    if match:
-        return time_range(match.groups())
-    match = re.search(r"第?\s*(\d+)\s*(分钟|秒)\s*(?:至|到|[-–~])\s*第?\s*(\d+)\s*\2", text)
-    if match:
-        unit = 60 if match[2] == "分钟" else 1
-        return time_range([str(int(match[1])*unit), str(int(match[3])*unit)])
-    match = re.search(r"第\s*(\d+)\s*(分钟|秒)(?:处|时|附近|左右|讲|说|的|$)", text)
-    if match:
-        point = int(match[1]) * (60 if match[2] == "分钟" else 1)
-        return point, point + 60
-    return None
-
-
 def format_range(start, end):
     return f"{stamp(start)}–{stamp(end)}"
 

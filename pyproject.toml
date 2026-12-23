@@ -4,10 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "videomind-agent"
-version = "0.22.0"
+version = "0.23.0"
 description = "VideoMind video question answering core"
 requires-python = ">=3.12"
 dependencies = [
+    "pydantic>=2,<3",
     "python-dotenv>=1.0,<2",
     "prompt-toolkit>=3.0.48,<4",
     "langchain-core==1.9.5",

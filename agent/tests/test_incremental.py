@@ -22,7 +22,8 @@ from videomind.video.prepare import subtitles
 from videomind.rag.retrieval import Retriever
 from videomind.video.segments import Segments
 from videomind.storage.transcripts import TranscriptStore
-from videomind.video.timeline import Timeline, question_range, time_range
+from videomind.video.timeline import Timeline, time_range
+from videomind.core.decision import video_task
 from tests.test_agent_tools import calls
 from tests.test_review import CUES, GOOD, ROOT, scripted
 
@@ -278,9 +279,10 @@ class IncrementalTests(unittest.TestCase):
 
     def test_timestamp_formats(self):
         self.assertEqual(time_range(["1:02:03.5","63:04"]), (3723.5, 3784))
-        self.assertEqual(question_range("第10分钟到第12分钟讲了什么"), (600,720))
-        self.assertEqual(question_range("15:00–16:30 讲的是什么？"), (900,990))
-        self.assertIsNone(question_range("空值缓存 60 秒有什么用"))
+        self.assertEqual(video_task(start=600, end=720).start, 600)
+        self.assertIsNone(video_task().start)
+        with self.assertRaises(ValueError):
+            video_task(start=720, end=600)
         for invalid in (["nan","4"], ["0","1:60"], ["0","0"], ["1","-3"]):
             with self.assertRaises(ValueError):
                 time_range(invalid)

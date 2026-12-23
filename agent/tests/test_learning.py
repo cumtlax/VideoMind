@@ -12,13 +12,18 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from videomind.core.agent import ask
 from videomind.cli import main
 from videomind.core.context import ContextBudget, fit, message_cost
-from videomind.memory.learning import signals
+from videomind.core.decision import video_task
+
 from videomind.video.media import Cue
 from videomind.memory import Memory
 from videomind.rag.retrieval import Retriever
 from videomind.core.runtime import MeteredModel, Usage
 from tests.test_evidence import request
 from tests.test_review import CUES, GOOD, ROOT, scripted
+
+
+def learn(quote, field, value):
+    return video_task(learning=[dict(quote=quote, field=field, value=value)])
 
 
 def contents(messages):
@@ -67,13 +72,13 @@ class LearningTests(unittest.TestCase):
             with closing(Memory(self.source, CUES, self.session + "course")) as m:
                 self.assertEqual(len(m.archive.find(limit=99)), 7)
                 self.assertIn("课程0", m.command(f"/turn {turn}"))
-                self.assertIn("课程6", contents(m.context("接着复习")))
+                self.assertIn("课程6", contents(m.context("接着复习", decision=video_task(recall="review"))))
 
     def test_conflict_resolution_forget_and_explicit_profile(self):
         m = self.memory()
-        self.assertIsNotNone(m.record_declaration("以后请用 Java 举例。"))
-        m.record_declaration("我喜欢简洁的回答")
-        m.save("以后换用 Python 举例，什么是缓存？", "缓存可以降低访问开销。")
+        self.assertIsNotNone(m.record_declaration("以后请用 Java 举例。", learn("以后请用 Java 举例。", "示例语言", "Java")))
+        m.record_declaration("我喜欢简洁的回答", learn("我喜欢简洁的回答", "讲解方式", "简洁"))
+        m.save("以后换用 Python 举例，什么是缓存？", "缓存可以降低访问开销。", decision=learn("以后换用 Python 举例", "示例语言", "Python"))
         m.save("什么是过期策略", "以后请用 Rust 举例。")
         self.assertNotIn("Rust", m.command("/memory"))
         self.assertIn("Python", m.command("/memory"))
@@ -98,12 +103,13 @@ class LearningTests(unittest.TestCase):
     def test_learner_feedback_is_not_inferred_from_answers_or_temporary_requests(self):
         m = self.memory()
         for text in ["这次用 Java 举例", "老师说以后用 Java 举例", "我已经理解了双指针吗？", "我不理解为什么右移"]:
-            self.assertFalse(signals(text).preferences or signals(text).progress)
-        self.assertIsNone(m.record_declaration("我没理解双指针"))
-        m.save("我没理解双指针", "我已经掌握了双指针")
+            self.assertFalse(video_task().signals(text).preferences or video_task().signals(text).progress)
+        with self.assertRaises(ValueError):
+            m.record_declaration("我没理解双指针", learn("我学会了", "已掌握", "双指针"))
+        m.save("我没理解双指针", "我已经掌握了双指针", decision=learn("我没理解双指针", "待复习", "双指针"))
         self.assertIn("待复习 双指针", m.command("/state"))
         self.assertTrue(any(msg.content == "双指针" for msg in m.context("为什么呢？")))
-        m.record_declaration("我已经掌握了双指针")
+        m.record_declaration("我已经掌握了双指针", learn("我已经掌握了双指针", "已掌握", "双指针"))
         self.assertNotIn("待复习", m.command("/state"))
         self.assertIn("已掌握 双指针", contents(m.context("继续学习")))
         self.assertNotIn("已掌握", self.memory("new").command("/state"))
@@ -130,7 +136,7 @@ class LearningTests(unittest.TestCase):
 
     def test_two_budgets_and_atomic_history_pairs(self):
         m = self.memory()
-        m.record_declaration("以后请用 Java 举例")
+        m.record_declaration("以后请用 Java 举例", learn("以后请用 Java 举例", "示例语言", "Java"))
         for i in range(15):
             m.save("学习递归" + str(i), "递归解法。" * 300)
         for budget in [0, 12, 100, 250, 600]:
@@ -143,10 +149,12 @@ class LearningTests(unittest.TestCase):
                 self.assertIn("学习递归14", contents(history))
         self.assertEqual(m.context("学习", token_budget=0), [])
 
-    def test_cli_local_declarations_and_recap_do_not_call_llm(self):
+    def test_cli_declaration_uses_model_once_and_recap_is_local(self):
         with patch.object(sys, "argv", ["main.py", str(self.source), "--retrieval", "keyword"]), \
                 patch("builtins.input", side_effect=["以后用 Java 举例", "/memory", "/recap", "/exit"]), \
-                patch("videomind.config.model_from_env", side_effect=AssertionError), redirect_stdout(StringIO()) as out:
+                patch("videomind.config.model_from_env", return_value=scripted(AIMessage(content="", tool_calls=[
+                    {"id":"learn", "name":"update_learning", "args":{"learning":[
+                        {"quote":"以后用 Java 举例","field":"示例语言","value":"Java"}]}}]))), redirect_stdout(StringIO()) as out:
             main()
         self.assertIn("示例语言 Java", out.getvalue())
 

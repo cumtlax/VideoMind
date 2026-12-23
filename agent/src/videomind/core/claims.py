@@ -40,13 +40,13 @@ def duration_object(text):
         return ""
     name = re.split(r"[，。！？,!?：:]", text[:match.start()])[-1].strip()
     name = re.sub(r"^(?:请问|请告诉我|这个|该|视频中|视频里|本例中|示例中|本例|这里|提到的|的|将|把|在|\s)+", "", name)
-    name = re.sub(r"(?:的|为|是|设置|设定|设|持续|等于|大约|约|需要|应该|建议|保留|会|了|时间|\s)+$", "", name)
+    name = re.sub(r"(?:的|为|是|设置|设定|设|持续|等于|大约|约|需要|应该|建议|保留|留|会|了|时间|\s)+$", "", name)
     name = re.sub(r"缓存(?:要|应该|需要)缓存$", "缓存", name)
     if name.isascii():
         return ""
     if not name or len(name) > 20 or re.search(r"分别|以及|和|与|它|多少|什么|多长|\d", name):
         return ""
-    return name
+    return name.replace("的", "")
 
 
 def check_durations(data, question=""):
@@ -71,5 +71,5 @@ def check_durations(data, question=""):
             raise ValueError("时长结论的 subject 必须出现在回答中")
     names = {s for s in (subject, duration_object(data["answer"]), duration_object(question)) if s}
     timed = [simplified(q).casefold() for q in quotes if values(q) == durations]
-    if names and not any(all(name.casefold() in q for name in names) for q in timed):
+    if names and not any(all(name.casefold().replace("的", "") in q.replace("的", "") for name in names) for q in timed):
         raise ValueError("问题或回答中的对象与时长必须有同一条引文支持，不能把其他对象的数值当作答案")

@@ -15,15 +15,12 @@ def search(ctx: ToolContext, query, chapter=0):
     if ctx.coverage and chapter:
         raise ValueError("章节定位需要完整时间轴")
     cross = ctx.index.english and re.search(r"[\u4e00-\u9fff]", query)
-    follow = ctx.history and re.search(
-        r"这个|那个|这一步|这种|它|刚才|上述|这样|为什么呢|^那.{0,10}呢", query
-    )
     if query not in ctx.queries:
         rewritten = query
-        if (cross or follow) and isinstance(ctx.model, MeteredModel) and ctx.model.remaining > 2:
+        if (cross or ctx.rewrite_followup) and isinstance(ctx.model, MeteredModel) and ctx.model.remaining > 2:
             try:
                 rewritten = rewrite(
-                    ctx.model, query, ctx.history if follow else (), english=ctx.index.english
+                    ctx.model, query, ctx.history, english=ctx.index.english
                 )
             except (APIError, ValueError):
                 if ctx.trace:
