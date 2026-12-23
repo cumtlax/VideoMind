@@ -336,7 +336,18 @@ Remove-Item Env:PGPASSWORD
 - 输入 `/turn 轮次编号` 查看原文，`/forget-turn 轮次编号` 删除该轮原文、摘录、倒排记录和关联向量。单轮删除保留独立的学习状态、任务断点及其他问答。用 `/clear` 清空当前视频会话，跨视频偏好另用 `/unprofile` 删除。会话名用于分组，不能用作用户认证。
 - 集成测试使用独立的、已启用 vector 的测试库。设置 `VIDEOMIND_TEST_DSN` 后运行 `.\.venv\Scripts\python.exe -m unittest discover -s agent/tests -t agent -q`。未设置时跳过数据库集成测试。
 
-### 默认本地会话
+### 将 PostgreSQL 设为本机默认连接
+
+在项目根目录创建 `.videomind/postgres.toml`。此文件已被 Git 忽略，其他机器需要单独配置。Windows 上可以用当前用户的 `%APPDATA%\postgresql\pgpass.conf` 提供密码，请勿把密码写进仓库。
+
+~~~toml
+session = "study"
+dsn = "host=127.0.0.1 port=55432 dbname=videomind user=postgres"
+~~~
+
+配置后在项目根目录运行 `.\.venv\Scripts\python.exe main.py` 即可恢复同一视频的学习记录。用 `--session 其他名称` 切换会话。环境变量 `VIDEOMIND_POSTGRES_DSN` 优先于文件里的连接地址。要临时使用 SQLite，可加 `--memory-backend sqlite`，此时不读取上述配置。仅检索字幕、预处理或抽帧时无需数据库。
+
+### 未配置 PostgreSQL 时的本地会话
 
 [Memory](agent/src/videomind/memory.py) 默认使用 SQLite 保存对话。默认会话只在进程内有效。使用 `--session 名称` 后，数据保存在 `.videomind/dialogs.sqlite3`，按视频、字幕内容和会话名隔离。深度模式还会记录任务进度，使用相同会话、问题、历史和配置重试时可恢复已完成的子任务。
 

@@ -18,8 +18,8 @@ def database_errors(driver):
 
 class Postgres:
     """共享 SQLite 的固定 SQL 模板，参数始终独立传给驱动。"""
-    def __init__(self, scope):
-        dsn = os.getenv("VIDEOMIND_POSTGRES_DSN")
+    def __init__(self, scope, dsn=None):
+        dsn = dsn or os.getenv("VIDEOMIND_POSTGRES_DSN")
         if not dsn:
             raise ValueError("请设置 VIDEOMIND_POSTGRES_DSN")
         try:

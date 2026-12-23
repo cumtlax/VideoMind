@@ -1,12 +1,16 @@
 """VIDEOMIND_TEST_DSN 仅指向已启用 vector 的测试库。"""
 from contextlib import closing
+from argparse import Namespace
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
 import numpy as np
 
+from videomind.cli import configure_memory
 from videomind.memory import Memory
 
 
@@ -24,6 +28,40 @@ class Encoder:
 
 
 class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.config = Path(self.enterContext(TemporaryDirectory())) / "postgres.toml"
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("VIDEOMIND_POSTGRES_DSN", None)
+
+    def test_local_defaults_do_not_leak(self):
+        self.config.write_text('session="study"\ndsn="dbname=first"', encoding="utf-8")
+        args = Namespace(memory_backend=None, session=None)
+        configure_memory(args, self.config)
+        self.assertEqual((args.memory_backend, args.session, args.memory_dsn),
+                         ("postgres", "study", "dbname=first"))
+        self.assertNotIn("VIDEOMIND_POSTGRES_DSN", os.environ)
+        independent = Namespace(memory_backend=None, session=None)
+        configure_memory(independent, None)
+        self.assertEqual(independent.memory_backend, "sqlite")
+        self.assertIsNone(independent.session)
+
+    def test_override_session_and_connection(self):
+        self.config.write_text('session="study"\ndsn="dbname=first"', encoding="utf-8")
+        os.environ["VIDEOMIND_POSTGRES_DSN"] = "dbname=second"
+        args = Namespace(memory_backend=None, session="other")
+        configure_memory(args, self.config)
+        self.assertEqual((args.session, args.memory_dsn), ("other", "dbname=second"))
+
+    def test_invalid_config_and_sqlite_override(self):
+        for data in ['session=1', 'session="study"\ndsn=42', 'dsn="invalid']:
+            self.config.write_text(data, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                configure_memory(Namespace(memory_backend=None, session=None), self.config)
+            args = Namespace(memory_backend="sqlite", session=None)
+            configure_memory(args, self.config)
+            self.assertIsNone(args.memory_dsn)
+            self.assertIsNone(args.session)
+
     def test_no_silent_fallback(self):
         with self.assertRaisesRegex(ValueError, "--session"):
             Memory(None, (), media_id="a", backend="postgres")

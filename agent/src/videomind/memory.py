@@ -28,7 +28,7 @@ def media_key(source, cues):
 
 
 class Memory:
-    def __init__(self, source, cues, session=None, *, media_id=None, backend="sqlite"):
+    def __init__(self, source, cues, session=None, *, media_id=None, backend="sqlite", dsn=None):
         self.last_evidence = ""
         self.answer_evidence = ""
         self.updates = {}
@@ -48,7 +48,7 @@ class Memory:
         self.scope = (media_id or media_key(source, cues), (session or "").strip())
         if self.postgres:
             from videomind.postgres import Postgres
-            self.db = Postgres(self.scope)
+            self.db = Postgres(self.scope, dsn)
         else:
             self.db = sqlite3.connect(path)
         try:
