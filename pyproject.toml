@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "videomind-agent"
+version = "0.17.0"
+description = "VideoMind video question answering core"
+requires-python = ">=3.12"
+dependencies = [
+    "langchain-core==1.9.5",
+    "langchain-openai==1.8.11",
+    "tiktoken>=0.7,<1",
+    "openai==3.73.0",
+    "httpx2==2.18.1",
+    "faster-whisper==1.2.1",
+    "numpy>=2,<3",
+    "onnxruntime==1.32.0",
+    "tokenizers==0.23.3",
+    "yt-dlp[default]>=2026.12.12",
+    "opencc-python-reimplemented==0.1.7",
+    "psycopg[binary]>=3.2,<4",
+    "psycopg-pool>=3.2,<4",
+    "pgvector>=0.4,<1",
+]
+
+[project.scripts]
+videomind = "videomind.cli:run"
+
+[tool.setuptools.packages.find]
+where = ["agent/src"]
+include = ["videomind*"]
+
+[tool.setuptools.package-data]
+videomind = ["templates/*.html", "templates/*.js", "templates/*.css"]
+
+[tool.uv]
+python-preference = "only-managed"

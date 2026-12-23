@@ -2,7 +2,7 @@
 
 交互教学由 videomind.demo 从明确的算法名称或字幕生成演示数据。templates/ 下的 algorithm.js 生成可回放状态，player.js 负责交互和练习，demo.html 与 demo.css 负责结构和布局。导出时脚本和样式全部内联，模型输出仅作为数据，页面通过 textContent 填入文本。
 
-frontend/ 预留 Vue 页面，backend/ 预留 Spring Boot 业务接口，agent/ 为独立 Python 项目，目前只实现 Agent。
+frontend/ 预留 Vue 页面，backend/ 预留 Spring Boot 业务接口，agent/ 存放 Python 代码和测试，根目录使用 uv 管理环境，目前只实现 Agent。
 
 Agent 主链路从 videomind.cli 进入，调用 online/prepare 取得字幕和画面，retrieval/embedding 检索原文，agent/review 负责规划执行和审查，memory/runtime 负责会话、断点和用量。evaluate 提供独立检索评测。
 

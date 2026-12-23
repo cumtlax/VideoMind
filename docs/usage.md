@@ -6,7 +6,7 @@
 
 交互问答中，Agent 自主选择 `summarize_video` 和 `create_demo`，与字幕检索、时间范围读取和抽帧工具使用相同的调用循环。开启 `--trace` 可查看实际选择。模型可以先概括以确定算法主题，再调用演示工具。最终交付时通过本轮结果编号引用已完成的摘要和文件路径。工具选择、内部编排和最终交付均计入 `--max-calls`。模型可能选择错误，可明确说明需求后重试。
 
-1. 直接指定“三数之和”“两数之和”“二分查找”会使用本地实现。示例输入独立于视频，页面上可以更改。数组自动升序排列，指针和下标均对应排序后的数组。两数与三数之和按数值去重，二分查找返回一个匹配下标。可直接运行 python main.py --demo "三数之和 [-1,0,1,2,-1,-4] 目标值为0"。
+1. 直接指定“三数之和”“两数之和”“二分查找”会使用本地实现。示例输入独立于视频，页面上可以更改。数组自动升序排列，指针和下标均对应排序后的数组。两数与三数之和按数值去重，二分查找返回一个匹配下标。可直接运行 uv run main.py --demo "三数之和 [-1,0,1,2,-1,-4] 目标值为0"。
 2. 根据视频自动生成时，短字幕保留连续上下文，长字幕选取最多 90 条均匀采样字幕和最多 5 个检索结果，每条送入模型的正文最多 140 字符。模型选择已有算法或编排 3～7 个教学步骤及选择题。系统检查字幕编号和选项范围，生成的讲解和答案仍可能出错，可展开原始字幕核实。其他主题按分步课展示，不执行模型生成的程序。
 3. 生成物位于 outputs/demos/。用 Chrome 或 Edge 打开 HTML，可暂停、调速、拖动进度，或用左右方向键切换步骤。演示内含引用的字幕片段，联网回看原视频时才需要访问对应平台。该目录默认不提交 Git。
 
@@ -14,13 +14,13 @@
 
 ## 命令行问答
 
-省略视频参数运行 python main.py，会显示两个输入选择。本地文件填完整路径，在线方式填 HTTP(S) 单视频链接。输入无效会提示重试，资料准备完成后进入连续问答。可在选择或输入阶段用 /exit 退出。其他选项仍可使用，例如 python main.py --vision --trace。直接传入 source 参数时沿用原来的命令行流程。
+省略视频参数运行 uv run main.py，会显示两个输入选择。本地文件填完整路径，在线方式填 HTTP(S) 单视频链接。输入无效会提示重试，资料准备完成后进入连续问答。可在选择或输入阶段用 /exit 退出。其他选项仍可使用，例如 uv run main.py --vision --trace。直接传入 source 参数时沿用原来的命令行流程。
 
 全片概述的正文最多 250 字符，最多 3 个时间点。用 OpenCC 将中文概述的输入和正文统一为简体。核验依据仍来自原始字幕，可能包含繁体或识别错误。简繁转换不纠正听写错误。普通的具体问题仍显示对应证据。
 
-交互时，/evidence 查看最近一次成功概述的完整引用，/clear 或退出后清空该视图。引用详情只在本进程内保留，命名会话的历史保存简短摘要。单次命令可直接展开引用，例如 python main.py examples/demo.srt --ask "概括视频内容" --evidence。
+交互时，/evidence 查看最近一次成功概述的完整引用，/clear 或退出后清空该视图。引用详情只在本进程内保留，命名会话的历史保存简短摘要。单次命令可直接展开引用，例如 uv run main.py examples/demo.srt --ask "概括视频内容" --evidence。
 
-抖音精选页等包含 modal_id 的地址会转换为 https://www.douyin.com/video/视频ID，交给专用解析器。转换只解决地址识别，平台仍可能要求有效 Cookie 或返回 HTTP 429。启动时可用 --cookies 指定本地 Netscape 格式文件，例如 python main.py --cookies "D:\Private\douyin-cookies.txt"，随后仍按菜单选择链接。Cookie 不要提交仓库或发到聊天。短分享链接交给 yt-dlp 解析，实际可用性需要测试。
+抖音精选页等包含 modal_id 的地址会转换为 https://www.douyin.com/video/视频ID，交给专用解析器。转换只解决地址识别，平台仍可能要求有效 Cookie 或返回 HTTP 429。启动时可用 --cookies 指定本地 Netscape 格式文件，例如 uv run main.py --cookies "D:\Private\douyin-cookies.txt"，随后仍按菜单选择链接。Cookie 不要提交仓库或发到聊天。短分享链接交给 yt-dlp 解析，实际可用性需要测试。
 
 自然语言提问由模型选择 summarize_video 的全片、目录或单章模式。多章视频先复用或生成各章摘要，再结合提问和历史合并，保留原始字幕编号。全片汇总可能分多次请求完成。章节标题和摘要可能受转写误差影响，可以按引用时间回看。
 
@@ -61,12 +61,12 @@
 
 | 需求 | 操作 |
 | --- | --- |
-| 打开后先等待选段 | `python main.py --on-demand` |
-| 指定原片时间段 | `python main.py "D:\课程\Redis.mp4" --range 10:00 12:00` |
-| 局部离线检索 | `python main.py examples/demo.srt --range 3 7 --search "空值"` |
+| 打开后先等待选段 | `uv run main.py --on-demand` |
+| 指定原片时间段 | `uv run main.py "D:\课程\Redis.mp4" --range 10:00 12:00` |
+| 局部离线检索 | `uv run main.py examples/demo.srt --range 3 7 --search "空值"` |
 | 交互中切换范围 | `/range 600 720`，也可输入“10:00 到 12:00 讲了什么” |
 | 补齐和检索全片 | `/all`，已完成的分段会复用 |
-| 预处理全片并生成本地场景预览 | `python main.py "D:\课程\Redis.mp4" --prepare` |
+| 预处理全片并生成本地场景预览 | `uv run main.py "D:\课程\Redis.mp4" --prepare` |
 
 范围按起点包含、终点不包含处理。支持非负秒数、MM:SS 或 HH:MM:SS。切换范围后保持该范围，直到下一次切换或输入 /all。首段和尾段都以原始播放时间为准。重叠字幕整句保留，因此可能出现跨边界的时间戳。未指定范围时，单次 --search、--ask 和 --prepare 默认等待完整资料，带有明确时间定位的单次问题可自动选段。
 
@@ -76,14 +76,14 @@
 
 ## 只有视频链接时
 
-在项目根目录的 PowerShell 中使用虚拟环境。把示例地址替换为可访问的单条视频链接，包含 & 的链接也请保留引号。
+在项目根目录的 PowerShell 中使用 uv。把示例地址替换为可访问的单条视频链接，包含 & 的链接也请保留引号。
 
 ~~~powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+uv sync --locked
 $videoUrl = "https://www.youtube.com/watch?v=视频ID"
-.\.venv\Scripts\python.exe main.py $videoUrl --prepare --trace
-.\.venv\Scripts\python.exe main.py $videoUrl --search "Redis"
-.\.venv\Scripts\python.exe main.py $videoUrl --session redis --trace
+uv run main.py $videoUrl --prepare --trace
+uv run main.py $videoUrl --search "Redis"
+uv run main.py $videoUrl --session redis --trace
 ~~~
 
 --prepare 准备在线字幕和索引，并预览章节时间，--search 只检索。两者都不调用聊天模型。可直接运行最后一条命令边准备边进入问答。需要看画面时加 --vision，或用 --frame 95 单独保存第 95 秒附近的一张截图。
@@ -100,14 +100,12 @@ $videoUrl = "https://www.youtube.com/watch?v=视频ID"
 在项目根目录打开 PowerShell。安装依赖后，预处理、字幕搜索和单独抽帧可在本地运行，无需聊天密钥。
 
 ```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-python main.py examples/demo.mp4 --prepare --download-model
-python main.py examples/demo.srt --search "空值缓存"
-python main.py examples/demo.mp4 --frame 14
-python main.py examples/demo.srt --ask "空值缓存多久？" --trace
-python main.py examples/demo.mp4 --vision --trace
+uv sync --locked
+uv run main.py examples/demo.mp4 --prepare --download-model
+uv run main.py examples/demo.srt --search "空值缓存"
+uv run main.py examples/demo.mp4 --frame 14
+uv run main.py examples/demo.srt --ask "空值缓存多久？" --trace
+uv run main.py examples/demo.mp4 --vision --trace
 ```
 
 最后一条进入连续问答，可问“画面中锁的过期时间是多少？”，输入 /exit 退出。随附的 16 秒测试视频没有音轨，配套字幕第 3 秒提到空值缓存 60 秒，第 12 秒开始画面单独展示锁的 TTL 为 30 秒。可对照 .frames 中的截图核实。
@@ -115,9 +113,9 @@ python main.py examples/demo.mp4 --vision --trace
 ## v6 中断恢复、并发和用量
 
 ~~~powershell
-python main.py examples/demo.mp4 --prepare --workers 2
-python main.py examples/demo.srt --session study --strategy deep --max-calls 10 --trace --ask "分别说明空值缓存时间和商品编号变化时的方案"
-python scripts/evaluate.py examples/demo.srt evaluation/demo.json --repeat 5
+uv run main.py examples/demo.mp4 --prepare --workers 2
+uv run main.py examples/demo.srt --session study --strategy deep --max-calls 10 --trace --ask "分别说明空值缓存时间和商品编号变化时的方案"
+uv run scripts/evaluate.py examples/demo.srt evaluation/demo.json --repeat 5
 ~~~
 
 **断点恢复**　深度模式在规划后、每个子任务结束后保存进度。中断时，用同一命名会话和问题重新执行即可。来源、会话、实际传入的历史、模型、网关、策略、视觉开关和检索模式需要一致。已完成的子任务复用原结果及剩余工具和图片额度，未完成的子任务从头开始。--refresh 跳过已有进度并重新规划。完整回答与断点清理在同一个 PostgreSQL 事务中提交。/clear 同时清除本会话的断点。匿名会话退出后无法恢复。深度模式断点包含子问题、检索词、已完成子答案和概括引文。重启恢复时可以用 /evidence 查看已完成概括的引用。旧版断点不参与新版恢复。
@@ -133,10 +131,10 @@ python scripts/evaluate.py examples/demo.srt evaluation/demo.json --repeat 5
 默认问答只在当前进程保留历史。用 --session 给会话取名，退出后在同一个工作目录打开同一份视频和字幕即可续聊。下列命令中，两条普通问题需要聊天接口，/demo 交由 Agent 处理，/chapters 和 /chapter N 在缓存缺失时调用模型，其余管理命令在本机处理。
 
 ~~~powershell
-python main.py examples/demo.srt --session redis --ask "/remember 我熟悉 Java，解释时请举一个简短例子"
-python main.py examples/demo.srt --session redis --ask "空值缓存多久？"
-python main.py examples/demo.srt --session redis --trace --ask "那商品编号一直变化呢？"
-python main.py examples/demo.srt --session redis --ask "/history"
+uv run main.py examples/demo.srt --session redis --ask "/remember 我熟悉 Java，解释时请举一个简短例子"
+uv run main.py examples/demo.srt --session redis --ask "空值缓存多久？"
+uv run main.py examples/demo.srt --session redis --trace --ask "那商品编号一直变化呢？"
+uv run main.py examples/demo.srt --session redis --ask "/history"
 ~~~
 
 省略 --ask 可进入连续问答。通过 /help 查看命令。
@@ -177,7 +175,7 @@ python main.py examples/demo.srt --session redis --ask "/history"
 用演示视频检查 Agent 能否区分字幕里的空值缓存时间和屏幕里的锁过期时间。需要支持工具调用和图片输入的聊天模型。
 
 ~~~powershell
-python main.py examples/demo.mp4 --vision --strategy deep --trace --ask "分别说明空值缓存多久、画面中的锁多久过期，并标出依据。"
+uv run main.py examples/demo.mp4 --vision --strategy deep --trace --ask "分别说明空值缓存多久、画面中的锁多久过期，并标出依据。"
 ~~~
 
 | --strategy | 行为 |
@@ -199,8 +197,8 @@ python main.py examples/demo.mp4 --vision --strategy deep --trace --ask "分别�
 默认 auto 模式在模型可用时启用混合检索，未安装时自动使用 BM25。仅需关键词检索可以跳过模型下载。用下面两条命令对照同一个问题，--trace 会打印各路召回和最终排序的原始字幕编号。
 
 ```powershell
-python main.py examples/demo.srt --search "空值缓存多久" --retrieval keyword --trace
-python main.py examples/demo.srt --search "空值缓存多久" --retrieval hybrid --trace
+uv run main.py examples/demo.srt --search "空值缓存多久" --retrieval keyword --trace
+uv run main.py examples/demo.srt --search "空值缓存多久" --retrieval hybrid --trace
 ```
 
 详见 [retrieval.py](../agent/src/videomind/retrieval.py)。BM25 在检索时统一简繁和英文大小写，对部分英语词形做低权重匹配。跨两条字幕的中文双字词在同一语段内可共同命中。模型看到的引文仍保留原字形和原时间戳。
@@ -210,8 +208,8 @@ python main.py examples/demo.srt --search "空值缓存多久" --retrieval hybri
 交互检索会在模型额度允许时补全部分追问里的指代。改写失败时沿用原词。改写后的词和原词共同参与召回。对缺少共同语段支持的英文改写，系统会限制孤立匹配。规则和相似度门槛都可能漏检。纯 `--search` 无额外聊天请求。以下命令先查看分章，再查询指定范围。
 
 ~~~powershell
-python main.py examples/demo.srt --prepare --retrieval keyword
-python main.py examples/demo.srt --search "空值" --within-chapter 1 --with-context --trace
+uv run main.py examples/demo.srt --prepare --retrieval keyword
+uv run main.py examples/demo.srt --search "空值" --within-chapter 1 --with-context --trace
 ~~~
 
 在交互模式下，先用 `/chapter 2` 查看第二章，再问“这一章为什么要这样做”。若启用了历史上下文，Agent 可以利用会话中的章号和先前问题定位。检索词、候选排名和语段补充可通过 `--trace` 检查。参见 [v12 检索报告](reports/rag-v12.md)。
@@ -231,8 +229,8 @@ python main.py examples/demo.srt --search "空值" --within-chapter 1 --with-con
 缓存保存在运行目录下的 .videomind/，按视频绝对路径、大小、修改时间区分。转写缓存还区分模型。--refresh 强制重新处理本次需要的阶段。缓存、预览和本地模型已加入 Git 忽略列表。
 
 ```powershell
-python main.py "D:\课程\Redis.mp4" --prepare
-python main.py "D:\课程\Redis.mp4" --vision --trace
+uv run main.py "D:\课程\Redis.mp4" --prepare
+uv run main.py "D:\课程\Redis.mp4" --vision --trace
 ```
 
 问答读取系统变量 API_KEY、BASE_URL、MODEL，需要兼容 OpenAI Chat Completions 且支持工具调用的服务。在线请求可能计费，会发送问题、预算内的历史问答和学习备注，以及工具取得的字幕。开启 --vision 后允许发送按需提取的 JPEG，模型还需支持图片输入。--trace 显示工具名、参数和文本结果。
@@ -241,4 +239,4 @@ python main.py "D:\课程\Redis.mp4" --vision --trace
 
 从 main.py 进入 agent.py 的 ask。模型选择 search_video 搜索、get_transcript 读取附近原文或 get_frames 查看指定秒数。media.py 负责字幕与 FFmpeg。程序检查引用编号和字幕引文，并从本地补入时间。画面时间为请求的采样位置。引用匹配无法证明回答推理正确。
 
-运行 python -m unittest discover -s agent/tests -t agent -v 检查检索、时间边界、无效引用、工具循环和逐项纠错。测试使用模拟聊天回复和真实 FFmpeg，已安装本地 BGE 时也会测试语义检索。
+运行 uv run --locked python -m unittest discover -s agent/tests -t agent -v 检查检索、时间边界、无效引用、工具循环和逐项纠错。测试使用模拟聊天回复和真实 FFmpeg，已安装本地 BGE 时也会测试语义检索。

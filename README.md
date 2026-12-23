@@ -13,7 +13,7 @@ VideoMind 是一个面向长视频的 AI 学习助手。输入本地视频路径
 
 | 模块 | 技术 |
 | --- | --- |
-| Agent 与工具调用 | Python 3.12+、LangChain、兼容 OpenAI 的模型接口 |
+| Agent 与工具调用 | Python 3.12、uv、LangChain、兼容 OpenAI 的模型接口 |
 | 视频解析与转写 | yt-dlp、FFmpeg、Faster-Whisper |
 | 混合检索（RAG） | BM25、BGE / E5、RRF 排序融合 |
 | 数据与向量存储 | PostgreSQL、pgvector |
@@ -21,17 +21,16 @@ VideoMind 是一个面向长视频的 AI 学习助手。输入本地视频路径
 
 ## 如何使用 Agent
 
-首次使用请安装 Python 3.12 和 FFmpeg，在项目根目录打开 PowerShell 安装依赖。
+安装 [uv](https://docs.astral.sh/uv/) 和 FFmpeg 后，在项目根目录执行以下命令。uv 会自动准备 Python 3.12 和项目依赖。
 
 ```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+uv sync --locked
 ```
 
 配置[数据库](docs/guide.md#记忆与上下文)和[模型环境变量](docs/guide.md#4-配置聊天模型)（`API_KEY`、`BASE_URL`、`MODEL`）后，运行以下命令。下次使用相同的会话名即可继续学习。
 
 ```powershell
-.\.venv\Scripts\python.exe main.py --session study
+uv run main.py --session study
 ```
 
 选择 `1` 输入本地视频路径，或选择 `2` 粘贴视频链接。资料就绪后直接提问，Agent 会根据问题选择工具。

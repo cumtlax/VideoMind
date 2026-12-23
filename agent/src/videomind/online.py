@@ -153,7 +153,7 @@ def download_error(detail):
     if "403" in msg:
         return "平台拒绝访问（403），请检查视频权限和 yt-dlp 版本"
     if "no module named yt_dlp" in msg:
-        return "缺少 yt-dlp，请在当前环境运行 python -m pip install -r requirements.txt"
+        return "缺少 yt-dlp，请在项目根目录运行 uv sync --locked"
     return "链接解析或媒体获取失败，请检查网络、视频可用性及 yt-dlp 版本"
 
 

@@ -14,7 +14,7 @@ VideoMind 是一个用 Python 和 LangChain 开发的命令行视频学习助手
 
 ~~~powershell
 cd D:\lax\agent\VideoMind
-.\.venv\Scripts\python.exe main.py
+uv run main.py
 ~~~
 
 如果仓库放在其他目录，请替换第一行路径。所有命令都从仓库根目录运行，方便复用同一份模型、索引和会话。
@@ -29,40 +29,39 @@ cd D:\lax\agent\VideoMind
 想观察 Agent 的工具选择、检索结果和模型请求次数，可以这样启动。
 
 ~~~powershell
-.\.venv\Scripts\python.exe main.py --trace
+uv run main.py --trace
 ~~~
 
 ## 首次安装
 
 ### 1. 准备运行环境
 
-安装 Python 3.12 或更高版本，以及包含 FFmpeg 和 ffprobe 的工具包。确保终端能找到这两个媒体命令。下面以 Python 3.12 为例。
+安装 [uv](https://docs.astral.sh/uv/) 和包含 FFmpeg、ffprobe 的工具包。项目通过 uv 自动获取 Python 3.12。
 
 ~~~powershell
-py -3.12 --version
+uv --version
 ffmpeg -version
 ffprobe -version
 ~~~
 
-如果使用其他 Python 版本，请把后续 `py -3.12` 换成对应的解释器命令。
+从 v16 升级时，若旧环境继承了 Conda 或系统包，请先关闭使用它的进程，退出已激活的环境，并将原有 .venv 改名备份。随后在根目录重新同步。
 
 ### 2. 创建虚拟环境并安装依赖
 
 ~~~powershell
 cd D:\lax\agent\VideoMind
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe main.py --help
+uv sync --locked
+uv run main.py --help
 ~~~
 
-已有 `.venv` 时可跳过创建步骤。根目录的 [requirements.txt](../requirements.txt) 以可编辑方式安装 [agent](../agent/pyproject.toml)，实际依赖列在 [agent/requirements.txt](../agent/requirements.txt)。看到命令行选项列表就说明程序入口可以加载。
+根目录的 [pyproject.toml](../pyproject.toml) 声明依赖和打包路径，[uv.lock](../uv.lock) 锁定解析结果。uv 只选用自己管理的 Python，运行时无需激活环境。添加依赖用 uv add 包名，移除用 uv remove 包名。
 
 ### 3. 配置数据库并验证字幕检索
 
 按[数据库配置](#记忆与上下文)启用 PostgreSQL + pgvector。字幕检索、预处理和问答使用同一数据库。离线算法演示和单帧导出可独立运行。
 
 ~~~powershell
-.\.venv\Scripts\python.exe main.py examples/demo.srt --retrieval keyword --search "空值缓存"
+uv run main.py examples/demo.srt --retrieval keyword --search "空值缓存"
 ~~~
 
 这条命令直接搜索示例字幕，无需聊天密钥或向量模型。第一条结果应为以下内容。
@@ -101,7 +100,7 @@ $env:MODEL = '替换为模型标识'
 运行一次真实问答，检查鉴权和工具调用是否可用。
 
 ~~~powershell
-.\.venv\Scripts\python.exe main.py examples/demo.srt --ask "示例中的空值缓存多久？" --trace
+uv run main.py examples/demo.srt --ask "示例中的空值缓存多久？" --trace
 ~~~
 
 预期答案是 **60 秒**，依据位于第 3 至 7 秒。真实请求可能计费。模型服务会收到问题、选中的历史和相关字幕，概括时可能分批收到全片字幕，开启视觉后还可能收到截图。
@@ -113,7 +112,7 @@ $env:MODEL = '替换为模型标识'
 仓库自带 [Redis 演示视频](../examples/demo.mp4) 和[同名字幕](../examples/demo.srt)。下面的命令会直接打开视频并进入连续问答。
 
 ~~~powershell
-.\.venv\Scripts\python.exe main.py examples/demo.mp4 --vision --trace
+uv run main.py examples/demo.mp4 --vision --trace
 ~~~
 
 在提问处逐行输入下面的内容。
@@ -130,13 +129,13 @@ $env:MODEL = '替换为模型标识'
 字幕中空值缓存的时长是 **60 秒**。第 12 秒起，画面里的锁过期时间是 **30 秒**。这两个数字对应不同对象。最后一问需要抽帧，单独传入 SRT 无法查看画面。也可用以下命令单独导出第 14 秒的截图核对。
 
 ~~~powershell
-.\.venv\Scripts\python.exe main.py examples/demo.mp4 --frame 14
+uv run main.py examples/demo.mp4 --frame 14
 ~~~
 
 ### 学习在线视频并保留进度
 
 ~~~powershell
-.\.venv\Scripts\python.exe main.py "https://www.bilibili.com/video/BV1bP411c7oJ/" --session algorithm --trace
+uv run main.py "https://www.bilibili.com/video/BV1bP411c7oJ/" --session algorithm --trace
 ~~~
 
 进入问答后，可以按下面的顺序学习。
@@ -157,8 +156,8 @@ $env:MODEL = '替换为模型标识'
 例如，只想了解第 15 分钟到第 16 分 30 秒的内容，可直接在 PowerShell 中指定范围。路径换成自己的视频，也可用链接。
 
 ~~~powershell
-.\.venv\Scripts\python.exe main.py "D:\课程\Redis.mp4" --range 15:00 16:30 --trace
-.\.venv\Scripts\python.exe main.py examples/demo.srt --range 3 7 --search "缓存" --retrieval keyword
+uv run main.py "D:\课程\Redis.mp4" --range 15:00 16:30 --trace
+uv run main.py examples/demo.srt --range 3 7 --search "缓存" --retrieval keyword
 ~~~
 
 也可以启动 `main.py --on-demand`，选择视频后按下列顺序操作。只想看指定片段时，可以在 `/all` 之前退出。
@@ -188,9 +187,9 @@ $env:MODEL = '替换为模型标识'
 
 ~~~powershell
 $videoUrl = "https://www.bilibili.com/video/BV1bP411c7oJ/"
-.\.venv\Scripts\python.exe main.py $videoUrl --prepare
-.\.venv\Scripts\python.exe main.py $videoUrl --chapters --trace
-.\.venv\Scripts\python.exe main.py $videoUrl --chapter 2 --evidence
+uv run main.py $videoUrl --prepare
+uv run main.py $videoUrl --chapters --trace
+uv run main.py $videoUrl --chapter 2 --evidence
 ~~~
 
 分章综合考虑字幕用词变化、停顿、句末标点和转场语，实际位置可能与老师的章节安排不同。每章完成校验后单独保存。遇到中断或请求额度不足，重新运行相同命令即可复用已完成的章节。如果用了 `--refresh`，续跑时请去掉它。
@@ -214,9 +213,9 @@ $videoUrl = "https://www.bilibili.com/video/BV1bP411c7oJ/"
 只想练习内置算法时，以下命令无需视频、聊天密钥或模型请求。
 
 ~~~powershell
-.\.venv\Scripts\python.exe main.py --demo "两数之和 [2,3,4,6,8] 目标值为9"
-.\.venv\Scripts\python.exe main.py --demo "三数之和"
-.\.venv\Scripts\python.exe main.py --demo "二分查找 [1,3,5,7,9] 目标值为7"
+uv run main.py --demo "两数之和 [2,3,4,6,8] 目标值为9"
+uv run main.py --demo "三数之和"
+uv run main.py --demo "二分查找 [1,3,5,7,9] 目标值为7"
 ~~~
 
 ## 项目架构
@@ -263,8 +262,8 @@ flowchart TD
 默认 `--retrieval auto` 在语义模型不可用时可退回关键词检索。`keyword` 只用关键词，`hybrid` 要求混合检索可用。首次安装语义模型时需要联网，中文等非英语为主的字幕默认下载 BGE，英语为主的字幕下载多语言 E5。
 
 ~~~powershell
-.\.venv\Scripts\python.exe main.py examples/demo.srt --prepare --download-model --trace
-.\.venv\Scripts\python.exe main.py examples/demo.srt --retrieval hybrid --search "缓存穿透"
+uv run main.py examples/demo.srt --prepare --download-model --trace
+uv run main.py examples/demo.srt --retrieval hybrid --search "缓存穿透"
 ~~~
 
 ### 查看检索依据
@@ -272,7 +271,7 @@ flowchart TD
 默认 `--search` 显示最多 5 条直接命中。配合 `--with-context` 可以补全同一语段里解释原因的字幕，最多共 12 条。`--within-chapter` 从 1 开始，限定搜索范围。以下命令使用示例字幕，无需聊天模型。
 
 ~~~powershell
-.\.venv\Scripts\python.exe main.py examples/demo.srt --retrieval keyword --search "空值" --within-chapter 1 --with-context --trace
+uv run main.py examples/demo.srt --retrieval keyword --search "空值" --within-chapter 1 --with-context --trace
 ~~~
 
 交互问答会自动补充邻近字幕。对英文课程的中文检索词和部分指代不清的追问，Agent 可在预算足够时调用模型生成独立检索词，同时保留原词。查看[检索评测与限制](reports/rag-v12.md)。
@@ -302,7 +301,7 @@ flowchart TD
 | `--strategy deep` | 先拆分为 1 到 3 个子任务，预检索后逐项执行，对普通证据回答进行独立审查，必要时定向补查 |
 
 ~~~powershell
-.\.venv\Scripts\python.exe main.py examples/demo.srt --strategy deep --trace --ask "分别说明空值缓存时间和商品编号变化时的处理方案"
+uv run main.py examples/demo.srt --strategy deep --trace --ask "分别说明空值缓存时间和商品编号变化时的处理方案"
 ~~~
 
 一轮提问默认最多 22 次模型请求，`--max-calls` 可设置为任意正整数。各子任务共享 8 次模型发起的工具调用和 4 次抽帧额度。工具内部的概括、演示编排也可能请求模型，因此工具调用次数和模型请求次数通常不同。
@@ -327,7 +326,7 @@ docker exec videomind-pg psql -U postgres -d videomind -c "CREATE EXTENSION IF N
 ~~~powershell
 $env:VIDEOMIND_POSTGRES_DSN = "host=127.0.0.1 port=55432 dbname=videomind user=postgres"
 $env:PGPASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host '数据库密码' -AsSecureString)).Password
-.\.venv\Scripts\python.exe main.py examples/demo.srt --session redis --retrieval hybrid
+uv run main.py examples/demo.srt --session redis --retrieval hybrid
 Remove-Item Env:PGPASSWORD
 ~~~
 
@@ -335,7 +334,7 @@ Remove-Item Env:PGPASSWORD
 - 最近两轮保留原始对话窗口。更早的有效问答提取短摘要，过滤失败回答、旧证据编号和回看链接。下一次语义检索时，每批最多补齐 32 条缺失向量。BGE 和 E5 分开存储，重启后可复用。
 - 交互输入 `/recap 查询内容`，或直接追问。系统按当前视频和会话筛选，使用 pgvector 余弦距离和关键词分别检索，按 RRF 融合。最多三条去重摘录进入提问上下文，受字符与 token 预算限制。低相似度结果会被过滤。无编码器、关键词模式或单次 `--ask "/recap 查询内容"` 只查关键词。
 - 输入 `/turn 轮次编号` 查看原文，`/forget-turn 轮次编号` 删除该轮原文、摘录、倒排记录和关联向量。单轮删除保留独立的学习状态、任务断点及其他问答。用 `/clear` 清空当前视频会话，跨视频偏好另用 `/unprofile` 删除。会话名用于分组，不能用作用户认证。
-- 集成测试使用独立的、已启用 vector 的测试库。设置 `VIDEOMIND_TEST_DSN` 后运行 `.\.venv\Scripts\python.exe -m unittest discover -s agent/tests -t agent -q`。请使用专用测试库，勿接入日常学习库。
+- 集成测试使用独立的、已启用 vector 的测试库。设置 `VIDEOMIND_TEST_DSN` 后运行 `uv run --locked python -m unittest discover -s agent/tests -t agent -q`。请使用专用测试库，勿接入日常学习库。
 
 ### 将 PostgreSQL 设为本机默认连接
 
@@ -346,7 +345,7 @@ session = "study"
 dsn = "host=127.0.0.1 port=55432 dbname=videomind user=postgres"
 ~~~
 
-配置后在项目根目录运行 `.\.venv\Scripts\python.exe main.py` 即可恢复同一视频的学习记录。用 `--session 其他名称` 切换会话。环境变量 `VIDEOMIND_POSTGRES_DSN` 优先于文件里的连接地址。
+配置后在项目根目录运行 `uv run main.py` 即可恢复同一视频的学习记录。用 `--session 其他名称` 切换会话。环境变量 `VIDEOMIND_POSTGRES_DSN` 优先于文件里的连接地址。
 
 ### 命名会话与临时会话
 
@@ -375,7 +374,7 @@ dsn = "host=127.0.0.1 port=55432 dbname=videomind user=postgres"
 用下面的命令体验连续修改演示。示例字幕提供会话来源，算法由用户指定。
 
 ~~~powershell
-.\.venv\Scripts\python.exe main.py examples/demo.srt --session practice --context-tokens 16000 --trace
+uv run main.py examples/demo.srt --session practice --context-tokens 16000 --trace
 ~~~
 
 ~~~text
@@ -429,8 +428,8 @@ dsn = "host=127.0.0.1 port=55432 dbname=videomind user=postgres"
 先确认自己能在浏览器访问该视频。遇到限流可稍后再试。需要登录的平台可使用自己有权访问的 Netscape 格式 Cookie 文件，或直接指定已有的 UTF-8 SRT。平台限制可能导致字幕、音频或画面获取失败。Cookie 文件保存在仓库外。
 
 ~~~powershell
-.\.venv\Scripts\python.exe main.py --cookies "D:\Private\cookies.txt"
-.\.venv\Scripts\python.exe main.py "https://www.bilibili.com/video/BV1bP411c7oJ/" --srt "D:\课程\双指针.srt"
+uv run main.py --cookies "D:\Private\cookies.txt"
+uv run main.py "https://www.bilibili.com/video/BV1bP411c7oJ/" --srt "D:\课程\双指针.srt"
 ~~~
 
 **为什么首次处理很慢，字幕还出现错别字或繁体？**
@@ -438,7 +437,7 @@ dsn = "host=127.0.0.1 port=55432 dbname=videomind user=postgres"
 没有可用字幕时，程序会调用本地 faster-whisper 转写，默认使用 `tiny`，首次需要下载模型。可以指定原始语音语言和更大的模型重新处理。中文概括使用 OpenCC 转简体，原始证据保留转写结果。准确性要求高时优先使用校对过的字幕。
 
 ~~~powershell
-.\.venv\Scripts\python.exe main.py "D:\课程\Redis.mp4" --asr-lang zh --asr-model small --refresh
+uv run main.py "D:\课程\Redis.mp4" --asr-lang zh --asr-model small --refresh
 ~~~
 
 **为什么能问字幕，却看不到画面？**
@@ -447,7 +446,7 @@ dsn = "host=127.0.0.1 port=55432 dbname=videomind user=postgres"
 
 **长视频概括提示调用额度不足怎么办？**
 
-可按提示提高上限，例如 `python main.py --max-calls 48 --trace`。分段、合并和最终交付均消耗额度，提高上限可能增加费用。也可以分章节处理。用 `--trace` 查看各批次和已用额度。
+可按提示提高上限，例如 `uv run main.py --max-calls 48 --trace`。分段、合并和最终交付均消耗额度，提高上限可能增加费用。也可以分章节处理。用 `--trace` 查看各批次和已用额度。
 
 **生成的文件放在哪里？**
 
@@ -460,7 +459,7 @@ dsn = "host=127.0.0.1 port=55432 dbname=videomind user=postgres"
 独立脚本 [migrate_v15.py](../scripts/migrate_v15.py) 只读旧文件。先停止旧程序，在项目根目录试运行。按实际存在的文件选择参数，核对数量后加 `--apply` 提交。
 
 ~~~powershell
-.\.venv\Scripts\python.exe scripts/migrate_v15.py --dialogs .videomind/dialogs.sqlite3 --blocks .videomind/index/blocks.sqlite3
+uv run scripts/migrate_v15.py --dialogs .videomind/dialogs.sqlite3 --blocks .videomind/index/blocks.sqlite3
 ~~~
 
 脚本不会覆盖已有向量。会话数据存在冲突时整批回滚。问答编号重新分配，摘要和历史向量在会话打开与查询时重建。试运行不提交数据，可能创建空表并占用序列号。请保留原始备份直至核验完成。
@@ -470,9 +469,9 @@ dsn = "host=127.0.0.1 port=55432 dbname=videomind user=postgres"
 先把 `VIDEOMIND_TEST_DSN` 设置为已启用 vector 的独立空库连接串。测试会写入模拟向量与会话，请勿使用日常数据库。在仓库根目录运行以下命令。JavaScript 算法测试需要 Node.js。最后一条命令使用关键词模式评测检索，无需聊天模型。
 
 ~~~powershell
-.\.venv\Scripts\python.exe -m unittest discover -s agent/tests -t agent -v
+uv run --locked python -m unittest discover -s agent/tests -t agent -v
 node --test agent/tests/algorithm.test.js
-.\.venv\Scripts\python.exe scripts/evaluate.py examples/demo.srt evaluation/demo.json --mode keyword
+uv run scripts/evaluate.py examples/demo.srt evaluation/demo.json --mode keyword
 ~~~
 
 评测报告中的 `recall@5` 衡量前五条结果覆盖了多少标注时间区间，`mrr@5` 反映首个命中结果的排名，`p95_ms` 表示检索耗时的第 95 百分位，单位为毫秒。示例集用于验证流程，更多数据见[评测说明](../evaluation/README.md)和[真实长视频复测报告](reports/fixes5787.md)。

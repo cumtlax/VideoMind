@@ -164,7 +164,7 @@ def subtitles(video, explicit=None, model_name="tiny", refresh=False, *, workspa
             else:
                 transcribe(audio, output, model_name)
         except ImportError as exc:
-            raise ValueError("请使用安装了 requirements.txt 的 Python 环境运行转写") from exc
+            raise ValueError("缺少转写依赖，请在项目根目录运行 uv sync --locked") from exc
         except (RuntimeError, OSError) as exc:
             raise ValueError(f"本地转写失败，请检查模型下载和可用内存。{exc}") from exc
         cues = read_srt(output)
