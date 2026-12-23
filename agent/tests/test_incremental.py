@@ -21,6 +21,7 @@ from videomind.online import OnlineVideo
 from videomind.prepare import subtitles
 from videomind.retrieval import Retriever
 from videomind.segments import Segments
+from videomind.transcripts import TranscriptStore
 from videomind.timeline import Timeline, question_range, time_range
 from tests.test_agent_tools import calls
 from tests.test_review import CUES, GOOD, ROOT, scripted
@@ -32,6 +33,31 @@ class IncrementalTests(unittest.TestCase):
 
     def source(self, duration=205):
         return Segments(Path("lesson.webm"), Path("."), duration, "tiny", "en")
+
+    def test_postgres_restores_partial_and_silent_parts(self):
+        source = self.source()
+        store = TranscriptStore(source.identity, "lecture", "local", source.duration, source.count)
+        first = (Cue("S0001", 0, 1, "前言"),)
+        last = (Cue("S200001", 181, 182, "结尾"),)
+        store.save(0, first)
+        store.save(0, first)
+        store.save(1, ())
+        self.assertEqual(store.read([0, 1, 2]), {0: first, 1: ()})
+        with closing(Timeline(source, "keyword")) as timeline, \
+                patch.object(source, "transcribe", return_value=last) as transcribe:
+            timeline.store = store
+            timeline.resume()
+            self.assertFalse(timeline.complete)
+            timeline.background()
+            timeline.worker.join(8)
+            self.assertTrue(timeline.complete, timeline.error)
+            transcribe.assert_called_once_with(2, False)
+        with closing(Timeline(source, "keyword")) as restored, \
+                patch.object(source, "transcribe", side_effect=AssertionError):
+            restored.store = store
+            self.assertEqual(restored.load((180, 195)).cues, last)
+            self.assertEqual(restored.current.numbers, (2,))
+            self.assertEqual(restored.load().cues, first + last)
 
     def audio(self, duration):
         path = Path("audio.wav")
@@ -169,9 +195,9 @@ class IncrementalTests(unittest.TestCase):
             return np.ones((len(texts), 512), dtype=np.float32)
         with patch.object(encoder, "encode", side_effect=encode) as calls, \
                 patch("videomind.retrieval.Encoder", return_value=encoder):
-            first = Retriever(CUES[:2], "hybrid", incremental=True)
+            first = Retriever(CUES[:2], "hybrid", incremental=True, refresh=True)
             old_texts = set(first.vector_texts)
-            new = Retriever(CUES, "hybrid", incremental=True, previous=first)
+            new = Retriever(CUES, "hybrid", incremental=True, previous=first, refresh=True)
             self.assertFalse(old_texts.intersection(calls.call_args.args[0]))
             self.assertEqual(new.new_vectors, len(set(new.vector_texts) - old_texts))
             again = Retriever(CUES, "hybrid", incremental=True)

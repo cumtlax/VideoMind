@@ -3,7 +3,6 @@ from collections import Counter, defaultdict
 from dataclasses import replace
 import math
 import re
-import sqlite3
 import sys
 
 import numpy as np
@@ -161,7 +160,7 @@ class Retriever:
                 self.encoder = encoder
                 if trace:
                     print(f"{self.backend} · {len(self.texts)} 块 · {len(self.groups)} 个语段 · {status}")
-            except (ImportError, ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+            except (ImportError, ValueError, OSError, RuntimeError) as exc:
                 if mode == "hybrid":
                     raise ValueError(f"无法启用混合检索。{exc}") from exc
                 print(f"使用 BM25 关键词检索。{exc}", file=sys.stderr)

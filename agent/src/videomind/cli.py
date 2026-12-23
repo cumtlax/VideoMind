@@ -5,10 +5,10 @@ import tomllib
 from time import perf_counter
 from contextlib import closing
 from pathlib import Path
-import sqlite3
 import subprocess
 import sys
 
+from videomind.database import use_database
 from videomind.media import extract, read_srt
 from videomind.retrieval import Retriever, mostly_english
 from videomind.embedding import ensure_model
@@ -81,8 +81,6 @@ def choose_source():
 def configure_memory(args, local_pg):
     """只在命令行入口显式传入本机配置，避免测试读取真实会话。"""
     args.memory_dsn = None
-    if args.memory_backend == "sqlite":
-        return
     settings = {}
     if local_pg is not None and local_pg.is_file():
         try:
@@ -90,13 +88,10 @@ def configure_memory(args, local_pg):
                 settings = tomllib.load(config)
         except (ValueError, OSError):
             raise ValueError(f"无法读取 {local_pg}，请检查权限和 TOML 格式") from None
-        args.memory_backend = "postgres"
-    if not args.memory_backend:
-        args.memory_backend = "sqlite"
-        return
     if args.session is None:
         args.session = settings.get("session")
-    if not isinstance(args.session, str) or not args.session.strip() or len(args.session) > 64:
+    if args.session is not None and (
+            not isinstance(args.session, str) or not args.session.strip() or len(args.session) > 64):
         raise ValueError("PostgreSQL 需要 1 到 64 个字符的会话名，请设置 --session 或本机 session")
     args.memory_dsn = os.getenv("VIDEOMIND_POSTGRES_DSN") or settings.get("dsn")
     if not isinstance(args.memory_dsn, str) or not args.memory_dsn.strip():
@@ -112,8 +107,6 @@ def main(*, local_pg=None):
     parser.add_argument("--vision", action="store_true", help="允许将截图发给支持图片的模型")
     parser.add_argument("--trace", action="store_true", help="显示工具调用与结果")
     parser.add_argument("--evidence", action="store_true", help="概述时展开完整原始字幕依据和链接")
-    parser.add_argument("--memory-backend", choices=("sqlite", "postgres"),
-                        help="命名会话存储，可用 .videomind/postgres.toml 配置默认连接")
     parser.add_argument("--session", help="指定会话名以保存和恢复问答，默认仅在进程内保留")
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=2, help="预览抽帧并发数")
     parser.add_argument("--max-calls", type=int, default=22,
@@ -172,11 +165,6 @@ def main(*, local_pg=None):
         args.ask = "/demo " + args.demo.strip()
     if args.prices and not all(math.isfinite(x) and x >= 0 for x in args.prices):
         parser.error("单价必须是非负有限数值")
-    if args.frame is None and not args.prepare and args.search is None:
-        try:
-            configure_memory(args, local_pg)
-        except ValueError as exc:
-            parser.error(str(exc))
     started = perf_counter()
     if not 0 <= args.history_chars <= 12000:
         parser.error("--history-chars 范围为 0 到 12000")
@@ -209,6 +197,15 @@ def main(*, local_pg=None):
         path.write_bytes(video.frame(args.frame) if remote else extract(video, args.frame))
         print(path.resolve())
         return
+    try:
+        configure_memory(args, local_pg)
+    except ValueError as exc:
+        parser.error(str(exc))
+    with use_database(args.memory_dsn):
+        prepare_video(args, video, remote, guided, started)
+
+
+def prepare_video(args, video, remote, guided, started):
     region = time_range(args.region) if args.region else None
     if not region and args.ask and not args.ask.startswith("/"):
         region = question_range(args.ask)
@@ -226,16 +223,21 @@ def main(*, local_pg=None):
 
 
 def ready(args, video, timeline, subtitle, region, guided, started):
-    from videomind.memory import Memory
+    from videomind.memory import Memory, media_key
+    from videomind.transcripts import TranscriptStore
     remote = isinstance(video, OnlineVideo)
     stream = timeline.stream
-    identity = timeline.source.identity if stream else None
     original = () if stream else timeline.source
+    identity = timeline.source.identity if stream else media_key(args.source, original)
+    timeline.store = TranscriptStore(identity, video.stem if remote else args.source.name,
+                                     "online" if remote else "local", timeline.duration,
+                                     timeline.source.count if stream else 1)
+    if not stream:
+        timeline.store.save(0, original)
     chapter_only = chapter_command(args.ask)
     interactive = args.ask is None and not args.prepare and args.search is None
     if args.ask is not None and args.ask.strip().startswith("/") and not demo_command(args.ask) and not chapter_only:
-        with closing(Memory(args.source, original, args.session, media_id=identity,
-                            backend=args.memory_backend, dsn=args.memory_dsn)) as memory:
+        with closing(Memory(args.source, original, args.session, media_id=identity)) as memory:
             if args.ask.strip() == "/progress":
                 timeline.resume()
                 print(timeline.status())
@@ -292,8 +294,7 @@ def ready(args, video, timeline, subtitle, region, guided, started):
                         for c in hits) or "没有匹配字幕")
         return
 
-    with closing(Memory(args.source, original, args.session, media_id=identity,
-                        backend=args.memory_backend, dsn=args.memory_dsn)) as memory:
+    with closing(Memory(args.source, original, args.session, media_id=identity)) as memory:
         if stream and interactive and not region and not args.on_demand:
             timeline.background()
         if interactive:
@@ -432,7 +433,7 @@ def run():
         sys.stderr.reconfigure(encoding="utf-8")
     try:
         main(local_pg=Path(".videomind/postgres.toml"))
-    except (ValueError, OSError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
         sys.exit(str(exc))
     except (EOFError, KeyboardInterrupt):
         pass

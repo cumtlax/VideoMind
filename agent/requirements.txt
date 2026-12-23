@@ -9,3 +9,6 @@ onnxruntime==1.32.0
 tokenizers==0.23.3
 yt-dlp[default]>=2026.12.12
 opencc-python-reimplemented==0.1.7
+psycopg[binary]>=3.2,<4
+psycopg-pool>=3.2,<4
+pgvector>=0.4,<1

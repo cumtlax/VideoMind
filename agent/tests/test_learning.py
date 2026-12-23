@@ -1,7 +1,7 @@
 from contextlib import chdir, closing, redirect_stdout
 from io import StringIO
 from pathlib import Path
-import sqlite3
+from uuid import uuid4
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -28,13 +28,14 @@ def contents(messages):
 class LearningTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(chdir(self.enterContext(TemporaryDirectory())))
+        self.session = uuid4().hex
         self.source = ROOT / "demo.srt"
 
     def memory(self, session="course", source=None):
-        return self.enterContext(closing(Memory(source or self.source, CUES, session)))
+        return self.enterContext(closing(Memory(source or self.source, CUES, self.session + session)))
 
     def test_archive_crosses_recent_window_and_recovers_original(self):
-        with closing(Memory(self.source, CUES, "course")) as m:
+        with closing(Memory(self.source, CUES, self.session + "course")) as m:
             m.save("如何使用布隆过滤器", "先初始化。布隆过滤器可能误判。\n[S0007] 旧引用 https://example.invalid")
             for i in range(130):
                 m.save(f"复习其他章节{i}", "讨论编码方式。")
@@ -47,23 +48,25 @@ class LearningTests(unittest.TestCase):
         self.assertNotIn("旧引用", text)
         self.assertNotIn("https://", text)
         recap = m.command("/recap 布隆过滤器")
-        self.assertIn("#1 ", recap)
-        self.assertIn("旧引用", m.command("/turn 1"))
-        self.assertNotIn("布隆过滤器", self.memory("other").command("/turn 1"))
+        turn = m.archive.find("布隆过滤器")[0][0]
+        self.assertIn(f"#{turn} ", recap)
+        self.assertIn("旧引用", m.command(f"/turn {turn}"))
+        self.assertNotIn("布隆过滤器", self.memory("other").command(f"/turn {turn}"))
         m.command("/clear")
         self.assertNotIn("布隆过滤器", m.command("/recap 布隆过滤器"))
-        self.assertEqual(m.db.execute("SELECT count(*) FROM extract_terms").fetchone()[0], 0)
+        self.assertEqual(m.db.execute("SELECT count(*) FROM extract_terms WHERE media=%s AND session=%s", m.scope).fetchone()[0], 0)
 
     def test_old_database_backfill_is_idempotent(self):
-        with closing(Memory(self.source, CUES, "course")) as m:
+        with closing(Memory(self.source, CUES, self.session + "course")) as m:
             for n in range(9):
                 m.save(f"课程{n}", "学习要点")
-        with closing(sqlite3.connect(".videomind/dialogs.sqlite3")) as db:
-            db.executescript("DROP TABLE extracts; DROP TABLE extract_terms;")
+            turn = m.archive.find(limit=99)[-1][0]
+            with m.db:
+                m.archive.clear()
         for _ in range(2):
-            with closing(Memory(self.source, CUES, "course")) as m:
+            with closing(Memory(self.source, CUES, self.session + "course")) as m:
                 self.assertEqual(len(m.archive.find(limit=99)), 7)
-                self.assertIn("课程0", m.command("/turn 1"))
+                self.assertIn("课程0", m.command(f"/turn {turn}"))
                 self.assertIn("课程6", contents(m.context("接着复习")))
 
     def test_conflict_resolution_forget_and_explicit_profile(self):

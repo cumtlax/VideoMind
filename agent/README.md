@@ -1,6 +1,6 @@
 # Python Agent
 
-核心代码位于 src/videomind/，测试位于 tests/。请在仓库根目录运行命令，便于复用 .videomind/ 模型、缓存和会话。
+核心代码位于 src/videomind/，测试位于 tests/。请在仓库根目录运行命令，便于复用 .videomind/ 模型、缓存和 PostgreSQL 连接配置。
 
 ~~~powershell
 python -m pip install -r requirements.txt

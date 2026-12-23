@@ -6,7 +6,9 @@ from unittest.mock import patch
 
 import numpy as np
 
-from videomind.embedding import Encoder, MODEL
+from videomind.database import connection
+from videomind.embedding import Encoder, MODEL, REVISION
+from hashlib import sha256
 from videomind.media import Cue
 from videomind.retrieval import Retriever, chunks
 
@@ -37,13 +39,15 @@ class RetrievalTests(unittest.TestCase):
         with TemporaryDirectory() as tmp, chdir(tmp), patch.object(
             encoder, "encode", return_value=np.ones((1, 512), dtype=np.float32)
         ) as encode:
-            encoder.index(["初稿"])
+            encoder.index(["初稿"], refresh=True)
             encoder.index(["初稿"])
             self.assertEqual(encode.call_count, 1)
-            next(Path(".videomind/index").glob("*.npy")).write_bytes(b"broken")
+            key = sha256((REVISION + ":cls-v1:初稿").encode()).hexdigest()
+            with connection() as conn:
+                conn.execute("UPDATE subtitle_vectors SET embedding='[1]' WHERE key=%s", (key,))
             encoder.index(["初稿"])
-            encoder.index(["改稿"])
-            encoder.index(["改稿"], refresh=True)
+            encoder.index(["改稿" + tmp])
+            encoder.index(["改稿" + tmp], refresh=True)
             self.assertEqual(encode.call_count, 4)
 
     @unittest.skipUnless((MODEL / "model_quantized.onnx").exists(), "未安装本地 BGE")

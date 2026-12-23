@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import wave
+from contextvars import copy_context
 from threading import Event, Lock, Thread
 
 from videomind.media import stamp
@@ -71,6 +72,7 @@ class Timeline:
         self.mode, self.refresh, self.trace = mode, refresh, trace
         self.download = download
         self.parts = {}
+        self.store = None
         self.current = Snapshot((), None, (), "")
         self.selection = None
         self.lock = Lock()
@@ -110,11 +112,20 @@ class Timeline:
         self.parts = parts
         self.current = Snapshot(cues, index, numbers, coverage)
 
+    def _cached(self, numbers):
+        rows = self.store.read(numbers) if self.store else {}
+        for n in numbers:
+            if n not in rows and (block := self.source.cached(n)) is not None:
+                if self.store:
+                    self.store.save(n, block)
+                rows[n] = block
+        return rows
+
     def _process(self, n):
         with self.lock:
             if n in self.parts or self.stop.is_set():
                 return
-            rows = self.source.cached(n)
+            rows = self._cached([n]).get(n)
             if rows is None:
                 try:
                     rows = self.source.transcribe(n, self.trace)
@@ -124,6 +135,8 @@ class Timeline:
                     reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
                     raise ValueError(f"第 {n+1} 段转写失败（{reason}）。{hint}"
                                      "已完成的分段可以复用。") from exc
+                if self.store:
+                    self.store.save(n, rows)
             self._publish({**self.parts, n: rows})
 
     def resume(self):
@@ -131,8 +144,7 @@ class Timeline:
         if not self.stream:
             return
         with self.lock:
-            parts = {n: rows for n in range(self.source.count)
-                     if (rows := self.source.cached(n)) is not None}
+            parts = self._cached(range(self.source.count))
             if parts:
                 self._publish(parts)
 
@@ -152,7 +164,7 @@ class Timeline:
                 self.error = str(exc)
                 print(f"\n后台处理暂停。{exc} 输入 /all 重试。", file=sys.stderr)
 
-        self.worker = Thread(target=work, name="videomind-asr")
+        self.worker = Thread(target=copy_context().run, args=(work,), name="videomind-asr")
         self.worker.start()
 
     def close(self):
@@ -187,8 +199,7 @@ class Timeline:
         if self.stream:
             numbers = self.source.intersect(*region) if region else range(self.source.count)
             if not first:
-                ready = {n: rows for n in numbers if n not in self.parts
-                         and (rows := self.source.cached(n)) is not None}
+                ready = self._cached([n for n in numbers if n not in self.parts])
                 if ready:
                     self._publish({**self.parts, **ready})
             for n in numbers:

@@ -35,48 +35,33 @@ class ConfigTests(unittest.TestCase):
 
     def test_local_defaults_do_not_leak(self):
         self.config.write_text('session="study"\ndsn="dbname=first"', encoding="utf-8")
-        args = Namespace(memory_backend=None, session=None)
+        args = Namespace(session=None)
         configure_memory(args, self.config)
-        self.assertEqual((args.memory_backend, args.session, args.memory_dsn),
-                         ("postgres", "study", "dbname=first"))
+        self.assertEqual((args.session, args.memory_dsn),
+                         ("study", "dbname=first"))
         self.assertNotIn("VIDEOMIND_POSTGRES_DSN", os.environ)
-        independent = Namespace(memory_backend=None, session=None)
-        configure_memory(independent, None)
-        self.assertEqual(independent.memory_backend, "sqlite")
+        independent = Namespace(session=None)
+        with self.assertRaisesRegex(ValueError, "VIDEOMIND_POSTGRES_DSN"):
+            configure_memory(independent, None)
         self.assertIsNone(independent.session)
 
     def test_override_session_and_connection(self):
         self.config.write_text('session="study"\ndsn="dbname=first"', encoding="utf-8")
         os.environ["VIDEOMIND_POSTGRES_DSN"] = "dbname=second"
-        args = Namespace(memory_backend=None, session="other")
+        args = Namespace(session="other")
         configure_memory(args, self.config)
         self.assertEqual((args.session, args.memory_dsn), ("other", "dbname=second"))
 
-    def test_invalid_config_and_sqlite_override(self):
+    def test_invalid_config(self):
         for data in ['session=1', 'session="study"\ndsn=42', 'dsn="invalid']:
             self.config.write_text(data, encoding="utf-8")
             with self.assertRaises(ValueError):
-                configure_memory(Namespace(memory_backend=None, session=None), self.config)
-            args = Namespace(memory_backend="sqlite", session=None)
-            configure_memory(args, self.config)
-            self.assertIsNone(args.memory_dsn)
-            self.assertIsNone(args.session)
+                configure_memory(Namespace(session=None), self.config)
 
     def test_no_silent_fallback(self):
-        with self.assertRaisesRegex(ValueError, "--session"):
-            Memory(None, (), media_id="a", backend="postgres")
         with patch.dict(os.environ, VIDEOMIND_POSTGRES_DSN=""):
             with self.assertRaisesRegex(ValueError, "VIDEOMIND_POSTGRES_DSN"):
-                Memory(None, (), "student", media_id="a", backend="postgres")
-
-    def test_forget_sqlite(self):
-        with closing(Memory(None, (), media_id="local")) as m:
-            for i in range(4):
-                m.save(f"演示{i}", "排序")
-            m.command("/forget-turn 1")
-            self.assertNotIn("演示0", m.command("/recap"))
-            self.assertNotIn("演示0", m.command("/history"))
-            self.assertIn("演示1", m.command("/recap"))
+                Memory(None, (), "student", media_id="a")
 
 
 @unittest.skipUnless(os.getenv("VIDEOMIND_TEST_DSN"), "需要独立 pgvector 测试库")
@@ -88,14 +73,26 @@ class PostgresTests(unittest.TestCase):
 
     def open(self, media="first", suffix=""):
         m = self.enterContext(closing(Memory(None, (), self.session + suffix,
-                                             media_id=media, backend="postgres")))
+                                             media_id=media)))
         self.addCleanup(m.command, "/clear")
         self.addCleanup(m.command, "/unprofile")
         return m
 
+    def test_anonymous_connection_cleanup(self):
+        with closing(Memory(None, (), media_id="local")) as m:
+            for i in range(4):
+                m.save(f"演示{i}", "排序")
+            turn = next(i for i, q, _ in m.archive.find() if q == "演示0")
+            m.command(f"/forget-turn {turn}")
+            self.assertNotIn("演示0", m.command("/recap"))
+            self.assertIn("演示1", m.command("/recap"))
+        with closing(Memory(None, (), media_id="local")) as m:
+            self.assertFalse(m.rows(10))
+        self.assertEqual(self.m.db.execute("SELECT count(*) FROM videomind.turns WHERE session=''").fetchone()[0], 0)
+
     def count_vectors(self):
         return self.m.db.execute("""SELECT count(*) FROM memory_vectors JOIN extracts USING(turn)
-                                   WHERE media=? AND session=?""", self.m.scope).fetchone()[0]
+                                   WHERE media=%s AND session=%s""", self.m.scope).fetchone()[0]
 
     def test_reopen_semantic_beyond_window_and_forget(self):
         m = self.m
@@ -117,7 +114,7 @@ class PostgresTests(unittest.TestCase):
         self.assertEqual(self.count_vectors(), 208)
         turn = m.archive.find("布隆")[0][0]
         def remaining():
-            return m.db.execute("SELECT count(*) FROM memory_vectors WHERE turn=?", (turn,)).fetchone()[0]
+            return m.db.execute("SELECT count(*) FROM memory_vectors WHERE turn=%s", (turn,)).fetchone()[0]
 
         self.assertEqual(remaining(), 2)
         self.open(suffix="other").command(f"/forget-turn {turn}")

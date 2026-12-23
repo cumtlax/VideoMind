@@ -1,12 +1,12 @@
 """BGE 和多语言 E5 共用 ONNX 运行时。仅显式安装时联网。"""
 from hashlib import sha256
 from pathlib import Path
-import sqlite3
-from contextlib import closing
+from videomind.database import connection
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
 import numpy as np
+from pgvector import Vector
 
 REVISION = "75c43b069aac4d136ba6bc1122f995fedcfd2781"
 MODEL = Path(".videomind/models/bge-small-zh-v1.5")
@@ -81,28 +81,11 @@ class Encoder:
         return np.concatenate(batches)
 
     def index(self, texts, refresh=False):
-        prefix = E5_REVISION + ":mean-v1:" if self.multilingual else REVISION + ":cls-v1:"
-        key = sha256((prefix + "\0".join(texts)).encode()).hexdigest()
-        folder = Path(".videomind/index")
-        folder.mkdir(parents=True, exist_ok=True)
-        path = folder / f"{key}.npy"
-        if not refresh and path.is_file():
-            try:
-                matrix = np.load(path, allow_pickle=False)
-                if (matrix.shape == (len(texts), 384 if self.multilingual else 512) and matrix.dtype == np.float32
-                        and np.isfinite(matrix).all()):
-                    return matrix, "命中缓存"
-            except (ValueError, OSError, EOFError):
-                pass
-        matrix = self.encode(["passage: " + t for t in texts] if self.multilingual else texts)
-        with TemporaryDirectory(dir=folder) as tmp:
-            staged = Path(tmp) / "vectors.npy"
-            np.save(staged, matrix)
-            staged.replace(path)
-        return matrix, "新建缓存"
+        matrix, count = self.incremental(texts, refresh=refresh)
+        return matrix, "新建缓存" if count else "命中缓存"
 
     def incremental(self, texts, previous=None, refresh=False):
-        """复用上一快照和本机的文本向量，只编码新增或变化的块。"""
+        """复用上一快照和数据库中的文本向量，只编码新增或变化的块。"""
         prefix = E5_REVISION + ":mean-v1:" if self.multilingual else REVISION + ":cls-v1:"
         dim = 384 if self.multilingual else 512
         old = previous or {}
@@ -110,27 +93,25 @@ class Encoder:
         pending = {sha256((prefix+t).encode()).hexdigest(): t for t in texts if t not in vectors}
         if not pending:
             return np.stack([vectors[t] for t in texts]), 0
-        folder = Path(".videomind/index")
-        folder.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(folder / "blocks.sqlite3", timeout=30)) as db:
-            db.execute("CREATE TABLE IF NOT EXISTS blocks (key TEXT PRIMARY KEY, vector BLOB)")
-            if not refresh:
-                keys = list(pending)
+        if not refresh:
+            keys = list(pending)
+            with connection() as conn:
                 for start in range(0, len(keys), 400):
-                    batch = keys[start:start+400]
-                    marks = ",".join("?" for _ in batch)
-                    for key, raw in db.execute(f"SELECT key,vector FROM blocks WHERE key IN ({marks})", batch):
-                        if isinstance(raw, bytes) and len(raw) == dim * 4:
-                            value = np.frombuffer(raw, dtype=np.float32)
-                            if np.isfinite(value).all():
-                                vectors[pending.pop(key)] = value
-            if pending:
-                new = self.encode([("passage: " if self.multilingual else "") + t for t in pending.values()])
-                if new.shape != (len(pending), dim) or not np.isfinite(new).all():
-                    raise ValueError("增量编码结果格式错误")
-                vectors.update(zip(pending.values(), new))
-                with db:
-                    db.executemany("INSERT OR REPLACE INTO blocks VALUES(?,?)",
-                                   ((k, vectors[t].astype(np.float32, copy=False).tobytes())
-                                    for k, t in pending.items()))
+                    rows = conn.execute("SELECT key,embedding FROM subtitle_vectors WHERE key=ANY(%s)",
+                                        (keys[start:start+400],))
+                    for key, vector in rows:
+                        if isinstance(vector, Vector):
+                            vector = vector.to_numpy()
+                        if vector.shape == (dim,) and np.isfinite(vector).all():
+                            vectors[pending.pop(key)] = vector
+        if pending:
+            new = self.encode([("passage: " if self.multilingual else "") + t for t in pending.values()])
+            if new.shape != (len(pending), dim) or not np.isfinite(new).all():
+                raise ValueError("增量编码结果格式错误")
+            vectors.update(zip(pending.values(), new))
+            with connection() as conn, conn.transaction(), conn.cursor() as cursor:
+                cursor.executemany("""
+                    INSERT INTO subtitle_vectors VALUES(%s,%s)
+                    ON CONFLICT(key) DO UPDATE SET embedding=excluded.embedding""",
+                    [(key, vectors[pending[key]]) for key in sorted(pending)])
         return np.stack([vectors[t] for t in texts]), len(pending)

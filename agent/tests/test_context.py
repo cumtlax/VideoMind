@@ -25,7 +25,7 @@ class StudyTests(unittest.TestCase):
         self.index = Retriever(CUES, "keyword")
 
     def session(self, name="study"):
-        return closing(Memory(ROOT / "demo.srt", CUES, name))
+        return closing(Memory(ROOT / "demo.srt", CUES, Path.cwd().name + name))
 
     def demo(self, mem, request, reuse=False):
         call = calls(("create_demo", request))
@@ -83,7 +83,7 @@ class StudyTests(unittest.TestCase):
             mem.context("多久失效", encoder=encoder)
             self.assertEqual(len(encoder.encode.call_args.args[0]), 1)
             mem.command("/clear")
-            self.assertEqual(mem.vectors, {})
+            self.assertFalse(mem.archive.find())
 
 
 class ContextTests(unittest.TestCase):

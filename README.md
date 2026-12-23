@@ -1,10 +1,10 @@
-# VideoMind v15
+# VideoMind v16
 
 VideoMind 是一个用 Python 和 LangChain 开发的命令行视频学习助手。输入本地视频、在线视频链接或 SRT 字幕，就可以围绕同一段内容连续提问、查看原文和时间点，或生成能在浏览器里操作的教学演示。
 
 例如，看完一节双指针算法课，可以先问“这节课的主线是什么”，再问“为什么和偏大时能排除右端点”，最后输入“用数组 [2,3,4,6,8] 演示两数之和，目标值为 9”。这三次请求分别需要理解全片、查找局部证据和生成交互页面。
 
-**当前可运行的是 Python Agent。** `frontend/` 和 `backend/` 分别为 Vue 和 Spring Boot 预留。启动时只需要运行 Python 入口。
+**当前可运行的是 Python Agent。** `frontend/` 和 `backend/` 分别为 Vue 和 Spring Boot 预留。请先[配置数据库](#记忆与上下文)，再运行 Python 入口。
 
 [快速启动](#快速启动) · [首次安装](#首次安装) · [跟着示例学习](#跟着示例学习) · [项目架构](#项目架构) · [记忆与上下文](#记忆与上下文) · [常见问题](#常见问题)
 
@@ -57,7 +57,9 @@ py -3.12 -m venv .venv
 
 已有 `.venv` 时可跳过创建步骤。根目录的 [requirements.txt](requirements.txt) 以可编辑方式安装 [agent](agent/pyproject.toml)，实际依赖列在 [agent/requirements.txt](agent/requirements.txt)。看到命令行选项列表就说明程序入口可以加载。
 
-### 3. 先做一次离线验证
+### 3. 配置数据库并验证字幕检索
+
+按[数据库配置](#记忆与上下文)启用 PostgreSQL + pgvector。字幕检索、预处理和问答使用同一数据库。离线算法演示和单帧导出可独立运行。
 
 ~~~powershell
 .\.venv\Scripts\python.exe main.py examples/demo.srt --retrieval keyword --search "空值缓存"
@@ -232,7 +234,7 @@ flowchart TD
     Cues --> Index["增量更新 BM25 与可选向量索引"]
     CLI --> Q["用户问题"]
     Q --> Agent["Agent 工具循环"]
-    Mem["SQLite 或 PostgreSQL + pgvector"] <--> Agent
+    Mem["PostgreSQL + pgvector"] <--> Agent
     Agent <--> LLM["聊天模型选择工具"]
     Agent --> Read["搜索字幕或读取时间段"]
     Index --> Read
@@ -307,12 +309,11 @@ flowchart TD
 
 ## 记忆与上下文
 
-### PostgreSQL + pgvector 长期记忆（v15，可选）
+### PostgreSQL + pgvector 数据库
 
-如果希望重启后继续按语义查找旧问答，安装 PostgreSQL 扩展依赖，并为同一门课重复使用相同的会话名。下面是本机 Docker 测试环境，端口只绑定本机。已有 PostgreSQL 时可以跳过容器步骤，在目标库中启用 `CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;`。应用账号需要能在该库创建 `videomind` 模式，或由管理员预建该模式并授权应用账号使用和建表。
+v16 统一存储媒体元数据、字幕、向量和会话。下面是本机 Docker 测试环境，端口只绑定本机。已有 PostgreSQL 时可以跳过容器步骤，在目标库中启用 `CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;`。应用账号需要能在该库创建 `videomind` 模式，或由管理员预建该模式并授权应用账号使用和建表。
 
 ~~~powershell
-uv pip install --python .\.venv\Scripts\python.exe -e "./agent[postgres]"
 # 仅首次创建容器时运行。请用密码管理器保存输入的密码。
 $env:POSTGRES_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host '设置本地数据库密码' -AsSecureString)).Password
 docker run -d --name videomind-pg -p 127.0.0.1:55432:5432 -v videomind-data:/var/lib/postgresql/data -e POSTGRES_PASSWORD -e POSTGRES_DB=videomind pgvector/pgvector:pg17
@@ -326,15 +327,15 @@ docker exec videomind-pg psql -U postgres -d videomind -c "CREATE EXTENSION IF N
 ~~~powershell
 $env:VIDEOMIND_POSTGRES_DSN = "host=127.0.0.1 port=55432 dbname=videomind user=postgres"
 $env:PGPASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host '数据库密码' -AsSecureString)).Password
-.\.venv\Scripts\python.exe main.py examples/demo.srt --memory-backend postgres --session redis --retrieval hybrid
+.\.venv\Scripts\python.exe main.py examples/demo.srt --session redis --retrieval hybrid
 Remove-Item Env:PGPASSWORD
 ~~~
 
-- PostgreSQL 保存原始问答、学习进度、偏好、备注、任务断点、摘录与向量。字幕索引和媒体缓存仍在本地。两个记忆后端独立，旧 SQLite 数据不会自动迁移。连接失败时会报错，不会悄悄切换数据库。
+- PostgreSQL 保存原始问答、学习进度、偏好、备注、任务断点、摘录与向量。媒体文件、模型和转写中间文件保留在本机。连接失败时会报错，不会悄悄切换数据库。
 - 最近两轮保留原始对话窗口。更早的有效问答提取短摘要，过滤失败回答、旧证据编号和回看链接。下一次语义检索时，每批最多补齐 32 条缺失向量。BGE 和 E5 分开存储，重启后可复用。
 - 交互输入 `/recap 查询内容`，或直接追问。系统按当前视频和会话筛选，使用 pgvector 余弦距离和关键词分别检索，按 RRF 融合。最多三条去重摘录进入提问上下文，受字符与 token 预算限制。低相似度结果会被过滤。无编码器、关键词模式或单次 `--ask "/recap 查询内容"` 只查关键词。
 - 输入 `/turn 轮次编号` 查看原文，`/forget-turn 轮次编号` 删除该轮原文、摘录、倒排记录和关联向量。单轮删除保留独立的学习状态、任务断点及其他问答。用 `/clear` 清空当前视频会话，跨视频偏好另用 `/unprofile` 删除。会话名用于分组，不能用作用户认证。
-- 集成测试使用独立的、已启用 vector 的测试库。设置 `VIDEOMIND_TEST_DSN` 后运行 `.\.venv\Scripts\python.exe -m unittest discover -s agent/tests -t agent -q`。未设置时跳过数据库集成测试。
+- 集成测试使用独立的、已启用 vector 的测试库。设置 `VIDEOMIND_TEST_DSN` 后运行 `.\.venv\Scripts\python.exe -m unittest discover -s agent/tests -t agent -q`。请使用专用测试库，勿接入日常学习库。
 
 ### 将 PostgreSQL 设为本机默认连接
 
@@ -345,11 +346,11 @@ session = "study"
 dsn = "host=127.0.0.1 port=55432 dbname=videomind user=postgres"
 ~~~
 
-配置后在项目根目录运行 `.\.venv\Scripts\python.exe main.py` 即可恢复同一视频的学习记录。用 `--session 其他名称` 切换会话。环境变量 `VIDEOMIND_POSTGRES_DSN` 优先于文件里的连接地址。要临时使用 SQLite，可加 `--memory-backend sqlite`，此时不读取上述配置。仅检索字幕、预处理或抽帧时无需数据库。
+配置后在项目根目录运行 `.\.venv\Scripts\python.exe main.py` 即可恢复同一视频的学习记录。用 `--session 其他名称` 切换会话。环境变量 `VIDEOMIND_POSTGRES_DSN` 优先于文件里的连接地址。
 
-### 未配置 PostgreSQL 时的本地会话
+### 命名会话与临时会话
 
-[Memory](agent/src/videomind/memory.py) 默认使用 SQLite 保存对话。默认会话只在进程内有效。使用 `--session 名称` 后，数据保存在 `.videomind/dialogs.sqlite3`，按视频、字幕内容和会话名隔离。深度模式还会记录任务进度，使用相同会话、问题、历史和配置重试时可恢复已完成的子任务。
+[Memory](agent/src/videomind/memory.py) 使用 PostgreSQL 保存对话。通过配置文件或 `--session` 命名的会话按媒体和会话名持久化。未设置会话名时使用 PostgreSQL 临时表，关闭后清理。深度模式还会记录任务进度，使用相同会话、问题、历史和配置重试时可恢复已完成的子任务。
 
 | 交互命令 | 作用 |
 | --- | --- |
@@ -450,11 +451,23 @@ dsn = "host=127.0.0.1 port=55432 dbname=videomind user=postgres"
 
 **生成的文件放在哪里？**
 
-运行目录下的 `.videomind/` 保存模型、索引、媒体缓存和命名会话，`.frames/` 保存手动导出的截图，`outputs/demos/` 保存可离线打开的 HTML。不要把密钥、Cookie 或私有视频提交到 Git。
+运行目录下的 `.videomind/` 保存连接配置、模型和媒体缓存，`.frames/` 保存手动导出的截图，`outputs/demos/` 保存可离线打开的 HTML。不要把密钥、Cookie 或私有视频提交到 Git。
+
+## 从 v15 升级
+
+已有 PostgreSQL 会话可直接使用，首次启动自动补建表。未使用旧版文件数据库时跳过迁移。旧版静态向量文件在下次索引时按需重算。
+
+独立脚本 [migrate_v15.py](scripts/migrate_v15.py) 只读旧文件。先停止旧程序，在项目根目录试运行。按实际存在的文件选择参数，核对数量后加 `--apply` 提交。
+
+~~~powershell
+.\.venv\Scripts\python.exe scripts/migrate_v15.py --dialogs .videomind/dialogs.sqlite3 --blocks .videomind/index/blocks.sqlite3
+~~~
+
+脚本不会覆盖已有向量。会话数据存在冲突时整批回滚。问答编号重新分配，摘要和历史向量在会话打开与查询时重建。试运行不提交数据，可能创建空表并占用序列号。请保留原始备份直至核验完成。
 
 ## 测试与评测
 
-在仓库根目录运行以下命令。JavaScript 算法测试需要 Node.js。最后一条命令使用关键词模式评测检索，无需聊天模型。
+先把 `VIDEOMIND_TEST_DSN` 设置为已启用 vector 的独立空库连接串。测试会写入模拟向量与会话，请勿使用日常数据库。在仓库根目录运行以下命令。JavaScript 算法测试需要 Node.js。最后一条命令使用关键词模式评测检索，无需聊天模型。
 
 ~~~powershell
 .\.venv\Scripts\python.exe -m unittest discover -s agent/tests -t agent -v

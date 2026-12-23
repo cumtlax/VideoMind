@@ -29,6 +29,8 @@ class MemoryTests(unittest.TestCase):
         self.enterContext(chdir(tmp))
 
     def memory(self, name="course", source=SOURCE, cues=CUES):
+        if name == "course":
+            name = Path.cwd().name
         return self.enterContext(closing(Memory(source, cues, name)))
 
     def test_default_is_ephemeral(self):
@@ -37,29 +39,31 @@ class MemoryTests(unittest.TestCase):
         self.assertFalse(Path(".videomind").exists())
 
     def test_process_restart_and_clear(self):
-        with closing(Memory(SOURCE, CUES, "课程")) as first:
+        tmp_name = "课程" + Path.cwd().name
+        with closing(Memory(SOURCE, CUES, tmp_name)) as first:
             first.save("缓存多久", "60 秒")
             first.command("/remember 结合 Java 举例")
 
         def cli(command):
             return subprocess.check_output(
                 [sys.executable, str(ROOT.parent / "main.py"), str(SOURCE),
-                 "--session", "课程", "--ask", command], encoding="utf-8")
+                 "--session", tmp_name, "--ask", command], encoding="utf-8")
 
         self.assertIn("60 秒", cli("/history"))
         self.assertIn("Java", cli("/memory"))
         cli("/clear")
-        self.assertEqual(self.memory("课程").context("缓存多久"), [])
+        self.assertEqual(self.memory(tmp_name).context("缓存多久"), [])
 
     def test_cli_saves_and_resumes_single_questions(self):
-        argv = ["main.py", str(SOURCE), "--session", "demo", "--retrieval", "keyword", "--ask"]
+        name = Path.cwd().name
+        argv = ["main.py", str(SOURCE), "--session", name, "--retrieval", "keyword", "--ask"]
         with patch("videomind.agent.model_from_env"), patch("videomind.agent.ask", return_value="示例回复") as ask_mock, \
                 redirect_stdout(StringIO()):
             for question in ["第一问", "继续"]:
                 with patch.object(sys, "argv", [*argv, question]):
                     main()
         self.assertEqual([msg.content for msg in ask_mock.call_args.args[4]], ["第一问", "示例回复"])
-        self.assertEqual(len(self.memory("demo").rows(10)), 2)
+        self.assertEqual(len(self.memory(name).rows(10)), 2)
 
     def test_scope_and_forget(self):
         a = self.memory()
@@ -70,7 +74,7 @@ class MemoryTests(unittest.TestCase):
         self.assertFalse(self.memory(source=other).context("缓存"))
         changed = [replace(CUES[0], text="新内容"), *CUES[1:]]
         self.assertFalse(self.memory(cues=changed).context("缓存"))
-        b = self.memory("independent")
+        b = self.memory("independent" + Path.cwd().name)
         self.assertFalse(b.context("缓存"))
         b.save("其他", "保留")
         a.command("/forget")

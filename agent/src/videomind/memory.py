@@ -3,16 +3,15 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
-import sqlite3
 import sys
 
 from langchain_core.messages import AIMessage, HumanMessage
 
-from videomind.retrieval import fuse
-from videomind.tokenization import keywords, normalize
+from videomind.postgres import Postgres, recall
 from videomind.online import OnlineVideo
 from videomind.learning import Archive, clip, excerpt, failed, for_model, history_question, progress_text, signals
 from videomind.context import message_cost
+from videomind.tokenization import keywords, normalize
 
 
 def media_key(source, cues):
@@ -28,85 +27,45 @@ def media_key(source, cues):
 
 
 class Memory:
-    def __init__(self, source, cues, session=None, *, media_id=None, backend="sqlite", dsn=None):
+    def __init__(self, source, cues, session=None, *, media_id=None):
         self.last_evidence = ""
         self.answer_evidence = ""
         self.updates = {}
-        self.vectors = {}
-        path = ":memory:"
-        if backend not in ("sqlite", "postgres"):
-            raise ValueError("记忆后端须为 sqlite 或 postgres")
-        self.postgres = backend == "postgres"
-        if self.postgres and session is None:
-            raise ValueError("PostgreSQL 长期记忆需要 --session 会话名")
-        if session is not None:
-            if not session.strip() or len(session) > 64:
-                raise ValueError("会话名需要 1 到 64 个字符")
-            if not self.postgres:
-                path = Path(".videomind/dialogs.sqlite3")
-                path.parent.mkdir(parents=True, exist_ok=True)
+        if session is not None and (not session.strip() or len(session) > 64):
+            raise ValueError("会话名需要 1 到 64 个字符")
         self.scope = (media_id or media_key(source, cues), (session or "").strip())
-        if self.postgres:
-            from videomind.postgres import Postgres
-            self.db = Postgres(self.scope, dsn)
-        else:
-            self.db = sqlite3.connect(path)
+        self.db = Postgres(self.scope)
         try:
-            self._setup()
+            self.archive = Archive(self.db, self.scope)
+            with self.db:
+                self.archive.sync()
         except BaseException:
             self.close()
             raise
-
-    def _setup(self):
-        self.db.executescript("""
-            CREATE TABLE IF NOT EXISTS turns (
-                id INTEGER PRIMARY KEY, media TEXT, session TEXT, question TEXT, answer TEXT
-            );
-            CREATE INDEX IF NOT EXISTS by_session ON turns(media, session, id);
-            CREATE TABLE IF NOT EXISTS notes (
-                media TEXT, session TEXT, note TEXT, PRIMARY KEY(media, session)
-            );
-            CREATE TABLE IF NOT EXISTS profiles (
-                session TEXT PRIMARY KEY, note TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS pending (
-                media TEXT, session TEXT, job TEXT, state TEXT,
-                PRIMARY KEY(media,session,job)
-            );
-            CREATE TABLE IF NOT EXISTS study (
-                media TEXT, session TEXT, field TEXT, data TEXT,
-                PRIMARY KEY(media, session, field)
-            );
-        """)
-        self.archive = Archive(self.db, self.scope)
-        if self.postgres:
-            self.db.setup_vectors()
-        with self.db:
-            self.archive.sync()
 
     def close(self):
         self.db.close()
 
     def checkpoint(self, job):
-        row = self.db.execute("SELECT state FROM pending WHERE media=? AND session=? AND job=?",
+        row = self.db.execute("SELECT state FROM pending WHERE media=%s AND session=%s AND job=%s",
                               (*self.scope, job)).fetchone()
         return json.loads(row[0]) if row else None
 
     def store(self, job, state):
         with self.db:
-            self.db.execute("INSERT INTO pending VALUES(?,?,?,?) "
+            self.db.execute("INSERT INTO pending VALUES(%s,%s,%s,%s) "
                             "ON CONFLICT(media,session,job) DO UPDATE SET state=excluded.state",
                             (*self.scope, job, json.dumps(state, ensure_ascii=False)))
 
     def save(self, question, answer, job=None):
         with self.db:
             if job:
-                self.db.execute("DELETE FROM pending WHERE media=? AND session=? AND job=?",
+                self.db.execute("DELETE FROM pending WHERE media=%s AND session=%s AND job=%s",
                                 (*self.scope, job))
-            self.db.execute("INSERT INTO turns(media,session,question,answer) VALUES(?,?,?,?)",
+            self.db.execute("INSERT INTO turns(media,session,question,answer) VALUES(%s,%s,%s,%s)",
                             (*self.scope, question, answer))
             changes = signals(question).update(self.study())
-            self.db.executemany("INSERT INTO study VALUES(?,?,?,?) "
+            self.db.executemany("INSERT INTO study VALUES(%s,%s,%s,%s) "
                                 "ON CONFLICT(media,session,field) DO UPDATE SET data=excluded.data",
                                 [(*self.scope, k, json.dumps(v, ensure_ascii=False))
                                  for k, v in (self.updates | changes).items()])
@@ -127,7 +86,7 @@ class Memory:
     def profile(self):
         if not self.scope[1]:
             return ""
-        row = self.db.execute("SELECT note FROM profiles WHERE session=?", (self.scope[1],)).fetchone()
+        row = self.db.execute("SELECT note FROM profiles WHERE session=%s", (self.scope[1],)).fetchone()
         return row[0] if row else ""
 
     def learning(self):
@@ -144,28 +103,27 @@ class Memory:
         return "\n".join(lines) or "暂无学习备注"
 
     def study(self):
-        rows = self.db.execute("SELECT field,data FROM study WHERE media=? AND session=?", self.scope)
+        rows = self.db.execute("SELECT field,data FROM study WHERE media=%s AND session=%s", self.scope)
         return {k: json.loads(data) for k, data in rows}
 
     def remember_chapter(self, chapter):
         """显式查看章节时只更新定位信息，避免把整段字幕写入问答历史。"""
         with self.db:
-            self.db.execute("INSERT INTO study VALUES(?,?,?,?) "
+            self.db.execute("INSERT INTO study VALUES(%s,%s,%s,%s) "
                             "ON CONFLICT(media,session,field) DO UPDATE SET data=excluded.data",
                             (*self.scope, "chapter", json.dumps(chapter, ensure_ascii=False)))
 
     def note(self):
-        row = self.db.execute("SELECT note FROM notes WHERE media=? AND session=?", self.scope).fetchone()
+        row = self.db.execute("SELECT note FROM notes WHERE media=%s AND session=%s", self.scope).fetchone()
         return row[0] if row else ""
 
     def rows(self, limit):
         return self.db.execute(
-            "SELECT question,answer FROM turns WHERE media=? AND session=? ORDER BY id DESC LIMIT ?",
+            "SELECT question,answer FROM turns WHERE media=%s AND session=%s ORDER BY id DESC LIMIT %s",
             (*self.scope, limit)).fetchall()
 
     def recall(self, query, encoder, limit=3):
-        if self.postgres and query and encoder is not None:
-            from videomind.postgres import recall
+        if query and encoder is not None:
             try:
                 return recall(self.archive, query, encoder, limit)
             except (RuntimeError, OSError, ValueError) as exc:
@@ -186,18 +144,18 @@ class Memory:
                 return "用法：/forget-turn 轮次编号"
             args = (*self.scope, int(value))
             with self.db:
-                self.db.execute("DELETE FROM extract_terms WHERE media=? AND session=? AND turn=?", args)
-                self.db.execute("DELETE FROM extracts WHERE media=? AND session=? AND turn=?", args)
-                deleted = self.db.execute("DELETE FROM turns WHERE media=? AND session=? AND id=?", args)
+                self.db.execute("DELETE FROM extract_terms WHERE media=%s AND session=%s AND turn=%s", args)
+                self.db.execute("DELETE FROM extracts WHERE media=%s AND session=%s AND turn=%s", args)
+                deleted = self.db.execute("DELETE FROM turns WHERE media=%s AND session=%s AND id=%s", args)
                 if not deleted.rowcount:
                     return "当前会话中没有这条记录"
-            self.vectors.clear()
+
             self.last_evidence = self.answer_evidence = ""
             return "已删除该轮问答和检索记录，学习状态与偏好保持不变"
         if op == "/turn":
             if not re.fullmatch(r"[0-9]{1,18}", value):
                 return "用法：/turn 轮次编号"
-            row = self.db.execute("SELECT question,answer FROM turns WHERE media=? AND session=? AND id=?",
+            row = self.db.execute("SELECT question,answer FROM turns WHERE media=%s AND session=%s AND id=%s",
                                   (*self.scope, int(value))).fetchone()
             return f"问：{row[0]}\n答：{row[1]}" if row else "当前会话中没有这条记录"
         if op in ("/profile", "/unprofile"):
@@ -209,9 +167,9 @@ class Memory:
                 return "跨视频偏好最多 400 字"
             with self.db:
                 if op == "/unprofile":
-                    self.db.execute("DELETE FROM profiles WHERE session=?", (self.scope[1],))
+                    self.db.execute("DELETE FROM profiles WHERE session=%s", (self.scope[1],))
                     return "已删除同名会话的跨视频偏好"
-                self.db.execute("INSERT INTO profiles VALUES(?,?) "
+                self.db.execute("INSERT INTO profiles VALUES(%s,%s) "
                                 "ON CONFLICT(session) DO UPDATE SET note=excluded.note", (self.scope[1], value))
             return "已更新同名会话的跨视频偏好"
         if op == "/evidence":
@@ -238,44 +196,29 @@ class Memory:
             if not 1 <= len(value) <= 400:
                 return "用法：/remember 学习备注（最多 400 字，覆盖原备注）"
             with self.db:
-                self.db.execute("INSERT INTO notes VALUES(?,?,?) "
+                self.db.execute("INSERT INTO notes VALUES(%s,%s,%s) "
                                 "ON CONFLICT(media,session) DO UPDATE SET note=excluded.note", (*self.scope, value))
             return "已更新本会话的学习备注"
         if line.strip() in ("/clear", "/forget"):
             with self.db:
-                self.db.execute("DELETE FROM notes WHERE media=? AND session=?", self.scope)
-                self.db.execute("DELETE FROM study WHERE media=? AND session=? AND field IN ('preferences','progress')",
+                self.db.execute("DELETE FROM notes WHERE media=%s AND session=%s", self.scope)
+                self.db.execute("DELETE FROM study WHERE media=%s AND session=%s AND field IN ('preferences','progress')",
                                 self.scope)
                 if op == "/clear":
                     self.last_evidence = ""
                     self.answer_evidence = ""
                     self.updates.clear()
-                    self.vectors.clear()
+
                     self.archive.clear()
-                    self.db.execute("DELETE FROM study WHERE media=? AND session=?", self.scope)
-                    self.db.execute("DELETE FROM pending WHERE media=? AND session=?", self.scope)
-                    self.db.execute("DELETE FROM turns WHERE media=? AND session=?", self.scope)
+                    self.db.execute("DELETE FROM study WHERE media=%s AND session=%s", self.scope)
+                    self.db.execute("DELETE FROM pending WHERE media=%s AND session=%s", self.scope)
+                    self.db.execute("DELETE FROM turns WHERE media=%s AND session=%s", self.scope)
                     return "已清除本会话的问答、学习状态、断点和备注"
             return "已清除本视频的学习备注、自动偏好和学习进度"
         return ("可用命令：/progress 处理进度，/range 起点 终点 指定范围，/all 处理全片，"
                 "/chapters 章节目录，/chapter N 单章摘要，/demo [主题] 生成演示，/state 学习状态，"
                 "/evidence 查看依据，/history 近期问答，/recap [关键词] 早期摘要，/turn N 查看原问答，/forget-turn N 删除单轮，"
                 "/memory /remember 内容 /forget /profile [跨视频偏好] /unprofile /clear /exit")
-
-    def semantic(self, encoder, question, older):
-        """复用字幕编码器。向量只在本次会话中缓存，避免把问答写入公共字幕索引。"""
-        if encoder is None or not older:
-            return []
-        prefix = "query: " if encoder.multilingual else "为这个句子生成表示以用于检索相关文章："
-        passage = "passage: " if encoder.multilingual else ""
-        texts = {i: passage + q[:160] + "\n" + a[:300] for i, q, a in older}
-        missing = list(dict.fromkeys(s for s in texts.values() if s not in self.vectors))
-        vectors = encoder.encode([prefix + question[:400], *missing])
-        self.vectors.update(zip(missing, vectors[1:]))
-        self.vectors = {s: self.vectors[s] for s in texts.values()}
-        scores = {i: float(vectors[0] @ self.vectors[s]) for i, s in texts.items()}
-        threshold = 0.84 if encoder.multilingual else 0.5
-        return [i for i in sorted(scores, key=scores.get, reverse=True) if scores[i] >= threshold]
 
     def context(self, question, budget=3000, encoder=None, *, token_budget=None):
         """先为追问保留最近对话和定位状态，再召回旧摘录。字符和 token 两项上限同时生效。"""
@@ -287,8 +230,7 @@ class Memory:
         current = signals(question)
         state.update(current.update(state))
         query = current.question or question
-        keys = keywords(normalize(query))
-        raw = self.db.execute("""SELECT id,question,answer FROM turns WHERE media=? AND session=?
+        raw = self.db.execute("""SELECT id,question,answer FROM turns WHERE media=%s AND session=%s
                                ORDER BY id DESC LIMIT 102""", self.scope).fetchall()
         rows = []
         for _, q, a in raw:
@@ -319,8 +261,6 @@ class Memory:
 
         def pair(i, size):
             q, a = rows[i]
-            if i >= 2:
-                a = excerpt(a[:2000], keys)
             size = min(budget, size)
             while size >= 48:
                 prompt = clip(q, size // 2)
@@ -360,7 +300,7 @@ class Memory:
 
         def add_recap(row):
             turn, q, a = row
-            if self.postgres and any(q == clip(" ".join(item[0].split()), 100) for item in rows[:2]):
+            if any(q == clip(" ".join(item[0].split()), 100) for item in rows[:2]):
                 return
             if q not in included and len(included) < 3:
                 if add(f"recap-{turn}", "早期问答摘录（仅作背景）" + q + " → " + a):
@@ -368,16 +308,10 @@ class Memory:
 
         # 最近一轮保留指代。若旧问题高度匹配，先为它保留一个位置，避免被无关近邻挤掉。
         recap = []
-        if self.postgres and budget >= 48 and len(raw) > 2:
+        if budget >= 48 and len(raw) > 2:
             recap = self.recall(query, encoder)
             if recap:
                 add_recap(recap[0])
-        elif len(raw) == 102 and keys and budget >= 48:
-            recap = self.archive.find(query, limit=2, before=raw[-1][0])
-            if recap:
-                matched = keys & keywords(normalize(recap[0][1]))
-                if len(matched) >= max(2, len(keys) * 0.6):
-                    add_recap(recap[0])
         if len(rows) > 1:
             pair(1, min(900, max(100, budget // 2)))
         summary = state.get("summary")
@@ -390,17 +324,24 @@ class Memory:
         for row in recap:
             add_recap(row)
 
-        if not self.postgres and len(included) < 3 and budget >= 48 and (remaining is None or remaining >= 24):
-            older = [(i, q, a) for i, (q, a) in enumerate(rows) if i >= 2 and clip(q, 100) not in included]
-            scores = {i: len(keys & keywords(normalize(q + " " + a[:2000]))) for i, q, a in older}
-            lexical = [i for i in sorted(scores, key=scores.get, reverse=True) if scores[i]]
-            try:
-                semantic = self.semantic(encoder, query, older)
-            except (ValueError, RuntimeError, OSError) as exc:
-                print(f"历史语义检索不可用（{type(exc).__name__}），保留关键词匹配。", file=sys.stderr)
-                semantic = []
-            for i in fuse(lexical, semantic)[:max(0, 3-len(included))]:
-                pair(i, 250)
+        # 摘录不一定包含本轮关心的细节。从最近 100 条旧回答里补找匹配原句。
+        if len(included) < 3 and budget >= 48 and (keys := keywords(normalize(query))):
+            matches = []
+            for turn, q, a in raw[2:]:
+                prompt = clip(" ".join(history_question(q).split()), 100)
+                if not prompt or prompt in included:
+                    continue
+                body = for_model(a)[:6000]
+                if failed(body) or "已生成交互演示" in body:
+                    continue
+                score = len(keys & keywords(normalize(body)))
+                if score:
+                    matches.append((score, turn, prompt, body))
+            for _, turn, prompt, body in sorted(matches, reverse=True):
+                add_recap((turn, prompt, clip(excerpt(body, keys), 160)))
+                if len(included) == 3:
+                    break
+
         for _, group in sorted(chosen, reverse=True):
             messages.extend(group)
         return messages
