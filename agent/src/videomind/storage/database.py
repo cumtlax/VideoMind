@@ -105,7 +105,7 @@ def configure(conn):
 def pool():
     dsn = _current.get() or database_dsn()
     if not dsn:
-        raise ValueError("请设置 VIDEOMIND_POSTGRES_DSN 或 .videomind/postgres.toml 中的 dsn")
+        raise ValueError("请在 .env 中设置 VIDEOMIND_POSTGRES_DSN")
     with _lock, database_errors():
         if dsn not in _pools:
             # 先同步检查扩展，避免连接池在错误配置下反复重试。

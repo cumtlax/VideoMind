@@ -77,8 +77,9 @@ class AgentToolsTests(unittest.TestCase):
         with closing(Memory(ROOT / "demo.srt", CUES)) as memory:
             memory.last_evidence = "旧概述"
             result = ask(model, CUES, "视频里有没有动态演示？", index=self.index, memory=memory)
-            self.assertEqual(memory.last_evidence, "旧概述")
-            self.assertEqual(memory.answer_evidence, "")
+            self.assertNotIn("旧概述", memory.last_evidence)
+            self.assertIn("[S0002]", memory.answer_evidence)
+            self.assertNotIn("[S0002]", result)
         self.assertIn("60 秒", result)
         self.assertFalse(Path("outputs/demos").exists())
 

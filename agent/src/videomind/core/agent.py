@@ -1,13 +1,12 @@
 """调度快速问答和深度规划，控制每一轮推理和补查。"""
 
-import re
 from dataclasses import asdict
 
 from langchain_core.messages import HumanMessage
 
 from videomind.core.answer import check_answer
 from videomind.core.context import ContextLimitError
-from videomind.core.evidence import visible_sources
+from videomind.core.evidence import clean_answer, visible_sources, wants_evidence
 from videomind.core.planner import (
     Task,
     needs_frame,
@@ -43,7 +42,10 @@ def ask(
     book=None,
     coverage="",
     region=None,
+    include_evidence=None,
 ):
+    if include_evidence is None:
+        include_evidence = wants_evidence(question)
     if memory is not None:
         memory.answer_evidence = ""
         memory.updates = {}
@@ -57,7 +59,7 @@ def ask(
     def run_task(question, task=None):
         visual = needs_frame(question) or (task is not None and task.visual)
         required = requested_outputs(question)
-        need_quote = bool(required and re.search(r"原文|原话|逐字引[用述]", question))
+        need_quote = bool(required and wants_evidence(question))
         if visual and not video:
             return "需要查看画面，请提供视频并开启 --vision。"
         restricted = requested_chapter(question, memory, history)
@@ -84,7 +86,7 @@ def ask(
             required=required,
             need_quote=need_quote,
         )
-        return execute(ctx, task, scenes)
+        return execute(ctx, task, scenes, include_evidence)
 
     if not deep:
         return run_task(question)
@@ -123,12 +125,12 @@ def ask(
         if trace:
             print(f"计划 {n}/{len(tasks)}", task.question, "检索词", task.query)
         result = run_task(task.question, task)
-        answers.append(f"{n}. {task.question}\n{result}")
+        answers.append(f"{n}. {clean_answer(task.question)}\n{result}")
         checkpoint()
     return "\n\n".join(answers)
 
 
-def execute(ctx: ToolContext, task, scenes):
+def execute(ctx: ToolContext, task, scenes, include_evidence):
     """仅负责模型往返、协议检查、停止条件和一次定向补查。"""
     model, budget, trace = ctx.model, ctx.budget, ctx.trace
     registry = ToolRegistry(ctx)
@@ -175,8 +177,15 @@ def execute(ctx: ToolContext, task, scenes):
             continue
         messages.append(reply)
         if not reply.tool_calls:
-            outcome = check_answer(reply, ctx, task, visible, messages)
+            citations = []
+            outcome = check_answer(reply, ctx, task, visible, messages, citations)
             if isinstance(outcome, str):
+                details = "\n".join(dict.fromkeys(citations))
+                if details and ctx.memory is not None:
+                    ctx.memory.answer_evidence = "\n\n".join(filter(None, (ctx.memory.answer_evidence, details)))
+                    ctx.memory.last_evidence = ctx.memory.answer_evidence
+                if include_evidence and details:
+                    return outcome + "\n" + details
                 return outcome
             if outcome is None:
                 continue

@@ -83,7 +83,7 @@ class ReliabilityTests(unittest.TestCase):
                                                   "args":{"timestamps":[14]}}])
         model = scripted(calls(("summarize_video", "概括全片")), GOOD, {"results":["R1"]},
                          frame, {"results":["R1"],"answer":"锁过期为30秒","sources":[{"id":"F1"}]})
-        answer = ask(model, CUES, "概括视频，并说明画面中的锁过期时间", ROOT / "demo.mp4", index=self.index)
+        answer = ask(model, CUES, "概括视频，并说明画面中的锁过期时间", ROOT / "demo.mp4", index=self.index, include_evidence=True)
         self.assertIn("[F1]", answer)
         self.assertIn("关键时间点", answer)
 
@@ -115,8 +115,9 @@ class ReliabilityTests(unittest.TestCase):
         with closing(Memory(ROOT / "demo.srt", CUES, "course")) as m:
             second = scripted({"answer":"布隆过滤器","sources":[{"id":"S0003","quote":"布隆过滤器"}]}, PASS)
             ask(second, CUES, "分别介绍", memory=m, **args)
-            self.assertEqual(m.command("/evidence"), expected)
-            self.assertEqual(m.answer_evidence, expected)
+            self.assertIn(expected, m.command("/evidence"))
+            self.assertIn("[S0003]", m.answer_evidence)
+            self.assertEqual(m.command("/evidence"), m.answer_evidence)
 
     def test_try_automatic_track_before_audio(self):
         source = OnlineVideo("https://www.youtube.com/watch?v=abcdefghijk")
@@ -129,7 +130,7 @@ class ReliabilityTests(unittest.TestCase):
             return path
         with patch.object(source, "run", side_effect=AssertionError), \
                 patch.object(source, "captions", side_effect=produce) as captions:
-            self.assertEqual(source.subtitles(None, "zh", "tiny")[0], CUES)
+            self.assertEqual(source.subtitles(None, "zh", "fun-asr-realtime")[0], CUES)
         self.assertEqual([c.args[1:] for c in captions.call_args_list], [("zh", False), ("zh", True)])
 
     def test_summary_fits_small_window_and_preserves_tail_citation(self):

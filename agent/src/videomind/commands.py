@@ -27,7 +27,7 @@ COMMANDS = (
     Command("/range", "指定视频范围", "起点 终点"),
     Command("/all", "处理全片"),
     Command("/state", "查看学习状态"),
-    Command("/evidence", "查看概述依据"),
+    Command("/evidence", "查看上次回答的依据"),
     Command("/recap", "回顾早期问答", "[关键词]"),
     Command("/turn", "查看一轮原文", "轮次编号"),
     Command("/remember", "更新学习备注", "内容"),

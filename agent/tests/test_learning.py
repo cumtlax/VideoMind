@@ -184,7 +184,7 @@ class PackingTests(unittest.TestCase):
         frame = AIMessage(content="", tool_calls=[{"id":"f","name":"get_frames","args":{"timestamps":[14]}}])
         client = MeteredModel(scripted(frame, {"answer":"锁 30 秒","sources":[{"id":"F1"}]}), Usage())
         result = ask(client, CUES, "画面中锁过期时间是多少？", ROOT/"demo.mp4",
-                     index=Retriever(CUES,"keyword"))
+                     index=Retriever(CUES,"keyword"), include_evidence=True)
         self.assertIn("[F1]", result)
 
     def test_modal_word_does_not_break_time_binding(self):

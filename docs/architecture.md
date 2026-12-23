@@ -1,4 +1,4 @@
-# VideoMind v20 架构
+# VideoMind v21 架构
 
 VideoMind 在一个 Python 进程中处理视频和连续问答。命令行负责接收输入和显示结果，问答服务负责一次学习会话，Agent 负责决定如何取证和交付答案。PostgreSQL 和 pgvector 保存字幕、向量与命名会话。后台线程可以在用户提问时继续转写。
 
@@ -26,7 +26,7 @@ flowchart TD
     R --> D
 ~~~
 
-1. [cli.py](../agent/src/videomind/cli.py) 解析参数。[config.py](../agent/src/videomind/config.py) 读取数据库配置，只有需要聊天模型时才读取密钥、地址和模型名。
+1. [cli.py](../agent/src/videomind/cli.py) 解析参数。[config.py](../agent/src/videomind/config.py) 读取已由 `.env` 加载的数据库配置，只有需要聊天模型时才读取密钥、地址和模型名。
 2. [service.py](../agent/src/videomind/service.py) 的 `prepare_video()` 获取字幕或分段来源，确定媒体标识并关联字幕存储。`initial_view()` 选择本次可见的时间范围。
 3. `Session.answer()` 取得当前时间轴快照，按预算选入学习偏好和历史问答。它把问题、字幕索引、历史和可选的视频源交给 [ask()](../agent/src/videomind/core/agent.py)。
 4. 快速模式直接执行。深度模式由 [planner.py](../agent/src/videomind/core/planner.py) 划分最多三个子任务。子任务共享调用额度，分别记录工具结果、截图和证据。
@@ -69,7 +69,7 @@ flowchart TD
 
 ## 数据与并发
 
-- 预处理和分段转写共用 [transcription.py](../agent/src/videomind/video/transcription.py)。已知时长的长视频按 90 秒分段，支持按需处理。时间轴在新索引就绪后发布快照，使当前问答可以继续使用原快照。
+- 预处理和分段转写共用 [transcription.py](../agent/src/videomind/video/transcription.py)。FFmpeg 提取 16 kHz 单声道 WAV，按最多 30 秒分块，通过百炼非实时 HTTP 提交 Base64 编码的 WAV 或 MP3，按 sentence_end 收集最终句并将毫秒时间戳映射回原片。已知时长的长视频按 90 秒分段，支持按需处理。时间轴在新索引就绪后发布快照，使当前问答可以继续使用原快照。
 - 字幕元数据按媒体标识存入 videos、transcript_parts、subtitles。静音段有完成记录。文本向量按模型版本和内容哈希复用，pgvector 负责持久化，单视频检索用 NumPy 计算相似度。
 - 命名会话按视频和会话名隔离。显式设置的 profile 可跨同名会话共享。未命名会话使用临时表，连接归还前清理。历史向量通过 pgvector 余弦距离检索，与关键词结果按 RRF 融合。
 - [memory/history.py](../agent/src/videomind/memory/history.py) 选择历史内容，[core/context.py](../agent/src/videomind/core/context.py) 管理完整模型请求的 token 预算，保留工具调用和结果的配对关系。

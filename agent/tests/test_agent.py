@@ -54,7 +54,7 @@ class TestAgent(unittest.TestCase):
                              "finish_reason": "tool_calls" if i < len(calls) else "stop"}]})
 
         with patch.object(httpx2.Client, "send", respond):
-            result = ask(client, cues, "锁多久过期？", ROOT / "demo.mp4")
+            result = ask(client, cues, "锁多久过期？", ROOT / "demo.mp4", include_evidence=True)
         self.assertIn("00:00:14.000", result)
         messages = requests[-1]["messages"]
         self.assertTrue(messages[-1]["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,/9j"))

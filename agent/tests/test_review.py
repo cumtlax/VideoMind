@@ -36,7 +36,7 @@ class ReviewTests(unittest.TestCase):
         model = scripted({"tasks": [TTL, FILTER]}, GOOD, PASS, bad,
                          {"passed": False, "reason": "否定与原文冲突", "query": "商品编号"},
                          dict(bad, answer="考虑布隆过滤器"), PASS)
-        answer = ask(model, CUES, "分别说明空值缓存时长和编号变化的处理", index=self.index)
+        answer = ask(model, CUES, "分别说明空值缓存时长和编号变化的处理", index=self.index, include_evidence=True)
         self.assertIn("00:00:03.000", answer)
         self.assertIn("考虑布隆过滤器", answer)
         self.assertNotIn("不用过滤器", answer)
@@ -83,7 +83,7 @@ class ReviewTests(unittest.TestCase):
                                                     "args": {"timestamps": [14]}}])
         model = scripted({"tasks": [task]}, request,
                          {"answer": "30 秒", "sources": [{"id": "F1"}]}, PASS)
-        result = ask(model, CUES, "看图", ROOT / "demo.mp4", index=self.index, strategy="deep")
+        result = ask(model, CUES, "看图", ROOT / "demo.mp4", index=self.index, strategy="deep", include_evidence=True)
         self.assertIn("00:00:14.000", result)
         parts = model.invoke.call_args.args[0][-1].content
         self.assertEqual(parts[-1]["type"], "image_url")

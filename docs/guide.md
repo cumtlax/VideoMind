@@ -72,6 +72,17 @@ uv run main.py examples/demo.srt --retrieval keyword --search "空值缓存"
 
 ### 4. 配置聊天模型
 
+在项目根目录复制模板，填写自己的模型配置。启动时自动加载当前目录的 `.env`，非空值优先于系统环境变量，空白项沿用系统配置。修改后重新启动程序。文件以 UTF-8 保存，内容按原样读取，密钥中的 $ 不会触发变量替换。
+
+~~~powershell
+Copy-Item .env.example .env
+~~~
+
+`API_KEY`、`BASE_URL`、`MODEL` 用于 DeepSeek 等问答服务。`DASHSCOPE_API_KEY`、`ASR_MODEL` 用于百炼云端转写。数据库连接与密码统一写入 `.env` 的 `VIDEOMIND_POSTGRES_DSN`，默认会话名使用 `VIDEOMIND_SESSION`。
+
+`.env` 已被 Git 忽略，真实密钥只放本机。仓库中的模板不含密钥。以下系统环境变量方式仍可使用。
+
+
 问答使用兼容 OpenAI Chat Completions 且支持工具调用的模型。开启画面分析时，模型还需支持图片输入。
 
 | Windows 环境变量 | 填写内容 |
@@ -256,7 +267,7 @@ flowchart TD
 
 ### 视频如何变成可检索的资料
 
-1. **获取字幕。** 本地视频优先使用 `--srt` 或同名字幕，再尝试缓存、内嵌字幕和本地语音转写。在线链接优先使用指定字幕或缓存，再尝试平台字幕、部分网页的独立字幕和音轨转写。没有独立音轨时可能下载完整媒体。
+1. **获取字幕。** 本地视频优先使用 `--srt` 或同名字幕，再尝试缓存、内嵌字幕和百炼语音转写。在线链接优先使用指定字幕或缓存，再尝试平台字幕、部分网页的独立字幕和音轨转写。没有独立音轨时可能下载完整媒体。
 2. **统一时间轴。** [media.py](../agent/src/videomind/video/media.py) 将字幕解析成带编号、开始时间、结束时间和原文的记录。例如 `S0002` 就对应前面示例中的第 3 至 7 秒。
 3. **建立索引。** [retrieval.py](../agent/src/videomind/rag/retrieval.py) 按章节、停顿和转场组合短语段，用 BM25 检索原始字幕。启用向量检索后，系统还会编码单条字幕、相邻窗口和语段。RRF 合并候选后，再按关键词覆盖、短语命中、向量相似度和邻近内容重排序。
 4. **按需获取画面。** 开启 `--vision` 后，模型可以指定时间点。FFmpeg 提取截图，在线来源会尝试获取相关视频片段。模型用图片核对字幕没有说明的内容。
@@ -292,7 +303,7 @@ uv run main.py examples/demo.srt --retrieval keyword --search "空值" --within-
 
 以“动态演示这个算法”为例，模型可以先调用 `summarize_video` 确定主题，再调用 `create_demo`。假设摘要编号为 `R1`，演示编号为 `R2`，模型可以只选择 `R2` 交付。程序根据编号取回实际路径。用户同时要求概括和演示时，可以交付两份结果。实际调用顺序由模型决定，用 `--trace` 可以查看。
 
-普通问答使用 `S` 编号引用字幕、`F` 编号引用截图。画面回答需要本轮截图。程序检查编号、引文、时长和可识别的对象名，例如“空值缓存 60 秒”不能证明“锁过期时间为 60 秒”。引用通过校验仍可能存在理解偏差，关键细节可以按时间回看。
+普通问答默认显示简体中文正文。需要核对时，输入 `/evidence`、提问时明确要求“请附上字幕原文”，或启动时添加 `--evidence`。展开后 `S` 编号对应字幕、`F` 编号对应截图，原始字幕保留原字形。画面回答需要本轮截图。程序检查编号、引文、时长和可识别的对象名，例如“空值缓存 60 秒”不能证明“锁过期时间为 60 秒”。引用通过校验仍可能存在理解偏差，关键细节可以按时间回看。
 
 ### 快速问答与深度问答
 
@@ -323,14 +334,7 @@ Remove-Item Env:POSTGRES_PASSWORD
 docker exec videomind-pg psql -U postgres -d videomind -c "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;"
 ~~~
 
-以后若容器已停止，先运行 `docker start videomind-pg`。在项目根目录打开 PowerShell 运行以下命令。生产环境请使用专用低权限账号。
-
-~~~powershell
-$env:VIDEOMIND_POSTGRES_DSN = "host=127.0.0.1 port=55432 dbname=videomind user=postgres"
-$env:PGPASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host '数据库密码' -AsSecureString)).Password
-uv run main.py examples/demo.srt --session redis --retrieval hybrid
-Remove-Item Env:PGPASSWORD
-~~~
+以后若容器已停止，先运行 `docker start videomind-pg`。填写 .env 后执行 `uv run main.py`。生产环境请使用专用低权限账号。
 
 - PostgreSQL 保存原始问答、学习进度、偏好、备注、任务断点、摘录与向量。媒体文件、模型和转写中间文件保留在本机。连接失败时会报错，不会悄悄切换数据库。
 - 最近两轮保留原始对话窗口。更早的有效问答提取短摘要，过滤失败回答、旧证据编号和回看链接。下一次语义检索时，每批最多补齐 32 条缺失向量。BGE 和 E5 分开存储，重启后可复用。
@@ -338,16 +342,26 @@ Remove-Item Env:PGPASSWORD
 - 输入 `/turn 轮次编号` 查看原文，`/forget-turn 轮次编号` 删除该轮原文、摘录、倒排记录和关联向量。单轮删除保留独立的学习状态、任务断点及其他问答。用 `/clear` 清空当前视频会话，跨视频偏好另用 `/unprofile` 删除。会话名用于分组，不能用作用户认证。
 - 集成测试使用独立的、已启用 vector 的测试库。设置 `VIDEOMIND_TEST_DSN` 后运行 `uv run --locked python -m unittest discover -s agent/tests -t agent -q`。请使用专用测试库，勿接入日常学习库。
 
-### 将 PostgreSQL 设为本机默认连接
+### 在 .env 中配置数据库
 
-在项目根目录创建 `.videomind/postgres.toml`。此文件已被 Git 忽略，其他机器需要单独配置。Windows 上可以用当前用户的 `%APPDATA%\postgresql\pgpass.conf` 提供密码，请勿把密码写进仓库。
+所有服务配置统一放在项目根目录的 `.env`。示例模板不含真实密码。
 
-~~~toml
-session = "study"
-dsn = "host=127.0.0.1 port=55432 dbname=videomind user=postgres"
+~~~dotenv
+VIDEOMIND_POSTGRES_DSN="host=127.0.0.1 port=55432 dbname=videomind user=postgres password=请填写数据库密码"
+VIDEOMIND_SESSION=study
 ~~~
 
-配置后在项目根目录运行 `uv run main.py` 即可恢复同一视频的学习记录。用 `--session 其他名称` 切换会话。环境变量 `VIDEOMIND_POSTGRES_DSN` 优先于文件里的连接地址。
+配置后运行 `uv run main.py` 即可恢复同一视频的学习记录。用 `--session 其他名称` 临时切换会话。修改 .env 后重新启动程序。旧版 TOML 配置不再读取，本机旧文件已改名为 .toml.bak 备份，迁移不改变数据库中的历史记录。
+
+### 云端语音转写
+
+~~~dotenv
+DASHSCOPE_API_KEY=
+ASR_MODEL=fun-asr-realtime
+DASHSCOPE_WORKSPACE_ID=
+~~~
+
+已有可用字幕时无需语音密钥。缺字幕时按最多 30 秒一份直接上传音频，超过 12 秒时用 FFmpeg 压缩为 MP3，其余使用 WAV，无需 OSS。模型自动识别语言，原有本地模型与语言切换参数已移除。已知时长时默认每段 90 秒，后台增量处理。使用 `--on-demand` 可先选范围，`--full-audio` 会先获取整条音轨再分块请求。失败分段不写缓存，使用 `/all` 或重启重试。旧版语音缓存与新模型隔离，首次云端转写会生成新的字幕与会话标识。
 
 ### 终端命令菜单
 
@@ -382,7 +396,7 @@ dsn = "host=127.0.0.1 port=55432 dbname=videomind user=postgres"
 | `/forget` | 删除当前视频会话的备注、自动偏好和进度，保留原问答 |
 | `/profile [内容]` | 查看或显式设置同名会话跨视频共享的偏好，最多 400 字 |
 | `/unprofile` | 删除同名会话的共享偏好 |
-| `/evidence` | 查看最近一次概括或章节摘要的原始字幕、时间和可用链接 |
+| `/evidence` | 查看最近一次回答、概括或章节的原始依据、时间和可用链接 |
 | `/clear` | 清除当前视频会话的历史、摘录、学习记录和断点，保留共享偏好和章节缓存 |
 | `/exit` | 退出程序 |
 
@@ -429,7 +443,7 @@ uv run main.py examples/demo.srt --session practice --context-tokens 16000 --tra
 | 关注点 | 源码位置 |
 | --- | --- |
 | 在线链接、平台字幕、媒体片段 | [online.py](../agent/src/videomind/video/online.py) |
-| 本地转写、场景扫描、字幕解析与截图 | [prepare.py](../agent/src/videomind/video/prepare.py) · [media.py](../agent/src/videomind/video/media.py) |
+| 云端转写、场景扫描、字幕解析与截图 | [prepare.py](../agent/src/videomind/video/prepare.py) · [media.py](../agent/src/videomind/video/media.py) |
 | 取音频片段、断点缓存、后台处理与索引快照 | [segments.py](../agent/src/videomind/video/segments.py) · [timeline.py](../agent/src/videomind/video/timeline.py) |
 | 检索排序、向量编码和索引缓存 | [retrieval.py](../agent/src/videomind/rag/retrieval.py) · [embedding.py](../agent/src/videomind/rag/embedding.py) |
 | 任务规划、答案审查、用量统计 | [planner.py](../agent/src/videomind/core/planner.py) · [reviewer.py](../agent/src/videomind/core/reviewer.py) · [evidence.py](../agent/src/videomind/core/evidence.py) · [runtime.py](../agent/src/videomind/core/runtime.py) |
@@ -451,10 +465,10 @@ uv run main.py "https://www.bilibili.com/video/BV1bP411c7oJ/" --srt "D:\课程\�
 
 **为什么首次处理很慢，字幕还出现错别字或繁体？**
 
-没有可用字幕时，程序会调用本地 faster-whisper 转写，默认使用 `tiny`，首次需要下载模型。可以指定原始语音语言和更大的模型重新处理。中文概括使用 OpenCC 转简体，原始证据保留转写结果。准确性要求高时优先使用校对过的字幕。
+没有可用字幕时，程序通过 [Fun-ASR 非实时 HTTP 接口](https://help.aliyun.com/zh/model-studio/non-real-time-speech-recognition-for-fun-asr-realtime) 直接上传音频分段，可能产生费用。请在根目录 .env 配置北京地域密钥。DASHSCOPE_WORKSPACE_ID 可留空，填写后使用北京业务空间专属域名。
 
 ~~~powershell
-uv run main.py "D:\课程\Redis.mp4" --asr-lang zh --asr-model small --refresh
+uv run main.py "D:\课程\Redis.mp4" --range 0 90 --search "缓存"
 ~~~
 
 **为什么能问字幕，却看不到画面？**

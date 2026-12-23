@@ -43,7 +43,7 @@ class RagTests(unittest.TestCase):
         self.assertEqual(index.search("右指针"), [cues[0]])
         model = scripted(request("右指针"), {"answer":"当前的和太大",
                                           "sources":[{"id":"S0002","quote":"当前的和已经太大"}]})
-        answer = ask(model, cues, "为什么？", index=index)
+        answer = ask(model, cues, "为什么？", index=index, include_evidence=True)
         self.assertIn("[S0002] 00:00:04.000", answer)
         self.assertNotIn("[S0001]", answer)
         report = evaluate(index, [{"query":"右指针", "windows":[[4, 6]]}], 1)

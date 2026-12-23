@@ -11,9 +11,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from videomind.video.media import Cue, stamp
-from videomind.video.transcription import recognize, speech_model
-
-STEP = 90
+from videomind.video.transcription import STEP, recognize
 
 
 def duration_of(value):
@@ -32,15 +30,13 @@ def atomic_write(path, text):
 
 
 class Segments:
-    def __init__(self, video, folder, duration, model_name, language=None, refresh=False, *, track=None):
+    def __init__(self, video, folder, duration, model_name, refresh=False, *, track=None):
         self.video = video
         self.duration = duration
         self.count = math.ceil(duration / STEP)
         self.model_name = model_name
-        self.language = language
-        self.model = None
         self.remote = track is not None
-        identity = json.dumps(["speech-v14", duration, STEP, model_name, language, track])
+        identity = json.dumps(["fun-asr-http-v2", duration, STEP, model_name, track])
         root = folder / ("segments-" + sha256(identity.encode()).hexdigest()[:24])
         root.mkdir(parents=True, exist_ok=True)
         # 手动刷新开启新一代分段，未完成的区间不能混入旧结果。
@@ -120,9 +116,7 @@ class Segments:
                 if self.remote and (not length or length + 1 < end-start):
                     raise ValueError("平台返回的音频片段不完整")
                 if length:
-                    if self.model is None:
-                        self.model = speech_model(self.model_name)
-                    for a, b, text in recognize(self.model, wav, self.language, trace=trace, origin=start):
+                    for a, b, text in recognize(self.model_name, wav, trace=trace, origin=start):
                         a, b = max(start, round(start+a, 3)), min(end, round(start+b, 3))
                         text = " ".join(text.split())
                         if text and a < b:

@@ -1,19 +1,14 @@
-from contextlib import chdir
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 import unittest
+from contextlib import chdir
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
-import wave
-
-import numpy as np
 
 from videomind.core.agent import ask
+from videomind.core.runtime import MeteredModel, Usage
+from videomind.rag.retrieval import Retriever
 from videomind.video.captions import CaptionLinks
 from videomind.video.online import OnlineVideo
-from videomind.video.transcription import recognize
-from videomind.rag.retrieval import Retriever
-from videomind.core.runtime import MeteredModel, Usage
+
 from tests.test_evidence import request
 from tests.test_review import CUES, GOOD, PASS, ROOT, TTL, scripted
 
@@ -37,7 +32,7 @@ class RegressionTests(unittest.TestCase):
                 path.write_bytes((ROOT / "demo.srt").read_bytes())
                 return path
             with patch("videomind.video.online.page_caption", side_effect=caption), patch.object(video, "run") as run:
-                self.assertEqual(video.subtitles(None, "auto", "tiny")[0], CUES)
+                self.assertEqual(video.subtitles(None, "auto", "fun-asr-realtime")[0], CUES)
                 run.assert_not_called()
 
     def test_adjacent_frames_one_download(self):
@@ -89,38 +84,3 @@ class RegressionTests(unittest.TestCase):
         result = ask(model, CUES, "多久", strategy="deep", index=Retriever(CUES, "keyword"))
         self.assertNotIn("S9999", result)
         self.assertIn("60 秒", result)
-
-    def test_low_confidence_segment_retried_without_repeating_other_blocks(self):
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "audio.wav"
-            with wave.open(str(path), "wb") as w:
-                w.setparams((1, 2, 16000, 0, "NONE", ""))
-                w.writeframes(np.zeros(2*16000, dtype="<i2").tobytes())
-            def row(text, score):
-                return iter([SimpleNamespace(start=0, end=2, text=text, avg_logprob=score,
-                                              compression_ratio=1)]), None
-            model = Mock()
-            model.detect_language.return_value = ("en", .95, [])
-            model.transcribe.side_effect = [row("very long wrong text " * 5, -2), row("correct", -.1)]
-            with wave.open(str(path), "rb") as w:
-                result = list(recognize(model, w, "en"))
-            self.assertEqual(result, [(0, 2, "correct")])
-            self.assertEqual(model.transcribe.call_count, 2)
-
-    def test_chunk_offsets_and_consensus_language(self):
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "audio.wav"
-            with wave.open(str(path), "wb") as w:
-                w.setparams((1, 2, 16000, 0, "NONE", ""))
-                w.writeframes(np.zeros(190*16000, dtype="<i2").tobytes())
-            model = Mock()
-            model.detect_language.return_value = ("en", .9, [])
-            def transcribe(audio, **kwargs):
-                self.assertEqual(kwargs["language"], "en")
-                self.assertFalse(kwargs["condition_on_previous_text"])
-                return iter([SimpleNamespace(start=0, end=len(audio)/16000, text="hello",
-                                             avg_logprob=-.1, compression_ratio=1)]), None
-            model.transcribe.side_effect = transcribe
-            with wave.open(str(path), "rb") as w:
-                rows = list(recognize(model, w))
-            self.assertEqual([(a, b) for a, b, _ in rows], [(0,90), (90,180), (180,190)])

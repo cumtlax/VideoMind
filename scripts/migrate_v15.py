@@ -1,13 +1,12 @@
 """一次性离线导入。仅此独立脚本读取旧文件，Agent 不依赖旧引擎。"""
 import argparse
-from contextlib import closing
-from pathlib import Path
 import re
 import sqlite3
+from contextlib import closing
+from pathlib import Path
 
 import numpy as np
-
-from videomind.config import configure_memory
+from videomind.config import configure_memory, load_environment
 from videomind.storage.database import connection, use_database
 
 
@@ -73,7 +72,8 @@ def main():
     if not args.dialogs and not args.blocks:
         parser.error("请指定 --dialogs 或 --blocks")
     args.session = None
-    configure_memory(args, Path(".videomind/postgres.toml"))
+    load_environment()
+    configure_memory(args)
     with use_database(args.memory_dsn), connection() as conn, conn.transaction(force_rollback=not args.apply):
         counts = dialogs(args.dialogs, conn) if args.dialogs else {}
         if args.blocks:

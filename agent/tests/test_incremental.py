@@ -32,7 +32,7 @@ class IncrementalTests(unittest.TestCase):
         self.enterContext(chdir(self.enterContext(TemporaryDirectory())))
 
     def source(self, duration=205):
-        return Segments(Path("lesson.webm"), Path("."), duration, "tiny", "en")
+        return Segments(Path("lesson.webm"), Path("."), duration, "fun-asr-realtime")
 
     def test_postgres_restores_partial_and_silent_parts(self):
         source = self.source()
@@ -69,18 +69,16 @@ class IncrementalTests(unittest.TestCase):
         path = self.audio(185)
         source, _ = subtitles(path, incremental=True)
         sizes = []
-        def decode(model, wav, language, trace, origin):
+        def decode(model, wav, trace, origin):
             sizes.append(wav.getnframes() / wav.getframerate())
             return [] if len(sizes) == 2 else [(0.1, 99, "  关键   内容  ")]
-        with patch("videomind.video.segments.speech_model") as factory, \
-                patch("videomind.video.segments.recognize", side_effect=decode):
+        with patch("videomind.video.segments.recognize", side_effect=decode):
             tail = source.transcribe(2)
             self.assertFalse((source.folder / "complete.srt").exists())
             self.assertEqual((tail[0].start, tail[0].end), (180.1, 185))
             self.assertEqual(source.transcribe(1), ())
             source.transcribe(0)
             self.assertEqual(sizes, [5, 90, 90])
-            factory.assert_called_once()
         self.assertFalse(list(source.folder.rglob("*.wav")))
         restarted, _ = subtitles(path, incremental=True)
         with patch.object(restarted, "transcribe", side_effect=AssertionError):
@@ -94,7 +92,7 @@ class IncrementalTests(unittest.TestCase):
             exported = read_srt(restarted.folder/"complete.srt")
             self.assertEqual([(c.start, c.end, c.text) for c in exported],
                              [(c.start, c.end, c.text) for c in rows])
-        self.assertNotEqual(subtitles(path, incremental=True, language="en")[0].identity, source.identity)
+        self.assertNotEqual(subtitles(path, incremental=True, model_name="fun-asr-realtime-2026-02-28")[0].identity, source.identity)
         refreshed, _ = subtitles(path, incremental=True, refresh=True)
         self.assertNotEqual(source.identity, refreshed.identity)
         self.assertIsNone(refreshed.cached(0))
@@ -177,13 +175,12 @@ class IncrementalTests(unittest.TestCase):
             self.assertIs(initial.index, line.load((1, 3)).index)
             second = line.load((3, 7))
             self.assertEqual(second.cues, (CUES[1],))
-            factory.assert_called_once()
 
     def test_on_demand_does_not_start_transcription_before_selection(self):
         video = self.audio(100)
         with patch.object(sys, "argv", ["main.py", str(video), "--on-demand"]), \
                 patch("builtins.input", side_effect=["/progress", "/exit"]), \
-                patch("videomind.video.segments.speech_model", side_effect=AssertionError), \
+                patch("videomind.video.segments.recognize", side_effect=AssertionError), \
                 redirect_stdout(StringIO()) as out:
             main()
         self.assertIn("0/2", out.getvalue())
@@ -214,9 +211,8 @@ class IncrementalTests(unittest.TestCase):
             self.assertIn("*540.000-630.000", args)
             (work/"section.wav").write_bytes(audio.read_bytes())
         with patch.object(src, "run", side_effect=serve) as download, \
-                patch("videomind.video.segments.speech_model"), \
                 patch("videomind.video.segments.recognize", return_value=[(62, 66, "示例")]):
-            source, _ = src.subtitles(None, "auto", "tiny", incremental=True)
+            source, _ = src.subtitles(None, "auto", "fun-asr-realtime", incremental=True)
             download.assert_not_called()
             view = Timeline(source, "keyword").load((600, 610))
             self.assertEqual(view.cues[0].start, 602)
@@ -227,7 +223,7 @@ class IncrementalTests(unittest.TestCase):
         src = OnlineVideo("https://example.org/lesson")
         src.info = {"formats":[{}]}
         with patch.object(src, "run", side_effect=AssertionError), self.assertRaisesRegex(ValueError, "时长"):
-            src.subtitles(None, "auto", "tiny", incremental="range")
+            src.subtitles(None, "auto", "fun-asr-realtime", incremental="range")
 
     def test_real_http_direct_audio_probes_and_cuts_tail(self):
         # 用本机 HTTP 验证真实 yt-dlp + FFmpeg 管道，语音模型用可重现的替身。
@@ -236,7 +232,7 @@ class IncrementalTests(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        def decode(model, wav, language, trace, origin):
+        def decode(model, wav, trace, origin):
             self.assertEqual(origin, 90)
             self.assertAlmostEqual(wav.getnframes()/16000, 5, delta=0.3)
             return [(0.2, 1, "末段")]
@@ -246,8 +242,8 @@ class IncrementalTests(unittest.TestCase):
             thread.start()
             try:
                 src = OnlineVideo(f"http://127.0.0.1:{server.server_port}/audio.wav")
-                source, _ = src.subtitles(None, "auto", "tiny", incremental="range")
-                with patch("videomind.video.segments.speech_model"), patch("videomind.video.segments.recognize", side_effect=decode):
+                source, _ = src.subtitles(None, "auto", "fun-asr-realtime", incremental="range")
+                with patch("videomind.video.segments.recognize", side_effect=decode):
                     view = Timeline(source, "keyword").load((90, 94))
                 self.assertEqual(view.cues[0].start, 90.2)
                 self.assertIsNone(source.cached(0))

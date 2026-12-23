@@ -1,10 +1,20 @@
 """模型环境变量与命令行数据库配置。"""
 
 import os
-import tomllib
+import re
 from dataclasses import dataclass, fields
+from pathlib import Path
+
+from dotenv import dotenv_values
 
 from videomind.core.context import DEFAULT_LIMIT
+
+
+def load_environment(path=Path(".env")):
+    """只在入口加载当前项目配置。非空文件值优先，空项保留已有环境变量。"""
+    if Path(path).is_file():
+        values = dotenv_values(path, encoding="utf-8-sig", interpolate=False)
+        os.environ.update({key: value for key, value in values.items() if value and value.strip()})
 
 
 @dataclass(frozen=True)
@@ -46,22 +56,38 @@ def model_from_env():
     return ChatOpenAI(api_key=values[0], base_url=values[1], model=values[2], timeout=45, max_retries=0)
 
 
-def configure_memory(args, local_pg):
-    """只在命令行入口显式传入本机配置，避免测试读取真实会话。"""
+def configure_memory(args):
+    """读取由入口加载的 .env 或显式环境变量，不再读取第二份配置文件。"""
     args.memory_dsn = None
-    settings = {}
-    if local_pg is not None and local_pg.is_file():
-        try:
-            with local_pg.open("rb") as config:
-                settings = tomllib.load(config)
-        except (ValueError, OSError):
-            raise ValueError(f"无法读取 {local_pg}，请检查权限和 TOML 格式") from None
     if args.session is None:
-        args.session = settings.get("session")
+        args.session = os.getenv("VIDEOMIND_SESSION") or None
     if args.session is not None and (
         not isinstance(args.session, str) or not args.session.strip() or len(args.session) > 64
     ):
-        raise ValueError("PostgreSQL 需要 1 到 64 个字符的会话名，请设置 --session 或本机 session")
-    args.memory_dsn = database_dsn() or settings.get("dsn")
+        raise ValueError("会话名需要 1 到 64 个字符，请检查 --session 或 VIDEOMIND_SESSION")
+    args.memory_dsn = database_dsn()
     if not isinstance(args.memory_dsn, str) or not args.memory_dsn.strip():
-        raise ValueError("请设置 VIDEOMIND_POSTGRES_DSN 或本机 dsn")
+        raise ValueError("请在 .env 中设置 VIDEOMIND_POSTGRES_DSN")
+
+
+ASR_MODELS = ("fun-asr-realtime", "fun-asr-realtime-2026-02-28")
+
+
+def asr_model():
+    model = os.getenv("ASR_MODEL", ASR_MODELS[0]).strip()
+    if model not in ASR_MODELS:
+        raise ValueError("请在 .env 中将 ASR_MODEL 设置为 fun-asr-realtime")
+    return model
+
+
+def asr_settings():
+    key = os.getenv("DASHSCOPE_API_KEY", "").strip()
+    if not key or not key.isascii() or not key.isprintable():
+        raise ValueError("请在 .env 填写北京地域的 DASHSCOPE_API_KEY，或提供 SRT 字幕")
+    workspace = os.getenv("DASHSCOPE_WORKSPACE_ID", "").strip()
+    if workspace and not re.fullmatch("[A-Za-z0-9-]{1,63}", workspace):
+        raise ValueError("请检查 .env 中的 DASHSCOPE_WORKSPACE_ID")
+    host = (
+        f"https://{workspace}.cn-beijing.maas.aliyuncs.com" if workspace else "https://dashscope.aliyuncs.com"
+    )
+    return key, host

@@ -1,16 +1,15 @@
 """VIDEOMIND_TEST_DSN 仅指向已启用 vector 的测试库。"""
-from contextlib import closing
-from argparse import Namespace
 import os
+import unittest
+from argparse import Namespace
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
 import numpy as np
-
-from videomind.config import configure_memory
+from videomind.config import configure_memory, load_environment
 from videomind.memory import Memory
 
 
@@ -29,34 +28,38 @@ class Encoder:
 
 class ConfigTests(unittest.TestCase):
     def setUp(self):
-        self.config = Path(self.enterContext(TemporaryDirectory())) / "postgres.toml"
+        self.config = Path(self.enterContext(TemporaryDirectory())) / ".env"
         self.enterContext(patch.dict(os.environ))
         os.environ.pop("VIDEOMIND_POSTGRES_DSN", None)
+        os.environ.pop("VIDEOMIND_SESSION", None)
 
     def test_local_defaults_do_not_leak(self):
-        self.config.write_text('session="study"\ndsn="dbname=first"', encoding="utf-8")
+        self.config.write_text('VIDEOMIND_SESSION=study\nVIDEOMIND_POSTGRES_DSN="dbname=first"', encoding="utf-8")
+        load_environment(self.config)
         args = Namespace(session=None)
-        configure_memory(args, self.config)
+        configure_memory(args)
         self.assertEqual((args.session, args.memory_dsn),
                          ("study", "dbname=first"))
-        self.assertNotIn("VIDEOMIND_POSTGRES_DSN", os.environ)
+        os.environ.pop("VIDEOMIND_POSTGRES_DSN")
+        os.environ.pop("VIDEOMIND_SESSION")
         independent = Namespace(session=None)
         with self.assertRaisesRegex(ValueError, "VIDEOMIND_POSTGRES_DSN"):
-            configure_memory(independent, None)
+            configure_memory(independent)
         self.assertIsNone(independent.session)
 
     def test_override_session_and_connection(self):
-        self.config.write_text('session="study"\ndsn="dbname=first"', encoding="utf-8")
+        self.config.write_text('VIDEOMIND_SESSION=study\nVIDEOMIND_POSTGRES_DSN="dbname=first"', encoding="utf-8")
+        load_environment(self.config)
         os.environ["VIDEOMIND_POSTGRES_DSN"] = "dbname=second"
         args = Namespace(session="other")
-        configure_memory(args, self.config)
+        configure_memory(args)
         self.assertEqual((args.session, args.memory_dsn), ("other", "dbname=second"))
 
     def test_invalid_config(self):
-        for data in ['session=1', 'session="study"\ndsn=42', 'dsn="invalid']:
-            self.config.write_text(data, encoding="utf-8")
+        for session in (" ", "s" * 65):
+            os.environ["VIDEOMIND_SESSION"] = session
             with self.assertRaises(ValueError):
-                configure_memory(Namespace(session=None), self.config)
+                configure_memory(Namespace(session=None))
 
     def test_no_silent_fallback(self):
         with patch.dict(os.environ, VIDEOMIND_POSTGRES_DSN=""):

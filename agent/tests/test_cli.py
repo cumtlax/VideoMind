@@ -9,6 +9,7 @@ from videomind.cli import choose_source, main
 from videomind.video.online import OnlineVideo
 from tests.test_review import CUES, GOOD, scripted
 from tests.test_overview import summary_model
+from tests.test_evidence import request
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 
@@ -24,7 +25,7 @@ class CliTests(unittest.TestCase):
             main()
         self.assertEqual(model.invoke.call_count, 3)
         self.assertEqual(out.getvalue().count("[S0002]"), 1)
-        self.assertIn("还没有概述证据", out.getvalue())
+        self.assertIn("暂无可展示的回答依据", out.getvalue())
         self.assertLess(out.getvalue().index("关键时间点"), out.getvalue().index("[S0002]"))
 
     def test_evidence_flag_expands_single_answer(self):
@@ -36,6 +37,17 @@ class CliTests(unittest.TestCase):
             main()
         self.assertIn("[S0002]", out.getvalue())
         self.assertIn(CUES[1].text, out.getvalue())
+
+    def test_regular_answer_only_shows_subtitles_on_demand(self):
+        argv = ["main.py", str(EXAMPLES / "demo.srt"), "--retrieval", "keyword"]
+        for args in ([], ["--evidence"]):
+            model = scripted(request("空值缓存"), GOOD)
+            with patch.object(sys, "argv", argv + args), \
+                    patch("builtins.input", side_effect=["空值缓存多久？", "/evidence", "/exit"]), \
+                    patch("videomind.config.model_from_env", return_value=model), redirect_stdout(StringIO()) as out:
+                main()
+            self.assertEqual(out.getvalue().count("[S0002]"), 2 if args else 1)
+            self.assertEqual(model.invoke.call_count, 2)
 
     def test_local_selection_retries_and_accepts_quoted_path(self):
         answers = ["wrong", "1", "", str(EXAMPLES), '"'+str(EXAMPLES / "demo.mp4")+'"']

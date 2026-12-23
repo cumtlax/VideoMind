@@ -74,7 +74,7 @@ class OnlineTests(unittest.TestCase):
         self.assertIn(FULL + "&t=3", output.getvalue())
         model = scripted(request("空值缓存"), GOOD)
         result = ask(model, CUES, "空值缓存多久", index=Retriever(CUES, "keyword"),
-                     link=OnlineVideo(SHORT).link)
+                     link=OnlineVideo(SHORT).link, include_evidence=True)
         self.assertIn(FULL + "&t=3", result)
 
     def test_caption_cache_and_refresh(self):
@@ -85,10 +85,10 @@ class OnlineTests(unittest.TestCase):
             path.write_bytes((ROOT / "demo.srt").read_bytes())
             return path
         with patch.object(src, "captions", side_effect=produce) as caption:
-            self.assertEqual(src.subtitles(None, "auto", "tiny")[0], CUES)
-            self.assertEqual(OnlineVideo(FULL).subtitles(None, "auto", "tiny")[0], CUES)
+            self.assertEqual(src.subtitles(None, "auto", "fun-asr-realtime")[0], CUES)
+            self.assertEqual(OnlineVideo(FULL).subtitles(None, "auto", "fun-asr-realtime")[0], CUES)
             src.refresh = True
-            src.subtitles(None, "auto", "tiny")
+            src.subtitles(None, "auto", "fun-asr-realtime")
             self.assertEqual(caption.call_count, 2)
 
     def test_asr_fallback_only_keeps_srt(self):
@@ -105,10 +105,10 @@ class OnlineTests(unittest.TestCase):
         with patch.object(src, "run", side_effect=download) as run, \
                 patch("videomind.video.prepare.streams", return_value={"streams": [{"codec_type": "audio"}]}), \
                 patch("videomind.video.prepare.convert", return_value=True), patch("videomind.video.prepare.transcribe", side_effect=transcribe):
-            cues, path = src.subtitles(None, "auto", "tiny")
+            cues, path = src.subtitles(None, "auto", "fun-asr-realtime")
             self.assertEqual(cues, CUES)
             self.assertEqual(list(src.folder.iterdir()), [path])
-            self.assertEqual(src.subtitles(None, "auto", "tiny")[0], CUES)
+            self.assertEqual(src.subtitles(None, "auto", "fun-asr-realtime")[0], CUES)
             self.assertEqual(run.call_count, 1)
 
     def test_blocked_page_does_not_download_audio(self):
@@ -116,7 +116,7 @@ class OnlineTests(unittest.TestCase):
         response = type("Response", (), {"stdout": "{}", "stderr": "Sign in to confirm"})()
         with patch.object(src, "run", return_value=response) as run:
             with self.assertRaisesRegex(ValueError, "--cookies"):
-                src.subtitles(None, "auto", "tiny")
+                src.subtitles(None, "auto", "fun-asr-realtime")
             self.assertEqual(run.call_count, 1)
 
     def test_real_http_caption_and_frame(self):
@@ -150,7 +150,7 @@ class OnlineTests(unittest.TestCase):
             try:
                 url = f"http://127.0.0.1:{server.server_port}/lesson"
                 video = OnlineVideo(url)
-                cues, _ = video.subtitles(None, "auto", "tiny")
+                cues, _ = video.subtitles(None, "auto", "fun-asr-realtime")
                 self.assertEqual(cues[0].text, "60 seconds")
                 self.assertEqual(cues[0].start, 3)
                 self.assertNotIn("/demo.mp4", requests)
@@ -161,4 +161,4 @@ class OnlineTests(unittest.TestCase):
                 server.shutdown()
                 thread.join()
         self.assertEqual(OnlineVideo(url).frame(14), jpeg)
-        self.assertEqual(OnlineVideo(url).subtitles(None, "auto", "tiny")[0], cues)
+        self.assertEqual(OnlineVideo(url).subtitles(None, "auto", "fun-asr-realtime")[0], cues)

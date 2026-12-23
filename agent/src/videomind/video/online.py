@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from videomind.video.captions import caption_tracks, choose_track, page_caption
 from videomind.video.media import extract, read_srt
-from videomind.video.prepare import check_language, subtitles
+from videomind.video.prepare import subtitles
 from videomind.video.segments import Segments, duration_of
 
 
@@ -121,14 +121,13 @@ class OnlineVideo:
             raise ValueError("平台字幕无法转换为 SRT")
         return path
 
-    def subtitles(self, explicit, language, model, asr_language=None, *, incremental=False):
-        check_language(asr_language)
+    def subtitles(self, explicit, language, model, *, incremental=False):
         if explicit:
             return read_srt(explicit), explicit
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", language):
             raise ValueError("--sub-lang 需要语言代码，如 zh、en 或 auto")
         caption = self.folder / f"captions-{language}.srt"
-        speech = self.folder / f"speech2-{language}-{model}-{asr_language or 'auto'}.srt"
+        speech = self.folder / f"cloud-v1-{language}-{model}.srt"
         if not self.refresh:
             cached = [p for p in (caption, speech) if p.is_file()]
             for path in sorted(cached, key=lambda p: p.stat().st_mtime_ns, reverse=True):
@@ -177,19 +176,18 @@ class OnlineVideo:
                     except (OSError, subprocess.TimeoutExpired):
                         pass
                 if duration:
-                    parts = Segments(self, self.folder, duration, model, asr_language,
+                    parts = Segments(self, self.folder, duration, model,
                                      self.refresh, track=language)
                     return parts, parts.folder
                 if incremental == "range":
                     raise ValueError("平台未提供时长，无法按需取音轨。请指定字幕或使用 --full-audio。")
-            print("未取得可用字幕，获取音轨并本地转写原语言。无独立音轨时可能下载完整媒体。", file=sys.stderr)
+            print("未取得可用字幕，获取音轨并调用百炼转写。无独立音轨时可能下载完整媒体。", file=sys.stderr)
             self.run(work, "-f", "bestaudio/best", "-o", "audio.%(ext)s",
                      "--", self.url, timeout=1800)
             audio = next((p for p in work.glob("audio.*") if p.suffix != ".part"), None)
             if not audio:
                 raise ValueError("未获取到音频")
-            cues, path = subtitles(audio, model_name=model, refresh=True, workspace=work,
-                                   language=asr_language)
+            cues, path = subtitles(audio, model_name=model, refresh=True, workspace=work)
             path.replace(speech)
             return cues, speech
 

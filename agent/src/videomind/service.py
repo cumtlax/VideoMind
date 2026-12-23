@@ -44,11 +44,11 @@ def prepare_video(args, video):
     policy = False if args.full_audio else ("range" if region or args.on_demand else True)
     if remote:
         source, subtitle = video.subtitles(
-            args.srt, args.sub_lang, args.asr_model, args.asr_lang, incremental=policy
+            args.srt, args.sub_lang, config.asr_model(), incremental=policy
         )
     elif video:
         source, subtitle = subtitles(
-            video, args.srt, args.asr_model, args.refresh, language=args.asr_lang, incremental=policy
+            video, args.srt, config.asr_model(), args.refresh, incremental=policy
         )
     else:
         source, subtitle = read_srt(args.source), args.source
@@ -206,8 +206,10 @@ class Session:
             book=book,
             coverage=view.coverage,
             region=self.region,
+            include_evidence=False,
         )
         if view.coverage:
             answer = f"【{view.coverage}，未覆盖全片】\n{answer}"
         memory.save(question, answer, job, expected_target=target[0] if target else 0)
+        memory.last_evidence = memory.answer_evidence
         return Response(answer, memory.answer_evidence or None)

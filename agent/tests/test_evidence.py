@@ -8,7 +8,7 @@ from langchain_core.messages import AIMessage
 import numpy as np
 
 from videomind.core.agent import ask
-from videomind.core.evidence import render
+from videomind.core.evidence import render, wants_evidence
 from videomind.video.media import Cue
 from videomind.rag.retrieval import Retriever
 from videomind.core.claims import check_durations
@@ -22,6 +22,24 @@ def request(query):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_original_is_verified_but_only_displayed_on_request(self):
+        cues = [Cue("S400042", 438, 440, "我們會用前面講過的切分器")]
+        draft = {"answer": "老師接著講解如何切分文檔。[S400042]",
+                 "sources": [{"id": "S400042", "quote": cues[0].text}]}
+        for question in ("最后一段字幕讲了什么？", "不用展示字幕原文", "请列出字幕原文"):
+            answer = ask(scripted(request("切分器"), draft), cues, question,
+                         index=Retriever(cues, "keyword"), link=lambda t: f"https://example.org?t={t}")
+            self.assertTrue(answer.startswith("老师接着讲解如何切分文档。"))
+            for part in ("[S400042]", "https://", cues[0].text, "00:07:18"):
+                self.assertEqual(part in answer, question == "请列出字幕原文")
+
+    def test_evidence_requests_exclude_negations(self):
+        for question in ("给出依据", "附上原文", "请给我字幕", "老師的原話是什麼？"):
+            self.assertTrue(wants_evidence(question), question)
+        for question in ("请给我解释这段字幕", "最后一段字幕是什么意思", "概括一下，不需要展示具体的字幕", "不显示字幕",
+                         "根据字幕说明", "总结视频，不要逐字引用"):
+            self.assertFalse(wants_evidence(question), question)
+
     def test_fast_retries_wrong_unit(self):
         model = scripted(request("空值缓存"), dict(GOOD, answer="60 分钟"), GOOD)
         answer = ask(model, CUES, "空值缓存多久？", index=Retriever(CUES, "keyword"))
@@ -72,7 +90,7 @@ class EvidenceTests(unittest.TestCase):
                 Cue("S0003", 2, 3, "其他缓存信息")]
         index = Retriever(cues, "keyword")
         model = scripted(request("空值缓存"), GOOD)
-        result = ask(model, cues, "多久？", index=index)
+        result = ask(model, cues, "多久？", index=index, include_evidence=True)
         message = model.invoke.call_args.args[0][3].content
         self.assertIn("空值缓存 60 秒", message)
         self.assertIn("其他缓存信息", message)
@@ -89,7 +107,7 @@ class EvidenceTests(unittest.TestCase):
                   {"subject": "锁", "answer": "锁 30 秒",
                    "sources": [{"id": "S0002-2", "quote": "锁 30 秒"}]}]
         model = scripted(first, second, {"claims": claims})
-        answer = ask(model, cues, "缓存和锁", index=Retriever(cues, "keyword"))
+        answer = ask(model, cues, "缓存和锁", index=Retriever(cues, "keyword"), include_evidence=True)
         self.assertIn("[S0002-2]", answer)
 
     def test_visual_fast_needs_pixels(self):

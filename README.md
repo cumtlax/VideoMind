@@ -5,7 +5,7 @@ VideoMind 是一个面向长视频的 AI 学习助手。输入本地视频路径
 ## 项目功能
 
 - **视频问答**：概括全片、按章节总结，回答时提供字幕原文和时间点。
-- **长视频处理**：优先使用已有字幕，缺少字幕时分段转写，支持边处理边提问或只分析指定时段。
+- **长视频处理**：优先使用已有字幕，缺少字幕时将音频分段发送到百炼转写，支持边处理边提问或只分析指定时段。
 - **学习记忆**：保存命名会话的问答、偏好和学习进度，方便下次继续。
 - **交互演示**：生成可在浏览器中操作的 HTML 教学页面，逐步演示双指针、二分查找等算法。
 
@@ -14,7 +14,7 @@ VideoMind 是一个面向长视频的 AI 学习助手。输入本地视频路径
 | 模块 | 技术 |
 | --- | --- |
 | Agent 与工具调用 | Python 3.12、uv、LangChain、兼容 OpenAI 的模型接口 |
-| 视频解析与转写 | yt-dlp、FFmpeg、Faster-Whisper |
+| 视频解析与转写 | yt-dlp、FFmpeg、阿里云百炼 Fun-ASR |
 | 混合检索（RAG） | BM25、BGE / E5、RRF 排序融合 |
 | 数据与向量存储 | PostgreSQL、pgvector |
 | 交互演示 | HTML、CSS、JavaScript |
@@ -27,7 +27,7 @@ VideoMind 是一个面向长视频的 AI 学习助手。输入本地视频路径
 uv sync --locked
 ```
 
-配置[数据库](docs/guide.md#记忆与上下文)和[模型环境变量](docs/guide.md#4-配置聊天模型)（`API_KEY`、`BASE_URL`、`MODEL`）后，运行以下命令。下次使用相同的会话名即可继续学习。
+配置[数据库](docs/guide.md#记忆与上下文)，复制 [.env.example](.env.example) 为 `.env` 并填写问答密钥和北京地域的 `DASHSCOPE_API_KEY` 后，运行以下命令。下次使用相同的会话名即可继续学习。
 
 ```powershell
 uv run main.py --session study

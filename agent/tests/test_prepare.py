@@ -48,5 +48,5 @@ class PrepareTests(unittest.TestCase):
                 self.assertEqual(subtitles(video), subtitles(video))
                 self.assertEqual(asr.call_count, 1)
                 subtitles(video, refresh=True)
-                subtitles(video, model_name="base")
+                subtitles(video, model_name="fun-asr-realtime-2026-02-28")
                 self.assertEqual(asr.call_count, 3)

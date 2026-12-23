@@ -8,8 +8,9 @@ from time import perf_counter
 from openai import APIError
 
 from videomind.commands import expand_shortcut
-from videomind.config import SessionOptions, configure_memory
+from videomind.config import SessionOptions, configure_memory, load_environment
 from videomind.core.context import DEFAULT_LIMIT
+from videomind.core.evidence import wants_evidence
 from videomind.core.runtime import Usage
 from videomind.generation.demo import generate_demo, topic
 from videomind.service import (
@@ -76,7 +77,7 @@ def build_parser():
     parser.add_argument("--srt", type=Path, help="另行指定字幕，默认与视频同名")
     parser.add_argument("--vision", action="store_true", help="允许将截图发给支持图片的模型")
     parser.add_argument("--trace", action="store_true", help="显示工具调用与结果")
-    parser.add_argument("--evidence", action="store_true", help="概述时展开完整原始字幕依据和链接")
+    parser.add_argument("--evidence", action="store_true", help="回答时展开原始字幕依据和链接")
     parser.add_argument("--session", help="指定会话名以保存和恢复问答，默认仅在进程内保留")
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=2, help="预览抽帧并发数")
     parser.add_argument("--max-calls", type=int, default=22,
@@ -92,8 +93,6 @@ def build_parser():
     parser.add_argument("--retrieval", choices=["auto", "keyword", "hybrid"], default="auto",
                         help="自动选择、仅 BM25 或强制混合检索")
     parser.add_argument("--download-model", action="store_true", help="根据字幕安装 BGE 或多语言 E5")
-    parser.add_argument("--asr-lang", help="可选的原始语音语言代码，如 en 或 zh")
-    parser.add_argument("--asr-model", choices=["tiny", "base", "small"], default="tiny")
     parser.add_argument("--refresh", action="store_true", help="重新生成本次使用的缓存")
     parser.add_argument("--range", dest="region", nargs=2, metavar=("START", "END"),
                         help="仅处理与时间范围相交的分段，单位为秒或 MM:SS、HH:MM:SS")
@@ -113,7 +112,7 @@ def build_parser():
     return parser
 
 
-def main(*, local_pg=None):
+def main():
     parser = build_parser()
     args = parser.parse_args()
     args.ask = expand_shortcut(args.ask)
@@ -174,7 +173,7 @@ def main(*, local_pg=None):
         print(path.resolve())
         return
     try:
-        configure_memory(args, local_pg)
+        configure_memory(args)
     except ValueError as exc:
         parser.error(str(exc))
     with use_database(args.memory_dsn):
@@ -285,12 +284,10 @@ def chat(args, session):
         try:
             result = session.answer(question, usage)
             print(result.text)
-            if args.evidence and result.evidence is not None:
+            if result.evidence and (args.evidence or wants_evidence(question)):
                 print(result.evidence)
             elif args.ask is None and result.chapter:
                 print("输入 /evidence 查看本次章节依据。")
-            elif args.ask is None and result.evidence:
-                print("输入 /evidence 查看本次概述的原始字幕和链接。")
         except APIError as exc:
             message = f"模型请求失败 {type(exc).__name__}，检查服务地址、鉴权、工具和图片支持。"
             if args.ask is not None:
@@ -315,7 +312,8 @@ def run():
         sys.stdout.reconfigure(encoding="utf-8")
         sys.stderr.reconfigure(encoding="utf-8")
     try:
-        main(local_pg=Path(".videomind/postgres.toml"))
+        load_environment()
+        main()
     except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
         sys.exit(str(exc))
     except (EOFError, KeyboardInterrupt):

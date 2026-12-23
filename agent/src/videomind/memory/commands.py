@@ -43,7 +43,7 @@ def command(memory, line, *, encoder=None):
             return "已删除同名会话的跨视频偏好"
         return "已更新同名会话的跨视频偏好"
     if op == "/evidence":
-        return memory.last_evidence or "当前进程还没有概述证据，请先提问“概括视频内容”。"
+        return memory.last_evidence or "暂无可展示的回答依据，请先提问。"
     if op == "/memory":
         return memory.learning()
     if op == "/state":

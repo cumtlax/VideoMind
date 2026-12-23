@@ -2,7 +2,6 @@
 import hashlib
 import json
 import math
-import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -41,20 +40,14 @@ def convert(video, args, output):
     return result.returncode == 0 and output.exists() and output.stat().st_size > 0
 
 
-def check_language(language):
-    if language is not None and not re.fullmatch("[a-z]{2,3}", language):
-        raise ValueError("请提供原始语音语言代码，例如 en 或 zh")
-
-
-def subtitles(video, explicit=None, model_name="tiny", refresh=False, *, workspace=None, language=None,
+def subtitles(video, explicit=None, model_name="fun-asr-realtime", refresh=False, *, workspace=None,
               incremental=False):
-    check_language(language)
     sidecar = explicit or video.with_suffix(".srt")
     if explicit or sidecar.is_file():
         return read_srt(sidecar), sidecar
     folder = workspace or cache_dir(video)
     embedded = folder / "embedded.srt"
-    speech = folder / f"asr2-{model_name}-{language or 'auto'}.srt"
+    speech = folder / f"cloud-v1-{model_name}.srt"
     if not refresh:
         for cached in (embedded, speech):
             if cached.is_file():
@@ -81,7 +74,7 @@ def subtitles(video, explicit=None, model_name="tiny", refresh=False, *, workspa
         if incremental:
             duration = duration_of(info.get("format", {}).get("duration"))
             if duration:
-                parts = Segments(video, folder, duration, model_name, language, refresh)
+                parts = Segments(video, folder, duration, model_name, refresh)
                 return parts, parts.folder
             if incremental == "range":
                 raise ValueError("媒体时长未知，无法按时间段转写。请指定字幕或使用 --full-audio。")
@@ -89,15 +82,7 @@ def subtitles(video, explicit=None, model_name="tiny", refresh=False, *, workspa
         audio = Path(tmp) / "audio.wav"
         if not convert(video, ["-map", "0:a:0", "-ac", "1", "-ar", "16000"], audio):
             raise ValueError("FFmpeg 提取音频失败")
-        try:
-            if language:
-                transcribe(audio, output, model_name, language)
-            else:
-                transcribe(audio, output, model_name)
-        except ImportError as exc:
-            raise ValueError("缺少转写依赖，请在项目根目录运行 uv sync --locked") from exc
-        except (RuntimeError, OSError) as exc:
-            raise ValueError(f"本地转写失败，请检查模型下载和可用内存。{exc}") from exc
+        transcribe(audio, output, model_name)
         cues = read_srt(output)
         output.replace(speech)
         return cues, speech
