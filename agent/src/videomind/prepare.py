@@ -40,7 +40,7 @@ def convert(video, args, output):
     return result.returncode == 0 and output.exists() and output.stat().st_size > 0
 
 
-def recognize(model, wav, language=None):
+def recognize(model, wav, language=None, *, trace=True, origin=0):
     """分段读取音频。只在多处探测结果一致时锁定语言，避免片头干扰。"""
     import numpy as np
 
@@ -60,7 +60,8 @@ def recognize(model, wav, language=None):
                 votes[lang] += 1
         if votes and max(votes.values()) >= 2:
             language = votes.most_common(1)[0][0]
-    print(f"语音语言 {language or '逐段自动检测'}", file=sys.stderr)
+    if trace:
+        print(f"语音语言 {language or '逐段自动检测'}", file=sys.stderr)
     step = 90 * rate
     for offset in range(0, frames, step):
         block = read(offset, step)
@@ -74,7 +75,7 @@ def recognize(model, wav, language=None):
         text = " ".join(s.text for s in rows)
         if len(text) > 40 and (any(s.avg_logprob < -1.2 or s.compression_ratio > 2.6 for s in rows)
                                or (language and model.detect_language(audio=block)[0] != language)):
-            print(f"{stamp(offset/rate)} 低置信度或语言不一致，重试本段", file=sys.stderr)
+            print(f"{stamp(origin + offset/rate)} 低置信度或语言不一致，重试本段", file=sys.stderr)
             retry = decode(language, 5)
             if retry and sum(s.avg_logprob for s in retry)/len(retry) > sum(s.avg_logprob for s in rows)/len(rows):
                 rows = retry
@@ -83,13 +84,17 @@ def recognize(model, wav, language=None):
                    (offset + min(len(block), segment.end*rate))/rate, segment.text)
 
 
-def transcribe(audio, output, model_name, language=None):
+def speech_model(model_name):
     from faster_whisper import WhisperModel
 
     print(f"正在本地转写（{model_name}），首次使用需要下载模型…", file=sys.stderr)
     local = Path(".videomind/models") / model_name
-    model = WhisperModel(str(local) if (local / "model.bin").is_file() else model_name,
-                         device="cpu", compute_type="int8")
+    return WhisperModel(str(local) if (local / "model.bin").is_file() else model_name,
+                        device="cpu", compute_type="int8")
+
+
+def transcribe(audio, output, model_name, language=None):
+    model = speech_model(model_name)
     # FFmpeg 已统一输出 16 kHz 单声道 PCM，直接传波形，避免二次解码。
     count = 0
     with wave.open(str(audio), "rb") as wav, output.open("w", encoding="utf-8") as f:
@@ -109,7 +114,8 @@ def check_language(language):
         raise ValueError("请提供原始语音语言代码，例如 en 或 zh")
 
 
-def subtitles(video, explicit=None, model_name="tiny", refresh=False, *, workspace=None, language=None):
+def subtitles(video, explicit=None, model_name="tiny", refresh=False, *, workspace=None, language=None,
+              incremental=False):
     check_language(language)
     sidecar = explicit or video.with_suffix(".srt")
     if explicit or sidecar.is_file():
@@ -124,7 +130,8 @@ def subtitles(video, explicit=None, model_name="tiny", refresh=False, *, workspa
                     return read_srt(cached), cached
                 except ValueError:
                     pass
-    tracks = streams(video)["streams"]
+    info = streams(video)
+    tracks = info["streams"]
     with TemporaryDirectory(dir=folder) as tmp:
         output = Path(tmp) / "result.srt"
         for track in tracks:
@@ -139,6 +146,15 @@ def subtitles(video, explicit=None, model_name="tiny", refresh=False, *, workspa
                 return cues, embedded
         if not any(s["codec_type"] == "audio" for s in tracks):
             raise ValueError("没有可用字幕或音轨，请用 --srt 指定字幕")
+        if incremental:
+            from videomind.segments import Segments, duration_of
+            duration = duration_of(info.get("format", {}).get("duration"))
+            if duration:
+                parts = Segments(video, folder, duration, model_name, language, refresh)
+                return parts, parts.folder
+            if incremental == "range":
+                raise ValueError("媒体时长未知，无法按时间段转写。请指定字幕或使用 --full-audio。")
+            print("媒体时长未知，改用整条音轨转写。", file=sys.stderr)
         audio = Path(tmp) / "audio.wav"
         if not convert(video, ["-map", "0:a:0", "-ac", "1", "-ar", "16000"], audio):
             raise ValueError("FFmpeg 提取音频失败")
@@ -185,7 +201,7 @@ def scan(video, duration):
     return times
 
 
-def scene_times(video, refresh=False):
+def scene_times(video, refresh=False, *, cached_only=False):
     path = cache_dir(video) / "scenes.json"
     if path.exists() and not refresh:
         try:
@@ -196,6 +212,8 @@ def scene_times(video, refresh=False):
                 return times
         except ValueError:
             pass
+    if cached_only:
+        return []
     duration = float(streams(video)["format"].get("duration", "0"))
     if not 0 < duration < 360000:
         raise ValueError("无法确定有效视频时长")

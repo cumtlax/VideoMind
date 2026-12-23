@@ -15,6 +15,7 @@ from videomind.online import OnlineVideo, canonical_url
 from videomind.demo import generate_demo, topic
 from videomind.context import DEFAULT_LIMIT, ContextBudget
 from videomind.chapters import ChapterBook
+from videomind.timeline import Timeline, Snapshot, question_range, time_range
 
 
 def demo_command(question):
@@ -102,6 +103,11 @@ def main():
     parser.add_argument("--asr-lang", help="可选的原始语音语言代码，如 en 或 zh")
     parser.add_argument("--asr-model", choices=["tiny", "base", "small"], default="tiny")
     parser.add_argument("--refresh", action="store_true", help="重新生成本次使用的缓存")
+    parser.add_argument("--range", dest="region", nargs=2, metavar=("START", "END"),
+                        help="仅处理与时间范围相交的分段，单位为秒或 MM:SS、HH:MM:SS")
+    policy = parser.add_mutually_exclusive_group()
+    policy.add_argument("--on-demand", action="store_true", help="交互时等待指定范围，不在后台转写全片")
+    policy.add_argument("--full-audio", action="store_true", help="平台不支持分段时使用完整音轨转写")
     parser.add_argument("--with-context", action="store_true", help="--search 时补充命中语段的相邻原文")
     parser.add_argument("--within-chapter", type=int, metavar="N", help="--search 时限定检索第 N 章")
     mode = parser.add_mutually_exclusive_group()
@@ -113,6 +119,11 @@ def main():
     mode.add_argument("--frame", type=float, help="仅在本机提取指定秒数的截图")
     mode.add_argument("--ask", help="在线单次提问，省略则连续提问")
     args = parser.parse_args()
+    if args.region and (args.frame is not None or args.within_chapter or args.chapter is not None or args.chapters
+                        or chapter_command(args.ask)):
+        parser.error("--range 不能与单帧或全片章节编号同时使用")
+    if args.on_demand and not args.region and (args.prepare or args.search is not None or args.chapters or args.chapter is not None):
+        parser.error("单次按需处理请提供 --range START END，或去掉 --on-demand 处理全片")
     if (args.with_context or args.within_chapter is not None) and args.search is None:
         parser.error("--with-context 和 --within-chapter 需配合 --search")
     if args.within_chapter is not None and args.within_chapter < 1:
@@ -164,33 +175,73 @@ def main():
         path.write_bytes(video.frame(args.frame) if remote else extract(video, args.frame))
         print(path.resolve())
         return
+    region = time_range(args.region) if args.region else None
+    if not region and args.ask and not args.ask.startswith("/"):
+        region = question_range(args.ask)
+    policy = False if args.full_audio else ("range" if region or args.on_demand else True)
     if remote:
-        cues, subtitle = video.subtitles(args.srt, args.sub_lang, args.asr_model, args.asr_lang)
+        source, subtitle = video.subtitles(args.srt, args.sub_lang, args.asr_model, args.asr_lang,
+                                           incremental=policy)
     elif video:
-        cues, subtitle = subtitles(video, args.srt, args.asr_model, args.refresh, language=args.asr_lang)
+        source, subtitle = subtitles(video, args.srt, args.asr_model, args.refresh,
+                                     language=args.asr_lang, incremental=policy)
     else:
-        cues, subtitle = read_srt(args.source), args.source
+        source, subtitle = read_srt(args.source), args.source
+    with closing(Timeline(source, args.retrieval, args.refresh, args.trace, args.download_model)) as timeline:
+        ready(args, video, timeline, subtitle, region, guided, started)
+
+
+def ready(args, video, timeline, subtitle, region, guided, started):
+    from videomind.memory import Memory
+    remote = isinstance(video, OnlineVideo)
+    stream = timeline.stream
+    identity = timeline.source.identity if stream else None
+    original = () if stream else timeline.source
+    chapter_only = chapter_command(args.ask)
+    interactive = args.ask is None and not args.prepare and args.search is None
+    if args.ask is not None and args.ask.strip().startswith("/") and not demo_command(args.ask) and not chapter_only:
+        with closing(Memory(args.source, original, args.session, media_id=identity)) as memory:
+            if args.ask.strip() == "/progress":
+                timeline.resume()
+                print(timeline.status())
+            else:
+                print(memory.command(args.ask))
+        return
+    if stream and interactive and not region and not args.on_demand:
+        timeline.resume()
+    if stream and args.on_demand and not region and not interactive:
+        raise ValueError("按需单次问答请用 --range START END 指定范围，或在问题中给出时间段。")
+    lazy = args.on_demand and interactive and not region
+    if not stream and not region and chapter_only:
+        view = Snapshot(original, None, (), "")
+    elif lazy:
+        view = timeline.current
+    else:
+        view = timeline.load(region, first=interactive and not region)
+    cues, index = view.cues, view.index
+    if args.download_model and chapter_only and cues and timeline.download:
+        ensure_model(download=True, multilingual=mostly_english(cues))
     if args.prepare or args.trace:
         print(f"字幕 {subtitle} · {len(cues)} 段")
-    chapter_only = chapter_command(args.ask)
-    if args.ask is not None and args.ask.strip().startswith("/") and not demo_command(args.ask) and not chapter_only:
-        from videomind.memory import Memory
-        with closing(Memory(args.source, cues, args.session)) as memory:
-            print(memory.command(args.ask))
-        return
-    if args.download_model:
-        ensure_model(download=True, multilingual=mostly_english(cues))
-    index = None if chapter_only else Retriever(cues, args.retrieval, args.refresh, args.trace or args.prepare)
+    if stream:
+        print(timeline.status())
+    if lazy:
+        print("按需模式，请先输入 /range 00:00 01:30 或直接询问带时间范围的问题。")
+    if view.coverage and region:
+        print(view.coverage)
     scenes = []
-    if video and not remote and (args.prepare or (args.vision and args.search is None)):
+    if video and not remote and not region and (args.prepare or (args.vision and args.search is None)):
         try:
-            scenes = scene_times(video, args.refresh)
+            scenes = scene_times(video, args.refresh, cached_only=not args.prepare)
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             print(f"场景索引不可用，保留字幕和手动抽帧。{exc}", file=sys.stderr)
     if args.prepare:
-        print("本地预估章节（按字幕时间）")
-        for chapter in ChapterBook(cues).chapters:
-            print(chapter.label)
+        if not region:
+            if stream:
+                print("完整字幕", timeline.source.folder / "complete.srt")
+            print("本地预估章节（按字幕时间）")
+            for chapter in ChapterBook(cues).chapters:
+                print(chapter.label)
         if scenes:
             folder = cache_dir(video)
             print(f"候选画面 {len(scenes)} 个，预览目录 {folder}")
@@ -206,19 +257,22 @@ def main():
                         for c in hits) or "没有匹配字幕")
         return
 
-    from videomind.memory import Memory
-    with closing(Memory(args.source, cues, args.session)) as memory:
+    with closing(Memory(args.source, original, args.session, media_id=identity)) as memory:
+        if stream and interactive and not region and not args.on_demand:
+            timeline.background()
+        if interactive:
+            print("输入 /progress 查看进度，/range 10:00 12:00 定位时间，/all 处理全片。")
         if guided:
-            print("\n资料已准备好，可以开始提问。输入 /exit 退出。")
+            print("可以开始提问。输入 /exit 退出。" if stream or region or lazy else "\n资料已准备好，可以开始提问。输入 /exit 退出。")
             print("输入 /demo 根据视频生成交互课，或输入 /demo 三数之和 练习算法。")
             print("输入 /chapters 生成章节目录，或输入 /chapter 2 单独查看第二章。")
             print("输入 /memory 查看学习偏好和进度，/recap 回顾早期对话。")
             if not args.vision:
                 print("当前使用字幕问答。查看画面可在下次启动时加 --vision。")
-        chat(args, video, cues, scenes, index, memory)
+        chat(args, video, timeline, view, scenes, memory, region)
 
 
-def chat(args, video, cues, scenes, index, memory):
+def chat(args, video, timeline, view, scenes, memory, region):
     from videomind.agent import ask, model_from_env
     from openai import APIError
     from videomind.runtime import MeteredModel, Usage, job_key
@@ -226,7 +280,7 @@ def chat(args, video, cues, scenes, index, memory):
     model = None
     context = ContextBudget(args.context_tokens, args.trace)
     link = video.link if isinstance(video, OnlineVideo) else None
-    book = ChapterBook(cues, link=link, trace=args.trace, refresh=args.refresh)
+    book = None
 
     def get_model():
         nonlocal model
@@ -238,6 +292,20 @@ def chat(args, video, cues, scenes, index, memory):
         question = (args.ask if args.ask is not None else input("提问（/help 帮助，/exit 退出）> ")).strip()
         if not question or question == "/exit":
             return
+        if question == "/progress":
+            print(timeline.status())
+            if region:
+                print(view.coverage)
+            continue
+        if question == "/all" or question.split()[0] == "/range":
+            try:
+                selected = None if question == "/all" else time_range(question.split()[1:])
+                view = timeline.load(selected)
+                region = selected
+                print(view.coverage or timeline.status())
+            except (OSError, ValueError) as exc:
+                print(exc)
+            continue
         chapter_request = chapter_command(question)
         if question.startswith("/") and not demo_command(question) and not chapter_request:
             print(memory.command(question))
@@ -247,6 +315,24 @@ def chat(args, video, cues, scenes, index, memory):
         usage = Usage(args.max_calls)
         started = perf_counter()
         try:
+            if not chapter_request and (declaration := memory.record_declaration(question)):
+                print(declaration)
+                if args.ask is not None:
+                    return
+                continue
+            requested = question_range(question) if not question.startswith("/") else None
+            if requested and requested != region and not args.region:
+                view = timeline.load(requested)
+                region = requested
+            elif not region and timeline.stream:
+                view = timeline.current
+            if not view.cues:
+                raise ValueError("暂无可用语音字幕，请查看 /progress，或输入 /range 00:00 01:30 或 /all。")
+            cues, index = view.cues, view.index
+            if view.coverage and (chapter_request or args.within_chapter):
+                raise ValueError("章节编号需要完整时间轴，请先输入 /all。")
+            if book is None or book.cues is not cues:
+                book = ChapterBook(cues, link=link, trace=args.trace, refresh=args.refresh)
             if chapter_request:
                 number = chapter_number(question)
                 overview = book.outline(MeteredModel(get_model, usage, context, lazy=True), number)
@@ -261,11 +347,6 @@ def chat(args, video, cues, scenes, index, memory):
                 if args.ask is not None:
                     return
                 continue
-            if declaration := memory.record_declaration(question):
-                print(declaration)
-                if args.ask is not None:
-                    return
-                continue
             history_limit = (context.available // 3 if args.history_tokens is None
                              else min(context.available, args.history_tokens))
             history = memory.context(question, args.history_chars, index.encoder, token_budget=history_limit)
@@ -274,12 +355,15 @@ def chat(args, video, cues, scenes, index, memory):
                 print(f"历史上下文 · {sum(len(m.content) for m in history)}/{args.history_chars} 字符"
                       f" · {sum(map(message_cost, history))}/{history_limit} tokens"
                       f" · 选中 {', '.join(m.id for m in history) or '无'}")
-            job = job_key(question, history, args.strategy, args.vision, index.backend, args.context_tokens)
+            job = job_key(question, history, args.strategy, args.vision, index.backend, args.context_tokens,
+                          coverage=view.coverage)
             answer = ask(MeteredModel(get_model(), usage, context),
                          cues, question, video if args.vision else None,
                          history, args.trace, scenes, index=index, strategy=args.strategy,
                          memory=memory, job=job, refresh=args.refresh,
-                         link=link, book=book)
+                         link=link, book=book, coverage=view.coverage, region=region)
+            if view.coverage:
+                answer = f"【{view.coverage}，未覆盖全片】\n{answer}"
         except APIError as exc:
             message = f"模型请求失败 {type(exc).__name__}，检查服务地址、鉴权、工具和图片支持。"
             if args.ask is not None:

@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from dataclasses import replace
 import math
 import re
+import sqlite3
 import sys
 
 import numpy as np
@@ -90,7 +91,9 @@ def mostly_english(cues):
 
 
 class Retriever:
-    def __init__(self, cues, mode="auto", refresh=False, trace=False):
+    def __init__(self, cues, mode="auto", refresh=False, trace=False, *, incremental=False, previous=None):
+        if not cues:
+            raise ValueError("当前范围没有可检索的字幕")
         self.cues = cues
         self.positions = {cue.id: i for i, cue in enumerate(cues)}
         self.chapters = []
@@ -101,7 +104,14 @@ class Retriever:
         self.boundaries = {chapter.start for chapter in self.chapters}
         self.groups = list(passages(cues, self.boundaries))
         self.parents = {i: group for group in self.groups for i in group}
-        self.normalized = [normalize(c.text) for c in cues]
+        prefix = 0
+        if previous is not None:
+            for old, new in zip(previous.cues, cues):
+                if old != new:
+                    break
+                prefix += 1
+        self.normalized = (previous.normalized[:prefix] if prefix else [])
+        self.normalized.extend(normalize(c.text) for c in cues[prefix:])
         self.noise = {i for i, text in enumerate(self.normalized) if HESITATION.fullmatch(text)}
         self.trace = trace
         self.encoder = None
@@ -109,32 +119,49 @@ class Retriever:
         self.multilingual = self.english and (E5 / "model_quantized.onnx").is_file()
         self.postings = defaultdict(list)
         self.joins = defaultdict(list)
-        self.vocab = []
-        counts = []
+        self.vocab = previous.vocab[:prefix] if prefix else []
+        self.counts = previous.counts[:prefix] if prefix else []
+        if prefix:
+            # 复制倒排表，前一轮可能仍在读取旧快照。乱序补段时仅重排受影响的后缀。
+            for term, rows in previous.postings.items():
+                retained = [(i, n) for i, n in rows if i < prefix]
+                if retained:
+                    self.postings[term] = retained
         for i, text in enumerate(self.normalized):
-            tokens = Counter(terms(text))
             if i and self.parents[i] == self.parents[i-1]:
                 boundary = self.normalized[i-1][-1:] + text[:1]
                 if re.fullmatch(r"[\u4e00-\u9fff]{2}", boundary):
                     self.joins[boundary].append(i)
+            if i < prefix:
+                continue
+            tokens = Counter(terms(text))
             self.vocab.append(set(tokens))
-            counts.append(sum(tokens.values()))
+            self.counts.append(sum(tokens.values()))
             for token, count in tokens.items():
                 self.postings[token].append((i, count))
-        avg = sum(counts) / len(cues) or 1
-        self.norm = [1.2 * (0.25 + 0.75 * n / avg) for n in counts]
+        avg = sum(self.counts) / len(cues) or 1
+        self.norm = [1.2 * (0.25 + 0.75 * n / avg) for n in self.counts]
+        self.new_vectors = 0
         if mode != "keyword":
             try:
-                encoder = Encoder(self.multilingual)
+                reuse = previous is not None and previous.encoder and previous.multilingual == self.multilingual
+                encoder = previous.encoder if reuse else Encoder(self.multilingual)
                 pieces = list(chunks(cues, self.boundaries))
                 pieces.extend((" ".join(cues[i].text for i in group), group)
                               for group in self.groups if len(group) > 2)
                 self.texts, self.mapping = zip(*pieces)
-                self.matrix, status = encoder.index([simplified(t) for t in self.texts], refresh)
+                if incremental:
+                    old = dict(zip(previous.vector_texts, previous.matrix)) if reuse and hasattr(previous, "vector_texts") else {}
+                    self.vector_texts = [simplified(t) for t in self.texts]
+                    self.matrix, self.new_vectors = encoder.incremental(
+                        self.vector_texts, old, refresh)
+                    status = f"新增向量 {self.new_vectors} · 复用前缀 {prefix} 条字幕"
+                else:
+                    self.matrix, status = encoder.index([simplified(t) for t in self.texts], refresh)
                 self.encoder = encoder
                 if trace:
                     print(f"{self.backend} · {len(self.texts)} 块 · {len(self.groups)} 个语段 · {status}")
-            except (ImportError, ValueError, OSError, RuntimeError) as exc:
+            except (ImportError, ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
                 if mode == "hybrid":
                     raise ValueError(f"无法启用混合检索。{exc}") from exc
                 print(f"使用 BM25 关键词检索。{exc}", file=sys.stderr)

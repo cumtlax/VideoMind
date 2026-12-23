@@ -6,8 +6,8 @@ import os
 from videomind.context import DEFAULT_LIMIT, ContextBudget, schema_cost
 
 
-def job_key(question, history, strategy, vision, retrieval, context_tokens=DEFAULT_LIMIT):
-    fields = ["agent-context-v6", context_tokens, question, [(m.type, m.content) for m in history], strategy, vision,
+def job_key(question, history, strategy, vision, retrieval, context_tokens=DEFAULT_LIMIT, *, coverage=""):
+    fields = ["agent-context-v7", coverage, context_tokens, question, [(m.type, m.content) for m in history], strategy, vision,
               retrieval, os.getenv("BASE_URL"), os.getenv("MODEL")]
     return sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
 

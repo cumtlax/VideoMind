@@ -1,4 +1,4 @@
-# VideoMind v13
+# VideoMind v14
 
 VideoMind 是一个用 Python 和 LangChain 开发的命令行视频学习助手。输入本地视频、在线视频链接或 SRT 字幕，就可以围绕同一段内容连续提问、查看原文和时间点，或生成能在浏览器里操作的教学演示。
 
@@ -24,7 +24,7 @@ cd D:\lax\agent\VideoMind
 | `1` 本地原始视频文件 | 视频文件路径，可带引号 | `examples\demo.mp4` |
 | `2` 在线视频链接 | 单条视频的 HTTP(S) 地址 | `https://www.bilibili.com/video/BV1bP411c7oJ/` |
 
-等到终端显示“资料已准备好”，再输入问题。第一次处理长视频可能需要下载模型、转写音频和建立索引。输入 `/help` 查看命令，输入 `/exit` 退出。
+出现提问提示后即可输入问题。已有字幕时直接建立索引。需要转写且已知时长时，交互模式先处理首个 90 秒分段，再在后台处理后续内容。局部回答会标出覆盖范围。输入 `/progress` 查看进度，输入 `/exit` 退出。
 
 想观察 Agent 的工具选择、检索结果和模型请求次数，可以这样启动。
 
@@ -150,6 +150,27 @@ $env:MODEL = '替换为模型标识'
 
 下一次运行相同命令并使用相同字幕，即可继续该会话。只想预先准备字幕和索引，可以将问答参数换为 `--prepare`。本地视频在预处理时还会扫描场景并生成预览图。
 
+### 只看长视频的一段
+
+例如，只想了解第 15 分钟到第 16 分 30 秒的内容，可直接在 PowerShell 中指定范围。路径换成自己的视频，也可用链接。
+
+~~~powershell
+.\.venv\Scripts\python.exe main.py "D:\课程\Redis.mp4" --range 15:00 16:30 --trace
+.\.venv\Scripts\python.exe main.py examples/demo.srt --range 3 7 --search "缓存" --retrieval keyword
+~~~
+
+也可以启动 `main.py --on-demand`，选择视频后按下列顺序操作。只想看指定片段时，可以在 `/all` 之前退出。
+
+~~~text
+/range 15:00 16:30
+这段讲了什么？
+/progress
+/all
+/chapters
+~~~
+
+每段转写和索引独立保存。退出再打开时可以复用已完成的工作。按需模式只转写和请求范围相交的 90 秒块，检索时再筛选与指定区间重叠的字幕。字幕跨越范围边界时保留整句。在线分段依赖平台支持，网络传输量可能超过所选时段。详见[增量处理实测](docs/reports/incremental-v14.md)。
+
 ### 按章节学习长视频
 
 在提问处输入以下命令。首次生成章节标题和摘要需要调用聊天模型。想先看一章时，直接输入 `/chapter 2` 即可。
@@ -204,11 +225,11 @@ VideoMind 在一个 Python 进程中完成媒体准备、检索、工具调用�
 flowchart TD
     CLI["main.py → cli.py"] --> Local["本地视频或 SRT"]
     CLI --> Online["在线视频链接"]
-    Local --> Prep["读取字幕或本地转写"]
+    Local --> Prep["读取字幕或分段转写"]
     Online --> Fetch["yt-dlp 获取字幕或媒体"]
     Fetch --> Prep
     Prep --> Cues["带编号和起止时间的字幕"]
-    Cues --> Index["BM25 与可选向量检索"]
+    Cues --> Index["增量更新 BM25 与可选向量索引"]
     CLI --> Q["用户问题"]
     Q --> Agent["Agent 工具循环"]
     Mem["SQLite 历史、备注、断点"] <--> Agent
@@ -291,6 +312,9 @@ flowchart TD
 | 交互命令 | 作用 |
 | --- | --- |
 | `/history` | 查看最近 10 轮问答 |
+| `/progress` | 查看已载入的时间范围、分段进度与字幕数 |
+| `/range 起点 终点` | 切换到指定时段，支持秒、分:秒和时:分:秒 |
+| `/all` | 补齐缺失的分段，切回完整时间轴 |
 | `/recap [关键词]` | 查看最近或匹配关键词的早期问答摘录，最多 6 条 |
 | `/turn N` | 根据摘录中的编号查看完整原问答，例如 `/turn 2` |
 | `/state` | 查看最近查看的章节、全片概括、演示名称、文件位置及算法参数 |
@@ -347,6 +371,7 @@ flowchart TD
 | --- | --- |
 | 在线链接、平台字幕、媒体片段 | [online.py](agent/src/videomind/online.py) |
 | 本地转写、场景扫描、字幕解析与截图 | [prepare.py](agent/src/videomind/prepare.py) · [media.py](agent/src/videomind/media.py) |
+| 取音频片段、断点缓存、后台处理与索引快照 | [segments.py](agent/src/videomind/segments.py) · [timeline.py](agent/src/videomind/timeline.py) |
 | 检索排序、向量编码和索引缓存 | [retrieval.py](agent/src/videomind/retrieval.py) · [embedding.py](agent/src/videomind/embedding.py) |
 | 任务规划、答案审查、用量统计 | [review.py](agent/src/videomind/review.py) · [evidence.py](agent/src/videomind/evidence.py) · [runtime.py](agent/src/videomind/runtime.py) |
 | 学习记录、会话历史、断点与上下文预算 | [learning.py](agent/src/videomind/learning.py) · [memory.py](agent/src/videomind/memory.py) · [context.py](agent/src/videomind/context.py) |

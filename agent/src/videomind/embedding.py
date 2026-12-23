@@ -1,6 +1,8 @@
 """BGE 和多语言 E5 共用 ONNX 运行时。仅显式安装时联网。"""
 from hashlib import sha256
 from pathlib import Path
+import sqlite3
+from contextlib import closing
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
@@ -98,3 +100,37 @@ class Encoder:
             np.save(staged, matrix)
             staged.replace(path)
         return matrix, "新建缓存"
+
+    def incremental(self, texts, previous=None, refresh=False):
+        """复用上一快照和本机的文本向量，只编码新增或变化的块。"""
+        prefix = E5_REVISION + ":mean-v1:" if self.multilingual else REVISION + ":cls-v1:"
+        dim = 384 if self.multilingual else 512
+        old = previous or {}
+        vectors = {t: old[t] for t in texts if t in old}
+        pending = {sha256((prefix+t).encode()).hexdigest(): t for t in texts if t not in vectors}
+        if not pending:
+            return np.stack([vectors[t] for t in texts]), 0
+        folder = Path(".videomind/index")
+        folder.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(folder / "blocks.sqlite3", timeout=30)) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS blocks (key TEXT PRIMARY KEY, vector BLOB)")
+            if not refresh:
+                keys = list(pending)
+                for start in range(0, len(keys), 400):
+                    batch = keys[start:start+400]
+                    marks = ",".join("?" for _ in batch)
+                    for key, raw in db.execute(f"SELECT key,vector FROM blocks WHERE key IN ({marks})", batch):
+                        if isinstance(raw, bytes) and len(raw) == dim * 4:
+                            value = np.frombuffer(raw, dtype=np.float32)
+                            if np.isfinite(value).all():
+                                vectors[pending.pop(key)] = value
+            if pending:
+                new = self.encode([("passage: " if self.multilingual else "") + t for t in pending.values()])
+                if new.shape != (len(pending), dim) or not np.isfinite(new).all():
+                    raise ValueError("增量编码结果格式错误")
+                vectors.update(zip(pending.values(), new))
+                with db:
+                    db.executemany("INSERT OR REPLACE INTO blocks VALUES(?,?)",
+                                   ((k, vectors[t].astype(np.float32, copy=False).tobytes())
+                                    for k, t in pending.items()))
+        return np.stack([vectors[t] for t in texts]), len(pending)

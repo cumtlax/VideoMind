@@ -215,7 +215,7 @@ class OnlineVideo:
             raise ValueError("平台字幕无法转换为 SRT")
         return path
 
-    def subtitles(self, explicit, language, model, asr_language=None):
+    def subtitles(self, explicit, language, model, asr_language=None, *, incremental=False):
         check_language(asr_language)
         if explicit:
             return read_srt(explicit), explicit
@@ -257,6 +257,26 @@ class OnlineVideo:
                     print("网页独立字幕不可用，继续检查音轨", file=sys.stderr)
             if not info.get("formats"):
                 raise ValueError("没有可用音轨或可读取的字幕，请检查该视频的访问权限")
+            if incremental:
+                from videomind.segments import Segments, duration_of
+                duration = duration_of(info.get("duration"))
+                if not duration and info.get("direct") and not self.cookies:
+                    # 通用直链常没有 duration。仅探测原始 HTTP(S) 媒体，禁止打开本地文件。
+                    try:
+                        probe = subprocess.run([
+                            "ffprobe", "-v", "error", "-protocol_whitelist", "http,https,tcp,tls",
+                            "-show_entries", "format=duration", "-of", "csv=p=0", self.url
+                        ], capture_output=True, timeout=15)
+                        if not probe.returncode:
+                            duration = duration_of(probe.stdout)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                if duration:
+                    parts = Segments(self, self.folder, duration, model, asr_language,
+                                     self.refresh, track=language)
+                    return parts, parts.folder
+                if incremental == "range":
+                    raise ValueError("平台未提供时长，无法按需取音轨。请指定字幕或使用 --full-audio。")
             print("未取得可用字幕，获取音轨并本地转写原语言。无独立音轨时可能下载完整媒体。", file=sys.stderr)
             self.run(work, "-f", "bestaudio/best", "-o", "audio.%(ext)s",
                      "--", self.url, timeout=1800)
@@ -267,6 +287,23 @@ class OnlineVideo:
                                    language=asr_language)
             path.replace(speech)
             return cues, speech
+
+    def audio_section(self, work, start, end):
+        """按原片绝对时间请求音频，不在失败时悄悄改为下载整片。"""
+        self.run(work, "-f", "bestaudio/best", "--download-sections",
+                 f"*{start:.3f}-{end:.3f}", "--force-keyframes-at-cuts",
+                 "-o", "section.%(ext)s", "--", self.url, timeout=180)
+        path = next((p for p in work.glob("section.*") if p.suffix != ".part"), None)
+        if not path:
+            raise ValueError("未获取到音频片段")
+        # 部分站点忽略区间参数，此时不可将片头内容错误标注为请求时间。
+        probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                "-of", "csv=p=0", str(path.resolve())], capture_output=True, timeout=20)
+        from videomind.segments import duration_of
+        duration = duration_of(probe.stdout)
+        if duration is not None and duration > end - start + 2:
+            raise ValueError("平台未按指定范围返回音频")
+        return path
 
     def frame(self, t):
         if not math.isfinite(t) or not 0 <= t < 360000:

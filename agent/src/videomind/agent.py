@@ -62,7 +62,8 @@ class Budget:
 
 
 def ask(model, cues, question, video=None, history=(), trace=False, scenes=(), *,
-        index=None, strategy="auto", memory=None, job=None, refresh=False, link=None, book=None):
+        index=None, strategy="auto", memory=None, job=None, refresh=False, link=None, book=None,
+        coverage="", region=None):
     if memory is not None:
         memory.answer_evidence = ""
         memory.updates = {}
@@ -74,7 +75,7 @@ def ask(model, cues, question, video=None, history=(), trace=False, scenes=(), *
     budget = Budget()
     if not deep:
         return execute(model, cues, question, video, history, trace, scenes, index, budget,
-                       link=link, memory=memory, book=book)
+                       link=link, memory=memory, book=book, coverage=coverage, region=region)
     saved = memory.checkpoint(job) if memory and job and not refresh else None
     if saved:
         tasks = [Task(**row) for row in saved["tasks"]]
@@ -106,14 +107,14 @@ def ask(model, cues, question, video=None, history=(), trace=False, scenes=(), *
             result = "需要查看画面，请提供视频并开启 --vision。"
         else:
             result = execute(model, cues, task.question, video, history, trace, scenes, index,
-                             budget, task, link, memory, book)
+                             budget, task, link, memory, book, coverage, region)
         answers.append(f"{n}. {task.question}\n{result}")
         checkpoint()
     return "\n\n".join(answers)
 
 
 def execute(model, cues, question, video, history, trace, scenes, index, budget,
-            task=None, link=None, memory=None, book=None):
+            task=None, link=None, memory=None, book=None, coverage="", region=None):
     visual = needs_frame(question) or (task is not None and task.visual)
     required = requested_outputs(question)
     need_quote = bool(required and re.search(r"原文|原话|逐字引[用述]", question))
@@ -162,7 +163,10 @@ def execute(model, cues, question, video, history, trace, scenes, index, budget,
                 memory.answer_evidence = "\n\n".join(filter(None, (memory.answer_evidence, evidence)))
                 memory.last_evidence = evidence
             for key in keys:
-                memory.updates.update(result_state[key])
+                updates = result_state[key]
+                if coverage:
+                    updates = {k: v for k, v in updates.items() if k not in ("chapter", "summary")}
+                memory.updates.update(updates)
         parts = [extra, *(results[k] for k in keys), *tool_errors.values()]
         if missing:
             parts.append("未完成：" + "、".join(missing))
@@ -178,11 +182,15 @@ def execute(model, cues, question, video, history, trace, scenes, index, budget,
         elif (not requested and memory is not None and re.search(r"这(?:一|个)?章|本章", question)
               and any(msg.id == "vm-chapter" for msg in history)):
             restricted = memory.study().get("chapter", {}).get("number", 0)
+    if coverage and restricted:
+        return "当前只有部分字幕，章节定位需要完整时间轴。请先输入 /all。"
     scope = index.scope(restricted) if restricted else None
 
     def search(query, chapter=0):
         query = query.strip()
         chapter = restricted or chapter
+        if coverage and chapter:
+            raise ValueError("章节定位需要完整时间轴")
         cross = index.english and re.search(r"[\u4e00-\u9fff]", query)
         follow = history and re.search(r"这个|那个|这一步|这种|它|刚才|上述|这样|为什么呢|^那.{0,10}呢", query)
         if query not in queries:
@@ -245,6 +253,10 @@ def execute(model, cues, question, video, history, trace, scenes, index, budget,
         """按秒数列表查看视频截图，每个问题最多抽取四帧。"""
         notes = []
         times = list(dict.fromkeys(timestamps))[:budget.frames]
+        if region and any(not region[0] <= t < region[1] for t in times):
+            return "截图超出用户选择的时间范围。"
+        if coverage and not region and any(t > cues[-1].end for t in times):
+            return "该时间尚未处理，请指定 /range。"
         online = None
         if isinstance(video, OnlineVideo):
             try:
@@ -278,6 +290,8 @@ def execute(model, cues, question, video, history, trace, scenes, index, budget,
         if chapter < 0 or (chapter and outline):
             raise ValueError("请单独指定正整数章号或选择目录。")
         mode = -1 if outline else chapter
+        if coverage and mode:
+            raise ValueError("完整章节目录尚不可用，请输入 /all 完成转写。")
         if mode in summary_keys:
             key = summary_keys[mode]
             return f"[{key}]\n本任务已生成该结果，请复用编号。"
@@ -288,6 +302,9 @@ def execute(model, cues, question, video, history, trace, scenes, index, budget,
             overview = book.outline(model, chapter or None)
             if outline:
                 preview = f"已生成 {len(book.chapters)} 章的目录和摘要，按编号交付。"
+        elif coverage:
+            overview = summarize(model, cues, f"{coverage}。只概括这些已处理的片段，不推断其他部分。{request}",
+                                 history, link, trace)
         elif book is not None:
             overview = book.overview(model, request, history)
         else:
@@ -320,12 +337,14 @@ def execute(model, cues, question, video, history, trace, scenes, index, budget,
     registry = {t.name: t for t in tools}
     chat = model.bind_tools(tools)
     hints = ""
-    if book is not None and re.search(r"章节|第.{1,4}章|目录|chapter", question, re.I):
+    if not coverage and book is not None and re.search(r"章节|第.{1,4}章|目录|chapter", question, re.I):
         chapters = book.chapters
         hints = f"本视频共 {len(chapters)} 章。" + " ".join(c.label for c in sample(chapters, 12))
     if video and scenes:
         hints += f"可用 get_frames 查看场景变化附近的画面，候选秒数 {sample(scenes, 32)}。"
     rules = RULES + "\n"
+    if coverage:
+        rules += f"\n范围限制：{coverage}。当前资料不完整，所有回答和概述只针对这个范围。不得声称覆盖全片，不能从局部无匹配推断整片未讲。时间使用原片绝对秒数。\n"
     if task:
         rules += "先利用本轮预检索材料，必要时调用工具。"
     else:

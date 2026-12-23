@@ -28,7 +28,7 @@ def media_key(source, cues):
 
 
 class Memory:
-    def __init__(self, source, cues, session=None):
+    def __init__(self, source, cues, session=None, *, media_id=None):
         self.last_evidence = ""
         self.answer_evidence = ""
         self.updates = {}
@@ -39,7 +39,7 @@ class Memory:
                 raise ValueError("会话名需要 1 到 64 个字符")
             path = Path(".videomind/dialogs.sqlite3")
             path.parent.mkdir(parents=True, exist_ok=True)
-        self.scope = (media_key(source, cues), (session or "").strip())
+        self.scope = (media_id or media_key(source, cues), (session or "").strip())
         self.db = sqlite3.connect(path)
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS turns (
@@ -210,7 +210,8 @@ class Memory:
                     self.db.execute("DELETE FROM turns WHERE media=? AND session=?", self.scope)
                     return "已清除本会话的问答、学习状态、断点和备注"
             return "已清除本视频的学习备注、自动偏好和学习进度"
-        return ("可用命令：/chapters 章节目录，/chapter N 单章摘要，/demo [主题] 生成演示，/state 学习状态，"
+        return ("可用命令：/progress 处理进度，/range 起点 终点 指定范围，/all 处理全片，"
+                "/chapters 章节目录，/chapter N 单章摘要，/demo [主题] 生成演示，/state 学习状态，"
                 "/evidence 查看依据，/history 近期问答，/recap [关键词] 早期摘要，/turn N 查看原问答，"
                 "/memory /remember 内容 /forget /profile [跨视频偏好] /unprofile /clear /exit")
 
