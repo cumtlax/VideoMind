@@ -85,7 +85,9 @@ def main():
     parser.add_argument("--vision", action="store_true", help="允许将截图发给支持图片的模型")
     parser.add_argument("--trace", action="store_true", help="显示工具调用与结果")
     parser.add_argument("--evidence", action="store_true", help="概述时展开完整原始字幕依据和链接")
-    parser.add_argument("--session", help="指定本地会话名以保存和恢复问答，默认仅在进程内保留")
+    parser.add_argument("--memory-backend", choices=("sqlite", "postgres"), default="sqlite",
+                        help="命名会话存储，postgres 需要 --session 和 VIDEOMIND_POSTGRES_DSN")
+    parser.add_argument("--session", help="指定会话名以保存和恢复问答，默认仅在进程内保留")
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=2, help="预览抽帧并发数")
     parser.add_argument("--max-calls", type=int, default=22,
                         help="单次提问的模型调用上限（正整数，默认 22）")
@@ -119,6 +121,8 @@ def main():
     mode.add_argument("--frame", type=float, help="仅在本机提取指定秒数的截图")
     mode.add_argument("--ask", help="在线单次提问，省略则连续提问")
     args = parser.parse_args()
+    if args.memory_backend == "postgres" and not args.session:
+        parser.error("--memory-backend postgres 需要 --session 会话名")
     if args.region and (args.frame is not None or args.within_chapter or args.chapter is not None or args.chapters
                         or chapter_command(args.ask)):
         parser.error("--range 不能与单帧或全片章节编号同时使用")
@@ -200,7 +204,7 @@ def ready(args, video, timeline, subtitle, region, guided, started):
     chapter_only = chapter_command(args.ask)
     interactive = args.ask is None and not args.prepare and args.search is None
     if args.ask is not None and args.ask.strip().startswith("/") and not demo_command(args.ask) and not chapter_only:
-        with closing(Memory(args.source, original, args.session, media_id=identity)) as memory:
+        with closing(Memory(args.source, original, args.session, media_id=identity, backend=args.memory_backend)) as memory:
             if args.ask.strip() == "/progress":
                 timeline.resume()
                 print(timeline.status())
@@ -257,7 +261,7 @@ def ready(args, video, timeline, subtitle, region, guided, started):
                         for c in hits) or "没有匹配字幕")
         return
 
-    with closing(Memory(args.source, original, args.session, media_id=identity)) as memory:
+    with closing(Memory(args.source, original, args.session, media_id=identity, backend=args.memory_backend)) as memory:
         if stream and interactive and not region and not args.on_demand:
             timeline.background()
         if interactive:
@@ -308,7 +312,7 @@ def chat(args, video, timeline, view, scenes, memory, region):
             continue
         chapter_request = chapter_command(question)
         if question.startswith("/") and not demo_command(question) and not chapter_request:
-            print(memory.command(question))
+            print(memory.command(question, encoder=view.index.encoder if view.index else None))
             if args.ask is not None:
                 return
             continue

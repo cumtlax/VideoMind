@@ -1,4 +1,4 @@
-# VideoMind v14
+# VideoMind v15
 
 VideoMind 是一个用 Python 和 LangChain 开发的命令行视频学习助手。输入本地视频、在线视频链接或 SRT 字幕，就可以围绕同一段内容连续提问、查看原文和时间点，或生成能在浏览器里操作的教学演示。
 
@@ -232,7 +232,7 @@ flowchart TD
     Cues --> Index["增量更新 BM25 与可选向量索引"]
     CLI --> Q["用户问题"]
     Q --> Agent["Agent 工具循环"]
-    Mem["SQLite 历史、备注、断点"] <--> Agent
+    Mem["SQLite 或 PostgreSQL + pgvector"] <--> Agent
     Agent <--> LLM["聊天模型选择工具"]
     Agent --> Read["搜索字幕或读取时间段"]
     Index --> Read
@@ -307,7 +307,38 @@ flowchart TD
 
 ## 记忆与上下文
 
-[Memory](agent/src/videomind/memory.py) 使用 SQLite 保存对话。默认会话只在进程内有效。使用 `--session 名称` 后，数据保存在 `.videomind/dialogs.sqlite3`，按视频、字幕内容和会话名隔离。深度模式还会记录任务进度，使用相同会话、问题、历史和配置重试时可恢复已完成的子任务。
+### PostgreSQL + pgvector 长期记忆（v15，可选）
+
+如果希望重启后继续按语义查找旧问答，安装 PostgreSQL 扩展依赖，并为同一门课重复使用相同的会话名。下面是本机 Docker 测试环境，端口只绑定本机。已有 PostgreSQL 时可以跳过容器步骤，在目标库中启用 `CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;`。应用账号需要能在该库创建 `videomind` 模式，或由管理员预建该模式并授权应用账号使用和建表。
+
+~~~powershell
+uv pip install --python .\.venv\Scripts\python.exe -e "./agent[postgres]"
+# 仅首次创建容器时运行。请用密码管理器保存输入的密码。
+$env:POSTGRES_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host '设置本地数据库密码' -AsSecureString)).Password
+docker run -d --name videomind-pg -p 127.0.0.1:55432:5432 -v videomind-data:/var/lib/postgresql/data -e POSTGRES_PASSWORD -e POSTGRES_DB=videomind pgvector/pgvector:pg17
+Remove-Item Env:POSTGRES_PASSWORD
+# 等待 docker exec videomind-pg pg_isready -U postgres 返回 accepting connections
+docker exec videomind-pg psql -U postgres -d videomind -c "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;"
+~~~
+
+以后若容器已停止，先运行 `docker start videomind-pg`。在项目根目录打开 PowerShell 运行以下命令。生产环境请使用专用低权限账号。
+
+~~~powershell
+$env:VIDEOMIND_POSTGRES_DSN = "host=127.0.0.1 port=55432 dbname=videomind user=postgres"
+$env:PGPASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host '数据库密码' -AsSecureString)).Password
+.\.venv\Scripts\python.exe main.py examples/demo.srt --memory-backend postgres --session redis --retrieval hybrid
+Remove-Item Env:PGPASSWORD
+~~~
+
+- PostgreSQL 保存原始问答、学习进度、偏好、备注、任务断点、摘录与向量。字幕索引和媒体缓存仍在本地。两个记忆后端独立，旧 SQLite 数据不会自动迁移。连接失败时会报错，不会悄悄切换数据库。
+- 最近两轮保留原始对话窗口。更早的有效问答提取短摘要，过滤失败回答、旧证据编号和回看链接。下一次语义检索时，每批最多补齐 32 条缺失向量。BGE 和 E5 分开存储，重启后可复用。
+- 交互输入 `/recap 查询内容`，或直接追问。系统按当前视频和会话筛选，使用 pgvector 余弦距离和关键词分别检索，按 RRF 融合。最多三条去重摘录进入提问上下文，受字符与 token 预算限制。低相似度结果会被过滤。无编码器、关键词模式或单次 `--ask "/recap 查询内容"` 只查关键词。
+- 输入 `/turn 轮次编号` 查看原文，`/forget-turn 轮次编号` 删除该轮原文、摘录、倒排记录和关联向量。单轮删除保留独立的学习状态、任务断点及其他问答。用 `/clear` 清空当前视频会话，跨视频偏好另用 `/unprofile` 删除。会话名用于分组，不能用作用户认证。
+- 集成测试使用独立的、已启用 vector 的测试库。设置 `VIDEOMIND_TEST_DSN` 后运行 `.\.venv\Scripts\python.exe -m unittest discover -s agent/tests -t agent -q`。未设置时跳过数据库集成测试。
+
+### 默认本地会话
+
+[Memory](agent/src/videomind/memory.py) 默认使用 SQLite 保存对话。默认会话只在进程内有效。使用 `--session 名称` 后，数据保存在 `.videomind/dialogs.sqlite3`，按视频、字幕内容和会话名隔离。深度模式还会记录任务进度，使用相同会话、问题、历史和配置重试时可恢复已完成的子任务。
 
 | 交互命令 | 作用 |
 | --- | --- |
@@ -357,7 +388,7 @@ flowchart TD
 
 本地规则只识别部分明确的中文自述。同类偏好以后一次声明为准。“这次用 Java 举例”只用于本轮。“我还没理解双指针”会请求讲解，并在本次问答保存时标为待复习。课程进度由用户自述，系统不评定掌握程度。跨视频共享需要用 `--session` 指定同一名称，并显式输入 `/profile 先讲原理，再给例子`。
 
-历史窗口最多选入最近两轮和三条相关旧问答。更早的问答会生成可回查的本地摘录，即使超过 102 轮也能按关键词召回。原始历史可用 `/turn` 查看。历史和摘录只帮助理解问题，回答视频事实仍需取得本轮证据。详见[长对话验证](docs/reports/memory-v13.md)。
+历史窗口最多选入最近两轮和三条相关旧问答。更早的问答会生成可回查的摘录，即使超过 102 轮也能按关键词召回。原始历史可用 `/turn` 查看。历史和摘录只帮助理解问题，回答视频事实仍需取得本轮证据。详见[长对话验证](docs/reports/memory-v13.md)。
 
 `--history-chars` 默认限制历史为 3000 字符。`--history-tokens` 默认分配校正后可用输入预算的三分之一。任一上限设为 0 都能关闭历史注入，仍保存新问答。`--context-tokens` 默认给整个请求分配 16000 tokens，包含系统指令、问题、历史、工具定义、工具结果和图片估算。请为输出另留空间。使用 `--trace` 查看选中的记录和压缩情况。首次使用 tiktoken 可能联网下载分词表，无法读取时按 UTF-8 字节数保守估算。
 

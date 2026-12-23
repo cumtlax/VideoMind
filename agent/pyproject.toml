@@ -4,10 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "videomind-agent"
-version = "0.14.0"
+version = "0.15.0"
 description = "VideoMind video question answering core"
 requires-python = ">=3.12"
 dynamic = ["dependencies"]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2,<4", "pgvector>=0.4,<1"]
 
 [project.scripts]
 videomind = "videomind.cli:run"
