@@ -6,8 +6,10 @@ from unittest.mock import patch
 import httpx2
 from langchain_openai import ChatOpenAI
 
-from videomind.agent import ask, render
-from videomind.media import read_srt, interval, search
+from videomind.core.agent import ask
+from videomind.core.evidence import render
+from videomind.video.media import read_srt, interval
+from videomind.rag.retrieval import search
 
 ROOT = Path(__file__).resolve().parents[2] / "examples"
 cues = read_srt(ROOT / "demo.srt")

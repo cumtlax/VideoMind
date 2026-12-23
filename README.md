@@ -43,4 +43,4 @@ uv run main.py --session study
 >
 > 用数组 [2, 3, 4, 6, 8] 动态演示这个算法，目标值是 9。
 
-输入 `/help` 查看命令，`/exit` 退出。更多示例见[详细使用指南](docs/guide.md)。
+输入 `/help` 查看命令，`/exit` 退出。更多示例见[详细使用指南](docs/guide.md)。开发者可查看[项目架构](docs/architecture.md)。

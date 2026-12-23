@@ -1,0 +1,83 @@
+"""校验本轮原文、数值和证据编号，供问答及全片概述共用。"""
+import re
+
+from langchain_core.messages import HumanMessage, ToolMessage
+
+from videomind.core.claims import check_bindings, check_durations
+from videomind.utils.parsing import parse
+from videomind.video.media import stamp
+
+
+def visible_sources(messages, seen, pictures):
+    """只允许引用执行模型在本轮实际收到的字幕和图片，忽略历史与本地被裁掉的候选。"""
+    lines, frames = set(), {}
+    for msg in messages:
+        if isinstance(msg.content, str) and (isinstance(msg, ToolMessage) or msg.id == "vm-retrieval"):
+            lines.update(line for line in msg.content.splitlines() if line.startswith("["))
+        if isinstance(msg, HumanMessage) and isinstance(msg.content, list) and msg.id == "vm-frames":
+            for label, image in zip(msg.content[::2], msg.content[1::2]):
+                if isinstance(label, dict) and isinstance(image, dict):
+                    frames[label.get("text")] = image
+    return {key: item for key, item in seen.items()
+            if (frames.get(pictures[key][0]["text"]) == pictures[key][1]
+                if key in pictures else item.render() in lines)}
+
+
+def render_claim(data, seen, link=None, question=""):
+    if not isinstance(data, dict) or not isinstance(data.get("sources"), list):
+        raise ValueError("缺少来源列表")
+    if not data["sources"]:
+        return "当前证据不足，无法确认。"
+    answer = data.get("answer")
+    if not isinstance(answer, str) or not answer.strip():
+        raise ValueError("缺少回答")
+    out = [answer.strip()]
+    for item in data["sources"]:
+        if not isinstance(item, dict):
+            raise ValueError("来源格式错误")
+        key, quote = item.get("id"), item.get("quote", "")
+        if not isinstance(key, str) or key not in seen or not isinstance(quote, str):
+            raise ValueError("引用未知证据")
+        source = seen[key]
+        if key.startswith("F"):
+            if quote:
+                raise ValueError("图片引用请留空 quote")
+            out.append(f"[{key}] 画面采样位置 {stamp(source)}")
+        else:
+            if not quote.strip() or quote not in source.text:
+                raise ValueError("引文与字幕不符")
+            literal = re.escape(quote.strip())
+            if quote.strip()[0].isdigit():
+                literal = r"(?<!\d)(?<!\d[.,])" + literal
+            if quote.strip()[-1].isdigit():
+                literal += r"(?!\d|[.,]\d)"
+            if not re.search(literal, source.text):
+                raise ValueError("引文截断了原始数字")
+            out.append(f"[{key}] {stamp(source.start)}–{stamp(source.end)}  {quote}")
+        if link:
+            url = link(source if key.startswith("F") else source.start)
+            if url:
+                out[-1] += " " + url
+    check_durations(data, question)
+    return "\n".join(out)
+
+
+def validate(data, seen, link=None, question=""):
+    if "claims" not in data:
+        return render_claim(data, seen, link, question), data
+    claims = data["claims"]
+    if not isinstance(claims, list) or not 1 <= len(claims) <= 12:
+        raise ValueError("需要 1 到 12 条独立结论")
+    lines = []
+    sources = []
+    for claim in claims:
+        if not isinstance(claim, dict) or not claim.get("sources"):
+            raise ValueError("每条结论都需要自己的来源")
+        lines.append(render_claim(claim, seen, link, question if len(claims) == 1 else ""))
+        sources.extend(claim["sources"])
+    check_bindings(claims)
+    return "\n".join(lines), {"claims": claims, "sources": sources}
+
+
+def render(raw, seen):
+    return validate(parse(raw), seen)[0]

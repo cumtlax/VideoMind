@@ -5,10 +5,10 @@ import unittest
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from videomind.agent import ask
+from videomind.core.agent import ask
 from videomind.memory import Memory
-from videomind.retrieval import Retriever
-from videomind.runtime import MeteredModel, Usage
+from videomind.rag.retrieval import Retriever
+from videomind.core.runtime import MeteredModel, Usage
 from tests.test_demo import payload
 from tests.test_review import CUES, GOOD, ROOT, scripted
 

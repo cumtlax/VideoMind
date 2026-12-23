@@ -5,8 +5,8 @@ import sys
 from pathlib import Path
 
 from videomind.evaluate import evaluate
-from videomind.media import read_srt
-from videomind.retrieval import Retriever
+from videomind.video.media import read_srt
+from videomind.rag.retrieval import Retriever
 
 
 def main():
@@ -20,9 +20,9 @@ def main():
     result = {"backend": index.backend, "original": evaluate(index, cases, 5)}
     if args.rewrite:
         import re
-        from videomind.agent import model_from_env
-        from videomind.review import rewrite
-        from videomind.runtime import MeteredModel, Usage
+        from videomind.config import model_from_env
+        from videomind.rag.rewrite import rewrite
+        from videomind.core.runtime import MeteredModel, Usage
 
         usage = Usage(limit=sum(bool(re.search(r"[\u4e00-\u9fff]", c["query"])) for c in cases))
         model = MeteredModel(model_from_env(), usage)

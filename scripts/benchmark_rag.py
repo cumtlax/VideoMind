@@ -5,8 +5,8 @@ from pathlib import Path
 import re
 
 from videomind.evaluate import evaluate
-from videomind.media import read_srt
-from videomind.retrieval import Retriever
+from videomind.video.media import read_srt
+from videomind.rag.retrieval import Retriever
 
 
 def load(name):

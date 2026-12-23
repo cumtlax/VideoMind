@@ -12,11 +12,11 @@ from unittest.mock import Mock, patch
 
 from langchain_core.messages import AIMessage
 
-from videomind.agent import ask
-from videomind.media import read_srt
+from videomind.core.agent import ask
+from videomind.video.media import read_srt
 from videomind.memory import Memory
 from videomind.cli import main
-from videomind.retrieval import Retriever
+from videomind.rag.retrieval import Retriever
 
 ROOT = Path(__file__).resolve().parents[2] / "examples"
 SOURCE = ROOT / "demo.srt"
@@ -57,7 +57,7 @@ class MemoryTests(unittest.TestCase):
     def test_cli_saves_and_resumes_single_questions(self):
         name = Path.cwd().name
         argv = ["main.py", str(SOURCE), "--session", name, "--retrieval", "keyword", "--ask"]
-        with patch("videomind.agent.model_from_env"), patch("videomind.agent.ask", return_value="示例回复") as ask_mock, \
+        with patch("videomind.config.model_from_env"), patch("videomind.core.agent.ask", return_value="示例回复") as ask_mock, \
                 redirect_stdout(StringIO()):
             for question in ["第一问", "继续"]:
                 with patch.object(sys, "argv", [*argv, question]):

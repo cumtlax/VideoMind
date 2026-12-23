@@ -5,9 +5,9 @@ from unittest.mock import Mock
 
 from langchain_core.messages import AIMessage
 
-from videomind.agent import ask
-from videomind.media import read_srt
-from videomind.retrieval import Retriever
+from videomind.core.agent import ask
+from videomind.video.media import read_srt
+from videomind.rag.retrieval import Retriever
 
 
 ROOT = Path(__file__).resolve().parents[2] / "examples"

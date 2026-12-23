@@ -9,14 +9,14 @@ from unittest.mock import patch
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
-from videomind.agent import ask
+from videomind.core.agent import ask
 from videomind.cli import main
-from videomind.context import ContextBudget, fit, message_cost
-from videomind.learning import signals
-from videomind.media import Cue
+from videomind.core.context import ContextBudget, fit, message_cost
+from videomind.memory.learning import signals
+from videomind.video.media import Cue
 from videomind.memory import Memory
-from videomind.retrieval import Retriever
-from videomind.runtime import MeteredModel, Usage
+from videomind.rag.retrieval import Retriever
+from videomind.core.runtime import MeteredModel, Usage
 from tests.test_evidence import request
 from tests.test_review import CUES, GOOD, ROOT, scripted
 
@@ -146,7 +146,7 @@ class LearningTests(unittest.TestCase):
     def test_cli_local_declarations_and_recap_do_not_call_llm(self):
         with patch.object(sys, "argv", ["main.py", str(self.source), "--retrieval", "keyword"]), \
                 patch("builtins.input", side_effect=["以后用 Java 举例", "/memory", "/recap", "/exit"]), \
-                patch("videomind.agent.model_from_env", side_effect=AssertionError), redirect_stdout(StringIO()) as out:
+                patch("videomind.config.model_from_env", side_effect=AssertionError), redirect_stdout(StringIO()) as out:
             main()
         self.assertIn("示例语言 Java", out.getvalue())
 

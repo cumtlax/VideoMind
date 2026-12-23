@@ -7,8 +7,8 @@ import sqlite3
 
 import numpy as np
 
-from videomind.cli import configure_memory
-from videomind.database import connection, use_database
+from videomind.config import configure_memory
+from videomind.storage.database import connection, use_database
 
 
 def legacy(path):

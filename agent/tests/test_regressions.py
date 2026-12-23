@@ -8,11 +8,12 @@ import wave
 
 import numpy as np
 
-from videomind.agent import ask
-from videomind.online import CaptionLinks, OnlineVideo
-from videomind.prepare import recognize
-from videomind.retrieval import Retriever
-from videomind.runtime import MeteredModel, Usage
+from videomind.core.agent import ask
+from videomind.video.captions import CaptionLinks
+from videomind.video.online import OnlineVideo
+from videomind.video.transcription import recognize
+from videomind.rag.retrieval import Retriever
+from videomind.core.runtime import MeteredModel, Usage
 from tests.test_evidence import request
 from tests.test_review import CUES, GOOD, PASS, ROOT, TTL, scripted
 
@@ -35,7 +36,7 @@ class RegressionTests(unittest.TestCase):
                 path = work / "captions.srt"
                 path.write_bytes((ROOT / "demo.srt").read_bytes())
                 return path
-            with patch("videomind.online.page_caption", side_effect=caption), patch.object(video, "run") as run:
+            with patch("videomind.video.online.page_caption", side_effect=caption), patch.object(video, "run") as run:
                 self.assertEqual(video.subtitles(None, "auto", "tiny")[0], CUES)
                 run.assert_not_called()
 
@@ -47,7 +48,7 @@ class RegressionTests(unittest.TestCase):
                 self.assertIn("*1587.000-1592.000", args)
                 (work / "clip.mp4").write_bytes(b"stub")
             with patch.object(video, "run", side_effect=download) as run, \
-                    patch("videomind.online.extract", return_value=b"\xff\xd8image\xff\xd9") as extract:
+                    patch("videomind.video.online.extract", return_value=b"\xff\xd8image\xff\xd9") as extract:
                 self.assertEqual(len(video.frames([1587, 1588, 1589, 1590])), 4)
                 run.assert_called_once()
                 self.assertEqual([c.args[1] for c in extract.call_args_list], [0, 1, 2, 3])

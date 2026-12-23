@@ -7,13 +7,14 @@ from unittest.mock import patch
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 import numpy as np
 
-from videomind.agent import ask
+from videomind.core.agent import ask
 from videomind.cli import main
 from videomind.evaluate import evaluate
-from videomind.media import Cue
-from videomind.retrieval import Retriever, chunks
-from videomind.review import rewrite
-from videomind.runtime import MeteredModel, Usage
+from videomind.video.media import Cue
+from videomind.rag.retrieval import Retriever
+from videomind.rag.chunking import chunks
+from videomind.rag.rewrite import rewrite
+from videomind.core.runtime import MeteredModel, Usage
 from tests.test_evidence import request
 from tests.test_review import CUES, GOOD, ROOT, scripted
 
@@ -106,7 +107,7 @@ class RagTests(unittest.TestCase):
 
     def test_noisy_semantic_hit_does_not_outrank_meaningful_text(self):
         cues = rows("Um", "The product was sold out.")
-        with patch("videomind.retrieval.Encoder") as encoder:
+        with patch("videomind.rag.retrieval.Encoder") as encoder:
             encoder.return_value.index.return_value = (np.array([[.96],[.9],[.89]]), "test")
             encoder.return_value.encode.return_value = np.array([[1.]])
             index = Retriever(cues, "hybrid")
@@ -114,7 +115,7 @@ class RagTests(unittest.TestCase):
 
     def test_unrelated_terms_in_separate_passages_do_not_support_a_rewrite(self):
         cues = [Cue("S1", 0, 1, "The cake is ready."), Cue("S2", 70, 71, "A storage system.")]
-        with patch("videomind.retrieval.Encoder") as encoder:
+        with patch("videomind.rag.retrieval.Encoder") as encoder:
             encoder.return_value.index.return_value = (np.array([[.81],[.82]]), "test")
             encoder.return_value.encode.return_value = np.array([[1.],[1.]])
             index = Retriever(cues, "hybrid")
@@ -124,7 +125,7 @@ class RagTests(unittest.TestCase):
     def test_cli_expansion_is_local(self):
         argv = ["main.py", str(ROOT / "demo.srt"), "--retrieval", "keyword", "--search",
                 "空值", "--within-chapter", "1", "--with-context"]
-        with patch.object(sys, "argv", argv), patch("videomind.agent.model_from_env", side_effect=AssertionError), \
+        with patch.object(sys, "argv", argv), patch("videomind.config.model_from_env", side_effect=AssertionError), \
                 redirect_stdout(StringIO()) as out:
             main()
         self.assertIn("S0002", out.getvalue())

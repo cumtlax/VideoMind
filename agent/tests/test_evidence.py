@@ -7,10 +7,11 @@ from unittest.mock import patch
 from langchain_core.messages import AIMessage
 import numpy as np
 
-from videomind.agent import ask, render
-from videomind.media import Cue
-from videomind.retrieval import Retriever
-from videomind.review import check_durations
+from videomind.core.agent import ask
+from videomind.core.evidence import render
+from videomind.video.media import Cue
+from videomind.rag.retrieval import Retriever
+from videomind.core.claims import check_durations
 from tests.test_review import CUES, GOOD, scripted
 
 
@@ -98,7 +99,7 @@ class EvidenceTests(unittest.TestCase):
 
     def test_semantic_hit_preserves_winning_chunk(self):
         cue = Cue("S0002", 1, 2, "前言"*4000 + "空值缓存 60 秒")
-        with patch("videomind.retrieval.Encoder") as encoder:
+        with patch("videomind.rag.retrieval.Encoder") as encoder:
             def build(texts, refresh):
                 return np.array([[float("空值缓存" in t)] for t in texts]), "test"
             encoder.return_value.index.side_effect = build

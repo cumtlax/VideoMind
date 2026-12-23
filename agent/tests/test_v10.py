@@ -11,16 +11,17 @@ from unittest.mock import patch
 
 from langchain_core.messages import AIMessage
 
-from videomind.agent import ask, render
+from videomind.core.agent import ask
+from videomind.core.evidence import render
 from videomind.cli import main
-from videomind.context import ContextBudget
-from videomind.media import Cue
+from videomind.core.context import ContextBudget
+from videomind.video.media import Cue
 from videomind.memory import Memory
-from videomind.online import OnlineVideo
-from videomind.overview import summarize
-from videomind.retrieval import Retriever
-from videomind.review import requested_outputs
-from videomind.runtime import MeteredModel, Usage
+from videomind.video.online import OnlineVideo
+from videomind.generation.overview import summarize
+from videomind.rag.retrieval import Retriever
+from videomind.core.planner import requested_outputs
+from videomind.core.runtime import MeteredModel, Usage
 from tests.test_agent_tools import calls
 from tests.test_evidence import request
 from tests.test_review import CUES, FILTER, GOOD, PASS, ROOT, scripted
@@ -66,7 +67,7 @@ class ReliabilityTests(unittest.TestCase):
         argv = ["main.py", str(ROOT / "demo.srt"), "--max-calls", "48",
                 "--retrieval", "keyword", "--ask", "空值缓存多久"]
         with patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as out, \
-                patch("videomind.agent.model_from_env", return_value=scripted(request("空值缓存"), GOOD)):
+                patch("videomind.config.model_from_env", return_value=scripted(request("空值缓存"), GOOD)):
             main()
         self.assertIn("60 秒", out.getvalue())
 

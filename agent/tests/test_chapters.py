@@ -11,13 +11,13 @@ from unittest.mock import patch
 
 from langchain_core.messages import AIMessage, HumanMessage
 
-from videomind.agent import ask
-from videomind.chapters import ChapterBook, divide
+from videomind.core.agent import ask
+from videomind.video.chapters import ChapterBook, divide
 from videomind.cli import main
-from videomind.media import Cue
+from videomind.video.media import Cue
 from videomind.memory import Memory
-from videomind.retrieval import Retriever
-from videomind.runtime import MeteredModel, Usage
+from videomind.rag.retrieval import Retriever
+from videomind.core.runtime import MeteredModel, Usage
 from tests.test_review import CUES, GOOD, ROOT, scripted
 
 
@@ -135,18 +135,18 @@ class ChapterTests(unittest.TestCase):
     def test_cli_warm_cache_works_without_creating_client(self):
         source = str(ROOT / "demo.srt")
         with patch.object(sys, "argv", ["main.py", source, "--chapters"]), \
-                patch("videomind.agent.model_from_env", return_value=scripted(GOOD)), \
+                patch("videomind.config.model_from_env", return_value=scripted(GOOD)), \
                 redirect_stdout(StringIO()) as output:
             main()
         self.assertIn("第 1 章", output.getvalue())
         with patch.object(sys, "argv", ["main.py", source, "--chapter", "1", "--evidence"]), \
-                patch("videomind.agent.model_from_env", side_effect=AssertionError), \
-                patch("videomind.cli.Retriever", side_effect=AssertionError), redirect_stdout(StringIO()) as output:
+                patch("videomind.config.model_from_env", side_effect=AssertionError), \
+                patch("videomind.video.timeline.Retriever", side_effect=AssertionError), redirect_stdout(StringIO()) as output:
             main()
         self.assertIn("[S0002]", output.getvalue())
         with patch.object(sys, "argv", ["main.py", source, "--retrieval", "keyword"]), \
                 patch("builtins.input", side_effect=["/chapters", "/chapter 5", "/chapter 1", "/state", "/evidence", "/exit"]), \
-                patch("videomind.agent.model_from_env", side_effect=AssertionError), redirect_stdout(StringIO()) as output:
+                patch("videomind.config.model_from_env", side_effect=AssertionError), redirect_stdout(StringIO()) as output:
             main()
         self.assertIn("章节编号", output.getvalue())
         self.assertIn("最近查看", output.getvalue())

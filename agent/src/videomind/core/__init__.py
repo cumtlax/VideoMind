@@ -1,0 +1,1 @@
+"""VideoMind core."""

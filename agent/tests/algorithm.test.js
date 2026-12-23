@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const vm = require('node:vm')
 const path = require('node:path')
-const code = fs.readFileSync(path.join(__dirname,'../src/videomind/templates/algorithm.js'), 'utf8')
+const code = fs.readFileSync(path.join(__dirname,'../src/videomind/generation/templates/algorithm.js'), 'utf8')
 const simulate = vm.runInNewContext(code + '\nsimulate')
 
 test('compare every step trace against exhaustive sums and binary lookup', () => {

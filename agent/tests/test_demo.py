@@ -8,11 +8,11 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from videomind.agent import ask
+from videomind.core.agent import ask
 from videomind.cli import main
-from videomind.demo import generate_demo
-from videomind.media import Cue
-from videomind.retrieval import Retriever
+from videomind.generation.demo import generate_demo
+from videomind.video.media import Cue
+from videomind.rag.retrieval import Retriever
 from langchain_core.messages import AIMessage
 from tests.test_review import CUES, ROOT, scripted
 
@@ -60,7 +60,7 @@ class DemoTests(unittest.TestCase):
     def test_cli_works_without_credentials(self):
         for argv in [["--demo", "二分查找"]]:
             with patch.object(sys, "argv", ["main.py", *argv, "--retrieval", "keyword"]), \
-                    patch("videomind.agent.model_from_env", side_effect=AssertionError), \
+                    patch("videomind.config.model_from_env", side_effect=AssertionError), \
                     redirect_stdout(StringIO()) as out:
                 main()
             self.assertTrue(Path(out.getvalue().strip().splitlines()[-1]).is_file())
@@ -70,7 +70,7 @@ class DemoTests(unittest.TestCase):
         model = scripted(demo_request(question), {"results": ["R1"]})
         with patch.object(sys, "argv", ["main.py", str(ROOT / "demo.srt"),
                                        "--ask", question, "--retrieval", "keyword"]), \
-                patch("videomind.agent.model_from_env", return_value=model), \
+                patch("videomind.config.model_from_env", return_value=model), \
                 redirect_stdout(StringIO()) as out:
             main()
         self.assertTrue(Path(out.getvalue().strip().splitlines()[-1]).is_file())

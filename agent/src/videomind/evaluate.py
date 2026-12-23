@@ -5,8 +5,8 @@ import math
 from pathlib import Path
 from time import perf_counter
 
-from videomind.media import read_srt
-from videomind.retrieval import Retriever
+from videomind.rag.retrieval import Retriever
+from videomind.video.media import read_srt
 
 
 def evaluate(index, cases, repeat):

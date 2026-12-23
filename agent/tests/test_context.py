@@ -7,13 +7,13 @@ from unittest.mock import Mock
 import numpy as np
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
-from videomind.agent import ask
-from videomind.context import ContextBudget, fit, message_cost
-from videomind.demo import plan_demo
+from videomind.core.agent import ask
+from videomind.core.context import ContextBudget, fit, message_cost
+from videomind.generation.demo import plan_demo
 from videomind.memory import Memory
-from videomind.overview import batches
-from videomind.retrieval import Retriever
-from videomind.runtime import MeteredModel, Usage
+from videomind.generation.overview import batches
+from videomind.rag.retrieval import Retriever
+from videomind.core.runtime import MeteredModel, Usage
 from tests.test_agent_tools import calls
 from tests.test_demo import payload
 from tests.test_review import CUES, ROOT, GOOD, scripted
@@ -130,7 +130,7 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(usage.calls, 0)
 
     def test_long_caption_is_split_without_loss(self):
-        from videomind.media import Cue
+        from videomind.video.media import Cue
         text = "连续的长字幕，不能遗漏内容。" * 200
         packets = list(batches([Cue("S1", 0, 60, text)], token_limit=300))
         self.assertGreater(len(packets), 1)
@@ -155,7 +155,7 @@ class ContextTests(unittest.TestCase):
             raw.invoke.assert_called_once()
 
     def test_demo_sampling_keeps_search_hit_and_tail(self):
-        from videomind.media import Cue
+        from videomind.video.media import Cue
         cues = [Cue(f"S{i}", i, i+1, "两数之和双指针移动" * 20) for i in range(200)]
         index = Mock()
         index.search.return_value = [cues[1]]

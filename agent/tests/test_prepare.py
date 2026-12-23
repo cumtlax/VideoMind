@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from videomind.prepare import scene_times, subtitles
+from videomind.video.prepare import scene_times, subtitles
 
 ROOT = Path(__file__).resolve().parents[2] / "examples"
 
@@ -15,7 +15,7 @@ class PrepareTests(unittest.TestCase):
         with TemporaryDirectory() as tmp, chdir(tmp):
             video = ROOT / "demo.mp4"
             self.assertEqual(scene_times(video), [0, 12])
-            with patch("videomind.prepare.scan", side_effect=AssertionError):
+            with patch("videomind.video.prepare.scan", side_effect=AssertionError):
                 self.assertEqual(scene_times(video), [0, 12])
 
     def test_embedded_and_external_priority(self):
@@ -44,7 +44,7 @@ class PrepareTests(unittest.TestCase):
                 self.assertGreater(audio.stat().st_size, 1000)
                 output.write_bytes((ROOT / "demo.srt").read_bytes())
 
-            with patch("videomind.prepare.transcribe", side_effect=fake) as asr:
+            with patch("videomind.video.prepare.transcribe", side_effect=fake) as asr:
                 self.assertEqual(subtitles(video), subtitles(video))
                 self.assertEqual(asr.call_count, 1)
                 subtitles(video, refresh=True)

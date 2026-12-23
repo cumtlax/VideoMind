@@ -12,17 +12,17 @@ from unittest.mock import patch
 
 import numpy as np
 
-from videomind.agent import ask
+from videomind.core.agent import ask
 from videomind.cli import main
-from videomind.embedding import Encoder
-from videomind.media import Cue, read_srt
+from videomind.rag.embedding import Encoder
+from videomind.video.media import Cue, read_srt
 from videomind.memory import Memory
-from videomind.online import OnlineVideo
-from videomind.prepare import subtitles
-from videomind.retrieval import Retriever
-from videomind.segments import Segments
-from videomind.transcripts import TranscriptStore
-from videomind.timeline import Timeline, question_range, time_range
+from videomind.video.online import OnlineVideo
+from videomind.video.prepare import subtitles
+from videomind.rag.retrieval import Retriever
+from videomind.video.segments import Segments
+from videomind.storage.transcripts import TranscriptStore
+from videomind.video.timeline import Timeline, question_range, time_range
 from tests.test_agent_tools import calls
 from tests.test_review import CUES, GOOD, ROOT, scripted
 
@@ -72,8 +72,8 @@ class IncrementalTests(unittest.TestCase):
         def decode(model, wav, language, trace, origin):
             sizes.append(wav.getnframes() / wav.getframerate())
             return [] if len(sizes) == 2 else [(0.1, 99, "  关键   内容  ")]
-        with patch("videomind.segments.speech_model") as factory, \
-                patch("videomind.segments.recognize", side_effect=decode):
+        with patch("videomind.video.segments.speech_model") as factory, \
+                patch("videomind.video.segments.recognize", side_effect=decode):
             tail = source.transcribe(2)
             self.assertFalse((source.folder / "complete.srt").exists())
             self.assertEqual((tail[0].start, tail[0].end), (180.1, 185))
@@ -170,7 +170,7 @@ class IncrementalTests(unittest.TestCase):
         self.assertEqual(final.index.postings, full.postings)
 
     def test_range_changes_reuse_encoder_for_existing_subtitles(self):
-        with patch("videomind.retrieval.Encoder") as factory:
+        with patch("videomind.rag.retrieval.Encoder") as factory:
             factory.return_value.incremental.side_effect = lambda texts, *args: (np.zeros((len(texts), 1)), 0)
             line = Timeline(CUES, "hybrid")
             initial = line.load((0, 3))
@@ -183,7 +183,7 @@ class IncrementalTests(unittest.TestCase):
         video = self.audio(100)
         with patch.object(sys, "argv", ["main.py", str(video), "--on-demand"]), \
                 patch("builtins.input", side_effect=["/progress", "/exit"]), \
-                patch("videomind.segments.speech_model", side_effect=AssertionError), \
+                patch("videomind.video.segments.speech_model", side_effect=AssertionError), \
                 redirect_stdout(StringIO()) as out:
             main()
         self.assertIn("0/2", out.getvalue())
@@ -194,7 +194,7 @@ class IncrementalTests(unittest.TestCase):
         def encode(texts):
             return np.ones((len(texts), 512), dtype=np.float32)
         with patch.object(encoder, "encode", side_effect=encode) as calls, \
-                patch("videomind.retrieval.Encoder", return_value=encoder):
+                patch("videomind.rag.retrieval.Encoder", return_value=encoder):
             first = Retriever(CUES[:2], "hybrid", incremental=True, refresh=True)
             old_texts = set(first.vector_texts)
             new = Retriever(CUES, "hybrid", incremental=True, previous=first, refresh=True)
@@ -214,8 +214,8 @@ class IncrementalTests(unittest.TestCase):
             self.assertIn("*540.000-630.000", args)
             (work/"section.wav").write_bytes(audio.read_bytes())
         with patch.object(src, "run", side_effect=serve) as download, \
-                patch("videomind.segments.speech_model"), \
-                patch("videomind.segments.recognize", return_value=[(62, 66, "示例")]):
+                patch("videomind.video.segments.speech_model"), \
+                patch("videomind.video.segments.recognize", return_value=[(62, 66, "示例")]):
             source, _ = src.subtitles(None, "auto", "tiny", incremental=True)
             download.assert_not_called()
             view = Timeline(source, "keyword").load((600, 610))
@@ -247,7 +247,7 @@ class IncrementalTests(unittest.TestCase):
             try:
                 src = OnlineVideo(f"http://127.0.0.1:{server.server_port}/audio.wav")
                 source, _ = src.subtitles(None, "auto", "tiny", incremental="range")
-                with patch("videomind.segments.speech_model"), patch("videomind.segments.recognize", side_effect=decode):
+                with patch("videomind.video.segments.speech_model"), patch("videomind.video.segments.recognize", side_effect=decode):
                     view = Timeline(source, "keyword").load((90, 94))
                 self.assertEqual(view.cues[0].start, 90.2)
                 self.assertIsNone(source.cached(0))
@@ -268,7 +268,7 @@ class IncrementalTests(unittest.TestCase):
 
     def test_cli_commands_limit_scope_without_model(self):
         args = ["main.py", str(ROOT/"demo.srt"), "--on-demand", "--retrieval", "keyword"]
-        with patch.object(sys, "argv", args), patch("videomind.agent.model_from_env", side_effect=AssertionError), \
+        with patch.object(sys, "argv", args), patch("videomind.config.model_from_env", side_effect=AssertionError), \
                 patch("builtins.input", side_effect=["/range 0 3", "/chapters", "/range 3 7", "/all", "/exit"]), \
                 redirect_stdout(StringIO()) as log:
             main()

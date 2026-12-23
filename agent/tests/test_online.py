@@ -8,11 +8,11 @@ from threading import Thread
 import unittest
 from unittest.mock import patch
 
-from videomind.agent import ask
+from videomind.core.agent import ask
 from videomind.cli import main
 from videomind.memory import media_key
-from videomind.online import OnlineVideo, canonical_url, choose_track, download_error
-from videomind.retrieval import Retriever
+from videomind.video.online import OnlineVideo, canonical_url, choose_track, download_error
+from videomind.rag.retrieval import Retriever
 from tests.test_evidence import request
 from tests.test_review import CUES, GOOD, ROOT, scripted
 
@@ -103,8 +103,8 @@ class OnlineTests(unittest.TestCase):
             output.write_bytes((ROOT / "demo.srt").read_bytes())
 
         with patch.object(src, "run", side_effect=download) as run, \
-                patch("videomind.prepare.streams", return_value={"streams": [{"codec_type": "audio"}]}), \
-                patch("videomind.prepare.convert", return_value=True), patch("videomind.prepare.transcribe", side_effect=transcribe):
+                patch("videomind.video.prepare.streams", return_value={"streams": [{"codec_type": "audio"}]}), \
+                patch("videomind.video.prepare.convert", return_value=True), patch("videomind.video.prepare.transcribe", side_effect=transcribe):
             cues, path = src.subtitles(None, "auto", "tiny")
             self.assertEqual(cues, CUES)
             self.assertEqual(list(src.folder.iterdir()), [path])

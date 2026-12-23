@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from videomind.cli import choose_source, main
-from videomind.online import OnlineVideo
+from videomind.video.online import OnlineVideo
 from tests.test_review import CUES, GOOD, scripted
 from tests.test_overview import summary_model
 
@@ -19,7 +19,7 @@ class CliTests(unittest.TestCase):
         argv = ["main.py", str(EXAMPLES / "demo.srt"), "--retrieval", "keyword"]
         inputs = ["概括视频内容", "/evidence", "/clear", "/evidence", "/exit"]
         with patch.object(sys, "argv", argv), patch("builtins.input", side_effect=inputs), \
-                patch("videomind.agent.model_from_env", return_value=model), \
+                patch("videomind.config.model_from_env", return_value=model), \
                 redirect_stdout(StringIO()) as out:
             main()
         self.assertEqual(model.invoke.call_count, 3)
@@ -31,7 +31,7 @@ class CliTests(unittest.TestCase):
         argv = ["main.py", str(EXAMPLES / "demo.srt"), "--retrieval", "keyword",
                 "--ask", "概括视频内容", "--evidence"]
         with patch.object(sys, "argv", argv), \
-                patch("videomind.agent.model_from_env", return_value=summary_model(GOOD)), \
+                patch("videomind.config.model_from_env", return_value=summary_model(GOOD)), \
                 redirect_stdout(StringIO()) as out:
             main()
         self.assertIn("[S0002]", out.getvalue())
@@ -54,7 +54,7 @@ class CliTests(unittest.TestCase):
         for answers in [["/exit"], ["1", "/exit"], ["2", "/exit"]]:
             with patch.object(sys, "argv", ["main.py"]), \
                     patch("builtins.input", side_effect=answers), \
-                    patch("videomind.cli.Retriever") as index, redirect_stdout(StringIO()):
+                    patch("videomind.video.timeline.Retriever") as index, redirect_stdout(StringIO()):
                 main()
                 index.assert_not_called()
 
@@ -62,8 +62,8 @@ class CliTests(unittest.TestCase):
         answers = ["1", str(EXAMPLES / "demo.mp4"), "空值缓存多久", "/exit"]
         with patch.object(sys, "argv", ["main.py", "--retrieval", "keyword"]), \
                 patch("builtins.input", side_effect=answers), \
-                patch("videomind.agent.model_from_env"), \
-                patch("videomind.agent.ask", return_value="缓存60秒") as ask, \
+                patch("videomind.config.model_from_env"), \
+                patch("videomind.core.agent.ask", return_value="缓存60秒") as ask, \
                 redirect_stdout(StringIO()) as output:
             main()
         self.assertEqual(ask.call_args.args[2], "空值缓存多久")
@@ -76,8 +76,8 @@ class CliTests(unittest.TestCase):
         with patch.object(sys, "argv", ["main.py", "--vision", "--retrieval", "keyword"]), \
                 patch("builtins.input", side_effect=answers), \
                 patch.object(OnlineVideo, "subtitles", return_value=(CUES, EXAMPLES / "demo.srt")), \
-                patch("videomind.agent.model_from_env"), \
-                patch("videomind.agent.ask", return_value="Redis") as ask, \
+                patch("videomind.config.model_from_env"), \
+                patch("videomind.core.agent.ask", return_value="Redis") as ask, \
                 redirect_stdout(StringIO()):
             main()
         self.assertIsInstance(ask.call_args.args[3], OnlineVideo)
@@ -87,8 +87,8 @@ class CliTests(unittest.TestCase):
         answers = ["1", str(EXAMPLES / "demo.mp4"), "第一次", "再问一次", "/exit"]
         with patch.object(sys, "argv", ["main.py", "--retrieval", "keyword"]), \
                 patch("builtins.input", side_effect=answers), \
-                patch("videomind.agent.model_from_env"), \
-                patch("videomind.agent.ask", side_effect=[ValueError("引用无效"), "缓存60秒"]) as ask, \
+                patch("videomind.config.model_from_env"), \
+                patch("videomind.core.agent.ask", side_effect=[ValueError("引用无效"), "缓存60秒"]) as ask, \
                 redirect_stdout(StringIO()) as output:
             main()
         self.assertEqual(ask.call_count, 2)

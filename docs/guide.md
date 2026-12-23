@@ -220,19 +220,21 @@ uv run main.py --demo "二分查找 [1,3,5,7,9] 目标值为7"
 
 ## 项目架构
 
-VideoMind 在一个 Python 进程中完成媒体准备、检索、工具调用和回答校验。LangChain 提供聊天模型接口、消息类型和工具定义。项目自己的 [agent.py](../agent/src/videomind/agent.py) 控制每轮执行、调用额度和证据校验。
+VideoMind 在一个 Python 进程中完成媒体准备、检索、工具调用和回答校验。LangChain 提供聊天模型接口、消息类型和工具定义。项目自己的 [agent.py](../agent/src/videomind/core/agent.py) 控制每轮执行、调用额度和证据校验。
 
 ~~~mermaid
 flowchart TD
-    CLI["main.py → cli.py"] --> Local["本地视频或 SRT"]
-    CLI --> Online["在线视频链接"]
+    CLI["main.py → cli.py"] --> Service["service.py · 学习会话"]
+    Service --> Local["本地视频或 SRT"]
+    Service --> Online["在线视频链接"]
     Local --> Prep["读取字幕或分段转写"]
     Online --> Fetch["yt-dlp 获取字幕或媒体"]
     Fetch --> Prep
     Prep --> Cues["带编号和起止时间的字幕"]
     Cues --> Index["增量更新 BM25 与可选向量索引"]
     CLI --> Q["用户问题"]
-    Q --> Agent["Agent 工具循环"]
+    Q --> Service
+    Service --> Agent["Agent 工具循环"]
     Mem["PostgreSQL + pgvector"] <--> Agent
     Agent <--> LLM["聊天模型选择工具"]
     Agent --> Read["搜索字幕或读取时间段"]
@@ -255,8 +257,8 @@ flowchart TD
 ### 视频如何变成可检索的资料
 
 1. **获取字幕。** 本地视频优先使用 `--srt` 或同名字幕，再尝试缓存、内嵌字幕和本地语音转写。在线链接优先使用指定字幕或缓存，再尝试平台字幕、部分网页的独立字幕和音轨转写。没有独立音轨时可能下载完整媒体。
-2. **统一时间轴。** [media.py](../agent/src/videomind/media.py) 将字幕解析成带编号、开始时间、结束时间和原文的记录。例如 `S0002` 就对应前面示例中的第 3 至 7 秒。
-3. **建立索引。** [retrieval.py](../agent/src/videomind/retrieval.py) 按章节、停顿和转场组合短语段，用 BM25 检索原始字幕。启用向量检索后，系统还会编码单条字幕、相邻窗口和语段。RRF 合并候选后，再按关键词覆盖、短语命中、向量相似度和邻近内容重排序。
+2. **统一时间轴。** [media.py](../agent/src/videomind/video/media.py) 将字幕解析成带编号、开始时间、结束时间和原文的记录。例如 `S0002` 就对应前面示例中的第 3 至 7 秒。
+3. **建立索引。** [retrieval.py](../agent/src/videomind/rag/retrieval.py) 按章节、停顿和转场组合短语段，用 BM25 检索原始字幕。启用向量检索后，系统还会编码单条字幕、相邻窗口和语段。RRF 合并候选后，再按关键词覆盖、短语命中、向量相似度和邻近内容重排序。
 4. **按需获取画面。** 开启 `--vision` 后，模型可以指定时间点。FFmpeg 提取截图，在线来源会尝试获取相关视频片段。模型用图片核对字幕没有说明的内容。
 
 默认 `--retrieval auto` 在语义模型不可用时可退回关键词检索。`keyword` 只用关键词，`hybrid` 要求混合检索可用。首次安装语义模型时需要联网，中文等非英语为主的字幕默认下载 BGE，英语为主的字幕下载多语言 E5。
@@ -278,7 +280,7 @@ uv run main.py examples/demo.srt --retrieval keyword --search "空值" --within-
 
 ### Agent 如何决定下一步
 
-[cli.py](../agent/src/videomind/cli.py) 读取问题和历史，调用 `ask()`。`execute()` 通过 LangChain 的 `@tool` 和 `bind_tools()` 向模型提供下列工具。模型返回工具名和参数，Python 执行工具，再通过 `ToolMessage` 把结果交回模型。
+[cli.py](../agent/src/videomind/cli.py) 读取问题，[Session](../agent/src/videomind/service.py) 组装历史并调用 `ask()`。[工具注册表](../agent/src/videomind/tools/registry.py) 与执行循环通过 LangChain 的 `@tool` 和 `bind_tools()` 向模型提供下列工具。模型返回工具名和参数，Python 执行工具，再通过 `ToolMessage` 把结果交回模型。
 
 | 工具 | 适合的请求 | 返回内容 |
 | --- | --- | --- |
@@ -349,7 +351,7 @@ dsn = "host=127.0.0.1 port=55432 dbname=videomind user=postgres"
 
 ### 命名会话与临时会话
 
-[Memory](../agent/src/videomind/memory.py) 使用 PostgreSQL 保存对话。通过配置文件或 `--session` 命名的会话按媒体和会话名持久化。未设置会话名时使用 PostgreSQL 临时表，关闭后清理。深度模式还会记录任务进度，使用相同会话、问题、历史和配置重试时可恢复已完成的子任务。
+[Memory](../agent/src/videomind/memory/manager.py) 使用 PostgreSQL 保存对话。通过配置文件或 `--session` 命名的会话按媒体和会话名持久化。未设置会话名时使用 PostgreSQL 临时表，关闭后清理。深度模式还会记录任务进度，使用相同会话、问题、历史和配置重试时可恢复已完成的子任务。
 
 | 交互命令 | 作用 |
 | --- | --- |
@@ -407,18 +409,18 @@ uv run main.py examples/demo.srt --session practice --context-tokens 16000 --tra
 
 ## 源码阅读路线
 
-建议从 [main.py](../main.py) 进入 [cli.py](../agent/src/videomind/cli.py)，先看 `main()` 如何准备视频，再看 `chat()` 如何接收连续提问，最后进入 [agent.py](../agent/src/videomind/agent.py) 的 `ask()` 和 `execute()`。
+建议从 [main.py](../main.py) 进入 [cli.py](../agent/src/videomind/cli.py)，先看 [service.py](../agent/src/videomind/service.py) 如何准备视频，再看 `chat()` 如何接收连续提问，最后进入 [agent.py](../agent/src/videomind/core/agent.py) 的 `ask()` 和 `execute()`。
 
 | 关注点 | 源码位置 |
 | --- | --- |
-| 在线链接、平台字幕、媒体片段 | [online.py](../agent/src/videomind/online.py) |
-| 本地转写、场景扫描、字幕解析与截图 | [prepare.py](../agent/src/videomind/prepare.py) · [media.py](../agent/src/videomind/media.py) |
-| 取音频片段、断点缓存、后台处理与索引快照 | [segments.py](../agent/src/videomind/segments.py) · [timeline.py](../agent/src/videomind/timeline.py) |
-| 检索排序、向量编码和索引缓存 | [retrieval.py](../agent/src/videomind/retrieval.py) · [embedding.py](../agent/src/videomind/embedding.py) |
-| 任务规划、答案审查、用量统计 | [review.py](../agent/src/videomind/review.py) · [evidence.py](../agent/src/videomind/evidence.py) · [runtime.py](../agent/src/videomind/runtime.py) |
-| 学习记录、会话历史、断点与上下文预算 | [learning.py](../agent/src/videomind/learning.py) · [memory.py](../agent/src/videomind/memory.py) · [context.py](../agent/src/videomind/context.py) |
-| 自动分章、章节摘要缓存与恢复 | [chapters.py](../agent/src/videomind/chapters.py) |
-| 全片概括和教学演示 | [overview.py](../agent/src/videomind/overview.py) · [demo.py](../agent/src/videomind/demo.py) · [HTML、CSS 和 JavaScript 模板](../agent/src/videomind/templates/) |
+| 在线链接、平台字幕、媒体片段 | [online.py](../agent/src/videomind/video/online.py) |
+| 本地转写、场景扫描、字幕解析与截图 | [prepare.py](../agent/src/videomind/video/prepare.py) · [media.py](../agent/src/videomind/video/media.py) |
+| 取音频片段、断点缓存、后台处理与索引快照 | [segments.py](../agent/src/videomind/video/segments.py) · [timeline.py](../agent/src/videomind/video/timeline.py) |
+| 检索排序、向量编码和索引缓存 | [retrieval.py](../agent/src/videomind/rag/retrieval.py) · [embedding.py](../agent/src/videomind/rag/embedding.py) |
+| 任务规划、答案审查、用量统计 | [planner.py](../agent/src/videomind/core/planner.py) · [reviewer.py](../agent/src/videomind/core/reviewer.py) · [evidence.py](../agent/src/videomind/core/evidence.py) · [runtime.py](../agent/src/videomind/core/runtime.py) |
+| 学习记录、会话历史、断点与上下文预算 | [learning.py](../agent/src/videomind/memory/learning.py) · [memory.py](../agent/src/videomind/memory/manager.py) · [context.py](../agent/src/videomind/core/context.py) |
+| 自动分章、章节摘要缓存与恢复 | [chapters.py](../agent/src/videomind/video/chapters.py) |
+| 全片概括和教学演示 | [overview.py](../agent/src/videomind/generation/overview.py) · [demo.py](../agent/src/videomind/generation/demo.py) · [HTML、CSS 和 JavaScript 模板](../agent/src/videomind/generation/templates/) |
 | 检索评测和自动化测试 | [evaluate.py](../agent/src/videomind/evaluate.py) · [测试目录](../agent/tests/) |
 
 ## 常见问题

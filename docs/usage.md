@@ -154,7 +154,7 @@ uv run main.py examples/demo.srt --session redis --ask "/history"
 | /clear | 清除本会话的问答、摘录、学习状态、记忆向量和断点，保留共享偏好、章节缓存及导出的 HTML |
 | /exit | 退出交互 |
 
-[memory.py](../agent/src/videomind/memory.py) 使用已配置的 PostgreSQL 保存命名会话，明文存储问答和备注，不存工具消息或图片。会话按名称、源文件绝对路径、大小、修改时间和解析后的字幕内容隔离。移动或更新文件会切换到新的记录范围。旧记录仍在原数据库中。
+[memory.py](../agent/src/videomind/memory/manager.py) 使用已配置的 PostgreSQL 保存命名会话，明文存储问答和备注，不存工具消息或图片。会话按名称、源文件绝对路径、大小、修改时间和解析后的字幕内容隔离。移动或更新文件会切换到新的记录范围。旧记录仍在原数据库中。
 
 自动学习记录只读取用户的明确声明。可尝试“以后请用 Python 举例”“以后回答简洁一点”“我还没理解缓存穿透”“我已经掌握了缓存穿透”。最多记录最近 20 个自述知识点，同一知识点更新后会替换旧状态。优先级依次为本轮要求、手动备注、自动偏好和跨视频偏好。跨视频偏好需要显式设置，仅按命名会话的名称匹配。自动记录、历史和学习进度继续按视频隔离。
 
@@ -180,12 +180,12 @@ uv run main.py examples/demo.mp4 --vision --strategy deep --trace --ask "分别�
 
 | --strategy | 行为 |
 |---|---|
-| auto（默认） | 根据“分别”“比较”“总结”等词或多问号选择深度模式，其余走快速模式。路由规则见 review.py 的 needs_plan。 |
+| auto（默认） | 根据“分别”“比较”“总结”等词或多问号选择深度模式，其余走快速模式。路由规则见 core/planner.py 的 needs_plan。 |
 | fast | 沿用工具循环和引用校验，每问最多 6 次模型请求。 |
 | deep | 同一个模型分阶段规划、执行和审查，适合多项问题或需要核查的回答。 |
 
-1. [规划器](../agent/src/videomind/review.py) 将问题拆成 1 到 3 项，分别提供检索词和是否需要画面的标记。计划无法解析时用原问题作为单项任务。
-2. [执行器](../agent/src/videomind/agent.py) 为每项单独检索，按需调用工具。快速和深度模式都会核对引用编号、字幕原文和中文时长单位（毫秒、秒、分钟、小时），允许等价换算。多个不同时长要拆成独立的 claims，每个字幕结论的 subject 必须在回答和对应时长的原文中出现。明确询问画面时需开启 --vision 并引用本轮截图。图片中的数字依赖视觉模型判断。
+1. [规划器](../agent/src/videomind/core/planner.py) 将问题拆成 1 到 3 项，分别提供检索词和是否需要画面的标记。计划无法解析时用原问题作为单项任务。
+2. [执行器](../agent/src/videomind/core/agent.py) 为每项单独检索，按需调用工具。快速和深度模式都会核对引用编号、字幕原文和中文时长单位（毫秒、秒、分钟、小时），允许等价换算。多个不同时长要拆成独立的 claims，每个字幕结论的 subject 必须在回答和对应时长的原文中出现。明确询问画面时需开启 --vision 并引用本轮截图。图片中的数字依赖视觉模型判断。
 3. 审查时模型在独立上下文中读取子问题、草稿和引用的字幕或截图。若有问题，程序使用审查建议的关键词补查一次。格式或引文出错时按子问题补查。再次失败则标记无法确认，保留其他已通过的答案。--trace 显示计划、工具调用、审查反馈和补查词。
 
 深度模式每问最多 1 次规划，每项最多 5 轮执行及相关审查，模型请求总数由 --max-calls 限制，默认 22 次。概括分批处理和演示编排的内部请求也消耗该额度。各项共用 8 次模型发起的工具调用和 4 次抽帧额度。自动预检索和补查为本地操作。审查时会再次发送引用的截图，可能增加费用。审查仍可能误判，计划也可能遗漏问题。全片总结应由 summarize_video 遍历字幕完成。
@@ -201,7 +201,7 @@ uv run main.py examples/demo.srt --search "空值缓存多久" --retrieval keywo
 uv run main.py examples/demo.srt --search "空值缓存多久" --retrieval hybrid --trace
 ```
 
-详见 [retrieval.py](../agent/src/videomind/retrieval.py)。BM25 在检索时统一简繁和英文大小写，对部分英语词形做低权重匹配。跨两条字幕的中文双字词在同一语段内可共同命中。模型看到的引文仍保留原字形和原时间戳。
+详见 [retrieval.py](../agent/src/videomind/rag/retrieval.py)。BM25 在检索时统一简繁和英文大小写，对部分英语词形做低权重匹配。跨两条字幕的中文双字词在同一语段内可共同命中。模型看到的引文仍保留原字形和原时间戳。
 
 长字幕优先按句末或空格切分，单块最长 240 字符、重叠 32 字符。相邻窗口不跨章。连续字幕还会按停顿、转场和句末组合成父语段，通常不超过 7 条、40 秒、480 字符，单条超长字幕独立处理。两路候选各取前 20 名，用 RRF 融合，再依据向量相似度、关键词覆盖、连续短语等信号重排序。相同文本优先只选一处。默认保留前 5 条，再按距离补充同一父语段的原文，总数最多 12 条。工具回包仍受字符和 token 预算限制。
 
@@ -214,7 +214,7 @@ uv run main.py examples/demo.srt --search "空值" --within-chapter 1 --with-con
 
 在交互模式下，先用 `/chapter 2` 查看第二章，再问“这一章为什么要这样做”。若启用了历史上下文，Agent 可以利用会话中的章号和先前问题定位。检索词、候选排名和语段补充可通过 `--trace` 检查。参见 [v12 检索报告](reports/rag-v12.md)。
 
-[embedding.py](../agent/src/videomind/embedding.py) 按分块文本和模型版本缓存向量到 .videomind/index/。连续提问复用同一份内存索引。改动字幕文字会重新编码，仅调整时间且分块内容不变时可复用向量。--refresh 可强制重建。使用 NumPy 全量计算相似度，适合单个视频。
+[embedding.py](../agent/src/videomind/rag/embedding.py) 按分块文本和模型版本缓存向量到 PostgreSQL 的 subtitle_vectors 表。连续提问复用同一份内存索引。改动字幕文字会重新编码，仅调整时间且分块内容不变时可复用向量。--refresh 可强制重建。使用 NumPy 全量计算相似度，适合单个视频。
 
 超过 1000 字符的字幕按命中词或向量块截取连续原文，沿用原字幕时间范围。同一轮看到同一段的不同摘录时，后续编号追加 -2、-3 等后缀。引用只对已展示的摘录生效。为防止复用旧校验逻辑下生成的答案，本次修复前未完成的深度问答需要重新开始，已保存的聊天记录不受影响。
 
@@ -237,6 +237,6 @@ uv run main.py "D:\课程\Redis.mp4" --vision --trace
 
 ## 读代码
 
-从 main.py 进入 agent.py 的 ask。模型选择 search_video 搜索、get_transcript 读取附近原文或 get_frames 查看指定秒数。media.py 负责字幕与 FFmpeg。程序检查引用编号和字幕引文，并从本地补入时间。画面时间为请求的采样位置。引用匹配无法证明回答推理正确。
+从 main.py 进入 CLI，再由 service.py 调用 core/agent.py 的 ask。模型选择 search_video 搜索、get_transcript 读取附近原文或 get_frames 查看指定秒数。media.py 负责字幕与 FFmpeg。程序检查引用编号和字幕引文，并从本地补入时间。画面时间为请求的采样位置。引用匹配无法证明回答推理正确。
 
 运行 uv run --locked python -m unittest discover -s agent/tests -t agent -v 检查检索、时间边界、无效引用、工具循环和逐项纠错。测试使用模拟聊天回复和真实 FFmpeg，已安装本地 BGE 时也会测试语义检索。

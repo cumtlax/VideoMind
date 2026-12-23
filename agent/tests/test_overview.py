@@ -2,11 +2,11 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from videomind.agent import ask
-from videomind.media import Cue
-from videomind.overview import batches, summarize
-from videomind.retrieval import Retriever
-from videomind.runtime import MeteredModel, Usage
+from videomind.core.agent import ask
+from videomind.video.media import Cue
+from videomind.generation.overview import batches, summarize
+from videomind.rag.retrieval import Retriever
+from videomind.core.runtime import MeteredModel, Usage
 from tests.test_review import CUES, GOOD, scripted
 from langchain_core.messages import AIMessage
 

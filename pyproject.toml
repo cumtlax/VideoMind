@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "videomind-agent"
-version = "0.17.0"
+version = "0.18.0"
 description = "VideoMind video question answering core"
 requires-python = ">=3.12"
 dependencies = [
@@ -32,7 +32,7 @@ where = ["agent/src"]
 include = ["videomind*"]
 
 [tool.setuptools.package-data]
-videomind = ["templates/*.html", "templates/*.js", "templates/*.css"]
+"videomind.generation" = ["templates/*.html", "templates/*.js", "templates/*.css"]
 
 [tool.uv]
 python-preference = "only-managed"

@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import numpy as np
 
-from videomind.cli import configure_memory
+from videomind.config import configure_memory
 from videomind.memory import Memory
 
 
