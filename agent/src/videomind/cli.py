@@ -7,6 +7,7 @@ from time import perf_counter
 
 from openai import APIError
 
+from videomind.commands import expand_shortcut
 from videomind.config import SessionOptions, configure_memory
 from videomind.core.context import DEFAULT_LIMIT
 from videomind.core.runtime import Usage
@@ -115,6 +116,7 @@ def build_parser():
 def main(*, local_pg=None):
     parser = build_parser()
     args = parser.parse_args()
+    args.ask = expand_shortcut(args.ask)
     if args.region and (args.frame is not None or args.within_chapter or args.chapter is not None or args.chapters
                         or chapter_command(args.ask)):
         parser.error("--range 不能与单帧或全片章节编号同时使用")
@@ -251,9 +253,12 @@ def ready(args, video, timeline, subtitle, region, guided, started):
 
 def chat(args, session):
     timeline, memory = session.timeline, session.memory
+    if args.ask is None:
+        from videomind.terminal import question_reader
+        read = question_reader()
     while True:
         view, region = session.view, session.region
-        question = (args.ask if args.ask is not None else input("提问（/help 帮助，/exit 退出）> ")).strip()
+        question = (args.ask if args.ask is not None else expand_shortcut(read())).strip()
         if not question or question == "/exit":
             return
         if question == "/progress":

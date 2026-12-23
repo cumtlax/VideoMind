@@ -2,6 +2,7 @@
 import re
 from pathlib import Path
 
+from videomind.commands import help_text
 from videomind.memory.learning import progress_text
 
 
@@ -71,7 +72,4 @@ def command(memory, line, *, encoder=None):
         if op == "/clear":
             return "已清除本会话的问答、学习状态、断点和备注"
         return "已清除本视频的学习备注、自动偏好和学习进度"
-    return ("可用命令：/progress 处理进度，/range 起点 终点 指定范围，/all 处理全片，"
-            "/chapters 章节目录，/chapter N 单章摘要，/demo [主题] 生成演示，/state 学习状态，"
-            "/evidence 查看依据，/history 近期问答，/recap [关键词] 早期摘要，/turn N 查看原问答，/forget-turn N 删除单轮，"
-            "/memory /remember 内容 /forget /profile [跨视频偏好] /unprofile /clear /exit")
+    return help_text()

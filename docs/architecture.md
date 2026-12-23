@@ -1,4 +1,4 @@
-# VideoMind v19 架构
+# VideoMind v20 架构
 
 VideoMind 在一个 Python 进程中处理视频和连续问答。命令行负责接收输入和显示结果，问答服务负责一次学习会话，Agent 负责决定如何取证和交付答案。PostgreSQL 和 pgvector 保存字幕、向量与命名会话。后台线程可以在用户提问时继续转写。
 
@@ -48,6 +48,10 @@ flowchart TD
 | [storage](../agent/src/videomind/storage/) | 建表、连接池、会话事务、问答归档、字幕和向量读写 | database.py、postgres.py、memory.py、archive.py、transcripts.py、vectors.py |
 | [generation](../agent/src/videomind/generation/) | 分层概括、教学内容生成和本地 HTML 模板 | overview.py、demo.py、templates/ |
 | [utils](../agent/src/videomind/utils/) | 繁简转换、模型 JSON 解析和均匀采样 | text.py、parsing.py、sampling.py |
+
+## 终端交互
+
+[terminal.py](../agent/src/videomind/terminal.py) 在交互提问时创建一个 prompt_toolkit 会话。命令菜单和纯文本帮助共用 [commands.py](../agent/src/videomind/commands.py) 的命令名称、参数和说明。选项移动只改变高亮，Tab 或 Enter 才替换输入。CLI 继续负责命令分发，`/summary` 作为自然语言概括请求进入 Agent。管道输入和单次问答不依赖菜单。
 
 ## 工具与交付
 
