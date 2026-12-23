@@ -5,7 +5,15 @@ from hashlib import sha256
 
 from videomind.memory.commands import command
 from videomind.memory.history import build_history
-from videomind.memory.learning import digest, progress_text, signals
+from videomind.memory.learning import (
+    detail,
+    digest,
+    progress_text,
+    semantic_style,
+    signals,
+    usable,
+)
+from videomind.memory.policy import correction, priority
 from videomind.memory.recall import recall
 from videomind.storage.archive import Archive
 from videomind.storage.memory import MemoryStore
@@ -34,7 +42,7 @@ class Memory:
         self.scope = (media_id or media_key(source, cues), (session or "").strip())
         self.db = MemoryStore(self.scope)
         try:
-            self.archive = Archive(self.db, self.scope, digest)
+            self.archive = Archive(self.db, self.scope, digest, usable, detail)
             with self.db:
                 self.archive.sync()
         except BaseException:
@@ -50,12 +58,35 @@ class Memory:
     def store(self, job, state):
         self.db.store(job, state)
 
-    def save(self, question, answer, job=None):
+    def correction_target(self, question):
+        number = correction(question)
+        if number is None:
+            return None
+        row = self.db.active_turn(number or None)
+        if row and row[1] and row[2] != "已更新学习记录":
+            return row
+        return None
+
+    def save(self, question, answer, job=None, *, declaration=None, expected_target=None):
+        info = declaration or signals(question)
         with self.db:
-            self.db.insert_turn(question, answer, job)
-            changes = signals(question).update(self.study())
+            target = self.correction_target(question)
+            if expected_target is not None and (target[0] if target else 0) != expected_target:
+                raise ValueError("纠错期间会话发生变化，请用“更正 #轮次编号 说明”指定原回答。")
+            # 原文供 /turn 审计。后续检索仅使用被纠正的主题和新答复，不把用户声明当作证据。
+            topic = "" if declaration else None
+            if target:
+                topic = "用户质疑过的主题（需重新取证）：" + target[1].removeprefix(
+                    "用户质疑过的主题（需重新取证）："
+                )
+            turn = self.db.insert_turn(question, answer, job, importance=priority(question), topic=topic)
+            if target:
+                self.db.dispute(target[0], turn)
+            changes = info.update(self.study())
             self.db.update_study(self.updates | changes)
             self.archive.sync()
+        if target and not self.answer_evidence:
+            self.last_evidence = ""
         self.updates.clear()
 
     def forget(self, *, clear=False):
@@ -89,15 +120,17 @@ class Memory:
     def context(self, question, budget=3000, encoder=None, *, token_budget=None):
         return build_history(self, question, budget, encoder, token_budget=token_budget)
 
-    def record_declaration(self, question):
+    def record_declaration(self, question, *, encoder=None):
         """纯学习声明在本地确认。包含问题的输入仍走 Agent 问答。"""
         info = signals(question)
-        if info.question or not (info.preferences or info.progress):
+        if info.question:
+            info = semantic_style(question, encoder)
+        if not info or not (info.preferences or info.progress or info.revoke):
             return None
         if any(item["status"] == "待复习" for item in info.progress.values()):
             # “我还不懂双指针”也在请求讲解，继续走问答。
             return None
-        self.save(question, "已更新学习记录")
+        self.save(question, "已更新学习记录", declaration=info)
         return "已更新学习记录。\n" + self.learning()
 
     def learning(self):
@@ -114,9 +147,9 @@ class Memory:
         return "\n".join(lines) or "暂无学习备注"
 
     def recall(self, query, encoder, limit=3):
-        if query and encoder is not None:
+        if encoder is not None and query:
             try:
                 return recall(self.archive, query, encoder, limit)
             except (RuntimeError, OSError, ValueError) as exc:
                 print(f"长期记忆向量召回不可用（{type(exc).__name__}），保留关键词匹配。", file=sys.stderr)
-        return self.archive.find(query, limit=limit)
+        return recall(self.archive, query, None, limit)

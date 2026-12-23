@@ -144,7 +144,7 @@ class Session:
         args, memory, context = self.options, self.memory, self.context
         usage = usage or Usage(args.max_calls)
         chapter_request = chapter_command(question)
-        if not chapter_request and (declaration := memory.record_declaration(question)):
+        if not chapter_request and (declaration := memory.record_declaration(question, encoder=self.view.index.encoder if self.view.index else None)):
             return Response(declaration)
         requested = question_range(question) if not question.startswith("/") else None
         if requested and requested != self.region and not args.fixed_range:
@@ -172,6 +172,7 @@ class Session:
             if args.history_tokens is None
             else min(context.available, args.history_tokens)
         )
+        target = memory.correction_target(question)
         history = memory.context(question, args.history_chars, index.encoder, token_budget=history_limit)
         if args.trace:
             print(
@@ -208,5 +209,5 @@ class Session:
         )
         if view.coverage:
             answer = f"【{view.coverage}，未覆盖全片】\n{answer}"
-        memory.save(question, answer, job)
+        memory.save(question, answer, job, expected_target=target[0] if target else 0)
         return Response(answer, memory.answer_evidence or None)

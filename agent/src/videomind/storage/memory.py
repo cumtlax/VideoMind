@@ -20,13 +20,48 @@ class MemoryStore(Postgres):
                 (*self.scope, job, json.dumps(state, ensure_ascii=False)),
             )
 
-    def insert_turn(self, question, answer, job):
+    def insert_turn(self, question, answer, job, *, importance=1, topic=None):
         if job:
             self.execute("DELETE FROM pending WHERE media=%s AND session=%s AND job=%s", (*self.scope, job))
+        return self.execute(
+            """INSERT INTO turns(media,session,question,answer,importance,topic)
+               VALUES(%s,%s,%s,%s,%s,%s) RETURNING id""",
+            (*self.scope, question, answer, importance, topic),
+        ).fetchone()[0]
+
+    def active_turn(self, number=None):
+        return self.execute(
+            """SELECT id,coalesce(topic,question),answer FROM turns
+               WHERE media=%s AND session=%s AND disputed_by IS NULL AND coalesce(topic,question) != ''
+               AND (%s::bigint IS NULL OR id=%s) ORDER BY id DESC LIMIT 1""",
+            (*self.scope, number, number),
+        ).fetchone()
+
+    def dispute(self, number, replacement):
+        # 保留可审计原文，但同步撤下其派生索引。撤回纠错也不自动恢复旧结论。
+        args = (*self.scope, number)
         self.execute(
-            "INSERT INTO turns(media,session,question,answer) VALUES(%s,%s,%s,%s)",
-            (*self.scope, question, answer),
+            "UPDATE turns SET disputed_by=%s WHERE media=%s AND session=%s AND id=%s", (replacement, *args)
         )
+        self.drop_index(number)
+        self.execute("DELETE FROM pending WHERE media=%s AND session=%s", self.scope)
+        self.execute("DELETE FROM study WHERE media=%s AND session=%s AND field='summary'", self.scope)
+
+    def drop_index(self, number):
+        args = (*self.scope, number)
+        self.execute("DELETE FROM extract_terms WHERE media=%s AND session=%s AND turn=%s", args)
+        self.execute("DELETE FROM extracts WHERE media=%s AND session=%s AND turn=%s", args)
+
+    def rank_metadata(self, numbers):
+        if not numbers:
+            return {}
+        rows = self.execute(
+            """
+            SELECT id,importance,coalesce(extract(epoch from now()-created_at)/86400,0)
+            FROM turns WHERE media=%s AND session=%s AND disputed_by IS NULL AND id=ANY(%s)""",
+            (*self.scope, numbers),
+        )
+        return {i: (priority, max(0, float(days))) for i, priority, days in rows}
 
     def update_study(self, changes):
         self.executemany(
@@ -57,21 +92,21 @@ class MemoryStore(Postgres):
 
     def recent(self):
         return self.execute(
-            """SELECT id,question,answer FROM turns WHERE media=%s AND session=%s
+            """SELECT id,coalesce(topic,question),answer FROM turns WHERE media=%s AND session=%s AND disputed_by IS NULL
                              ORDER BY id DESC LIMIT 102""",
             self.scope,
         ).fetchall()
 
     def turn(self, number):
         return self.execute(
-            "SELECT question,answer FROM turns WHERE media=%s AND session=%s AND id=%s", (*self.scope, number)
+            "SELECT question,answer,disputed_by FROM turns WHERE media=%s AND session=%s AND id=%s",
+            (*self.scope, number),
         ).fetchone()
 
     def delete_turn(self, number):
         args = (*self.scope, number)
         with self:
-            self.execute("DELETE FROM extract_terms WHERE media=%s AND session=%s AND turn=%s", args)
-            self.execute("DELETE FROM extracts WHERE media=%s AND session=%s AND turn=%s", args)
+            self.drop_index(number)
             return self.execute("DELETE FROM turns WHERE media=%s AND session=%s AND id=%s", args).rowcount
 
     def set_profile(self, value):

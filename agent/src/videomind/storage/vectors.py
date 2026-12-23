@@ -38,8 +38,8 @@ def missing_batches(db, model):
     # 按轮次向前翻页，避免每批从最新记录重新扫描。
     while rows := db.execute(
         """
-        SELECT e.turn,e.question,e.answer FROM extracts e
-        WHERE e.media=%s AND e.session=%s AND e.question!='' AND e.turn<=%s
+        SELECT e.turn,e.question,e.answer,t.answer FROM extracts e JOIN turns t ON t.id=e.turn
+        WHERE t.disputed_by IS NULL AND e.media=%s AND e.session=%s AND e.question!='' AND e.turn<=%s
           AND NOT EXISTS (SELECT 1 FROM memory_vectors v WHERE v.turn=e.turn AND v.model=%s)
         ORDER BY e.turn DESC LIMIT 32""",
         (*db.scope, latest, model),
@@ -48,23 +48,40 @@ def missing_batches(db, model):
         yield rows
 
 
-def remember_batch(db, model, rows, matrix):
+def remember_batch(db, model, rows, matrix, extra):
     with db:
         db.executemany(
             """
             INSERT INTO memory_vectors(turn,model,embedding)
             SELECT turn,%s,%s FROM extracts WHERE turn=%s AND media=%s AND session=%s
             ON CONFLICT DO NOTHING""",
-            [(model, vector, turn, *db.scope) for (turn, _, _), vector in zip(rows, matrix, strict=True)],
+            [(model, vector, turn, *db.scope) for (turn, *_), vector in zip(rows, matrix, strict=True)],
         )
+
+        if extra:
+            db.executemany(
+                """
+                INSERT INTO memory_passages(turn,model,ordinal,body,embedding)
+                SELECT turn,%s,%s,%s,%s FROM extracts WHERE turn=%s AND media=%s AND session=%s
+                ON CONFLICT DO NOTHING""",
+                [(model, n, text, vector, turn, *db.scope) for turn, n, text, vector in extra],
+            )
 
 
 def nearest(db, model, vector):
     return db.execute(
         """
-        SELECT e.turn,e.question,e.answer, v.embedding <=> %s AS distance
-        FROM extracts e JOIN memory_vectors v ON v.turn=e.turn
-        WHERE e.media=%s AND e.session=%s AND v.model=%s
-        ORDER BY distance, e.turn DESC LIMIT 20""",
-        (vector, *db.scope, model),
+        WITH scores AS (
+          SELECT e.turn,e.question,e.answer, v.embedding <=> %s AS distance
+          FROM extracts e JOIN memory_vectors v ON v.turn=e.turn
+          WHERE e.media=%s AND e.session=%s AND v.model=%s
+          UNION ALL
+          SELECT e.turn,e.question,v.body, v.embedding <=> %s AS distance
+          FROM extracts e JOIN memory_passages v ON v.turn=e.turn
+          WHERE e.media=%s AND e.session=%s AND v.model=%s
+        ), best AS (
+          SELECT DISTINCT ON (turn) * FROM scores ORDER BY turn,distance
+        )
+        SELECT * FROM best ORDER BY distance,turn DESC LIMIT 20""",
+        (vector, *db.scope, model, vector, *db.scope, model),
     ).fetchall()

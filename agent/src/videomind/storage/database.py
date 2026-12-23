@@ -18,6 +18,11 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS turns (
     id BIGSERIAL PRIMARY KEY, media TEXT, session TEXT, question TEXT, answer TEXT
 );
+ALTER TABLE turns ADD COLUMN IF NOT EXISTS disputed_by BIGINT;
+ALTER TABLE turns ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ;
+ALTER TABLE turns ALTER COLUMN created_at SET DEFAULT now();
+ALTER TABLE turns ADD COLUMN IF NOT EXISTS importance SMALLINT NOT NULL DEFAULT 1;
+ALTER TABLE turns ADD COLUMN IF NOT EXISTS topic TEXT;
 CREATE INDEX IF NOT EXISTS by_session ON turns(media, session, id);
 CREATE TABLE IF NOT EXISTS notes (
     media TEXT, session TEXT, note TEXT, PRIMARY KEY(media, session)
@@ -36,6 +41,7 @@ CREATE TABLE IF NOT EXISTS study (
 CREATE TABLE IF NOT EXISTS extracts (
     turn BIGINT PRIMARY KEY, media TEXT, session TEXT, question TEXT, answer TEXT
 );
+ALTER TABLE extracts ADD COLUMN IF NOT EXISTS full_index BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE INDEX IF NOT EXISTS extract_scope ON extracts(media,session,turn);
 CREATE TABLE IF NOT EXISTS extract_terms (
     media TEXT, session TEXT, term TEXT, turn BIGINT,
@@ -45,6 +51,12 @@ CREATE TABLE IF NOT EXISTS memory_vectors (
     turn BIGINT REFERENCES extracts(turn) ON DELETE CASCADE,
     model TEXT NOT NULL, embedding public.vector NOT NULL,
     PRIMARY KEY(turn, model)
+);
+CREATE TABLE IF NOT EXISTS memory_passages (
+    turn BIGINT REFERENCES extracts(turn) ON DELETE CASCADE,
+    model TEXT NOT NULL, ordinal INTEGER NOT NULL,
+    body TEXT NOT NULL, embedding public.vector NOT NULL,
+    PRIMARY KEY(turn,model,ordinal)
 );
 CREATE TABLE IF NOT EXISTS videos (
     media TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL,

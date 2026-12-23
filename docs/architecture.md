@@ -1,4 +1,4 @@
-# VideoMind v18 架构
+# VideoMind v19 架构
 
 VideoMind 在一个 Python 进程中处理视频和连续问答。命令行负责接收输入和显示结果，问答服务负责一次学习会话，Agent 负责决定如何取证和交付答案。PostgreSQL 和 pgvector 保存字幕、向量与命名会话。后台线程可以在用户提问时继续转写。
 
@@ -44,7 +44,7 @@ flowchart TD
 | [tools](../agent/src/videomind/tools/) | 定义 LangChain 工具、按请求注册、去重、处理工具错误 | registry.py、state.py 和五个工具模块 |
 | [video](../agent/src/videomind/video/) | 在线解析、字幕选择、音视频处理、转写、快照和章节 | online.py、captions.py、prepare.py、transcription.py、segments.py、timeline.py、boundaries.py、chapters.py |
 | [rag](../agent/src/videomind/rag/) | 分块、分词、查询改写、BM25 与向量召回、融合排序 | chunking.py、tokenization.py、rewrite.py、embedding.py、retrieval.py、rerank.py |
-| [memory](../agent/src/videomind/memory/) | 学习记录、记忆召回、历史组装和显式记忆命令 | manager.py、learning.py、recall.py、history.py、commands.py |
+| [memory](../agent/src/videomind/memory/) | 学习记录、记忆召回、历史组装和显式记忆命令 | manager.py、learning.py、policy.py、recall.py、history.py、commands.py |
 | [storage](../agent/src/videomind/storage/) | 建表、连接池、会话事务、问答归档、字幕和向量读写 | database.py、postgres.py、memory.py、archive.py、transcripts.py、vectors.py |
 | [generation](../agent/src/videomind/generation/) | 分层概括、教学内容生成和本地 HTML 模板 | overview.py、demo.py、templates/ |
 | [utils](../agent/src/videomind/utils/) | 繁简转换、模型 JSON 解析和均匀采样 | text.py、parsing.py、sampling.py |
@@ -69,7 +69,17 @@ flowchart TD
 - 字幕元数据按媒体标识存入 videos、transcript_parts、subtitles。静音段有完成记录。文本向量按模型版本和内容哈希复用，pgvector 负责持久化，单视频检索用 NumPy 计算相似度。
 - 命名会话按视频和会话名隔离。显式设置的 profile 可跨同名会话共享。未命名会话使用临时表，连接归还前清理。历史向量通过 pgvector 余弦距离检索，与关键词结果按 RRF 融合。
 - [memory/history.py](../agent/src/videomind/memory/history.py) 选择历史内容，[core/context.py](../agent/src/videomind/core/context.py) 管理完整模型请求的 token 预算，保留工具调用和结果的配对关系。
-- 模型文件、媒体缓存和章节缓存保存在 `.videomind/`，导出截图放在 `.frames/`，演示页面放在 `outputs/demos/`。v18 沿用原有数据库结构和缓存标识。
+- 模型文件、媒体缓存和章节缓存保存在 `.videomind/`，导出截图放在 `.frames/`，演示页面放在 `outputs/demos/`。v19 保留原表和原始轮次，首次连接需要表结构变更权限。
+
+## 长期记忆的写入与召回
+
+1. **写入。** [manager.py](../agent/src/videomind/memory/manager.py) 在同一事务中保存原始问答、更新偏好和学习状态、标记被质疑的旧轮次、同步归档。若同一会话在纠错期间又出现其他回答，会拒绝将纠错错误地应用于新回答。
+2. **索引。** 离开最近两轮的有效回答同时保留短摘录和清洗后正文的关键词索引。命中时从原文提取相关句。长回答按 240 字窗口、200 字步长增量生成片段向量，按轮次取最佳命中。相同模型再次访问可复用向量。
+3. **排序。** [policy.py](../agent/src/videomind/memory/policy.py) 区分序号、追问、纠错、学习进度、复习与一般问答。在 RRF 候选集内综合词项覆盖、短语、排名、重要性和时间衰减。无查询的近期回顾会略过 90 天前的普通项，明确检索仍可找回。相同问题只选一个候选，原始问答保留。
+4. **上下文。** 近期候选中最多向前检查六个有效回答，尝试匹配“第二种”等显式序号和数字列表。字符、token 两个预算同时约束入选内容。模型仍必须检索本轮视频证据，不能直接引用旧答案。
+5. **升级。** 首次连接补齐 turns 的时间、优先级、主题及纠错关联，增加 extracts 的索引版本标记和 memory_passages 表。旧轮次缺少时间戳时不施加时间惩罚。首次打开旧会话自动补建原文索引，首次语义查询重新生成相应向量，长会话首次处理可能较慢。无须删除数据库或导入旧文件。
+
+详见 [v19 对照评测](reports/memory-v19.md)。
 
 ## 开发与验证
 

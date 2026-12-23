@@ -16,10 +16,11 @@ class Postgres:
                     with self.conn.transaction():
                         self.conn.execute("SET search_path TO pg_temp, public")
                         for table in ("turns", "notes", "pending", "study", "extracts",
-                                      "extract_terms", "memory_vectors"):
+                                      "extract_terms", "memory_vectors", "memory_passages"):
                             self.conn.execute(f"CREATE TEMP TABLE {table} (LIKE videomind.{table} INCLUDING ALL)")
-                        self.conn.execute("ALTER TABLE memory_vectors ADD FOREIGN KEY(turn) "
-                                          "REFERENCES extracts(turn) ON DELETE CASCADE")
+                        for table in ("memory_vectors", "memory_passages"):
+                            self.conn.execute(f"ALTER TABLE {table} ADD FOREIGN KEY(turn) "
+                                              "REFERENCES extracts(turn) ON DELETE CASCADE")
                 except BaseException:
                     self.close()
                     raise

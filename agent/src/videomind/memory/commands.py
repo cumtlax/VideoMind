@@ -26,7 +26,10 @@ def command(memory, line, *, encoder=None):
         if not re.fullmatch(r"[0-9]{1,18}", value):
             return "用法：/turn 轮次编号"
         row = memory.db.turn(int(value))
-        return f"问：{row[0]}\n答：{row[1]}" if row else "当前会话中没有这条记录"
+        if not row:
+            return "当前会话中没有这条记录"
+        status = f"此回答已在 #{row[2]} 被质疑，已退出自动召回。\n" if row[2] else ""
+        return status + f"问：{row[0]}\n答：{row[1]}"
     if op in ("/profile", "/unprofile"):
         if not memory.scope[1]:
             return "请用 --session 指定会话名，相同会话名可共用跨视频偏好。"
