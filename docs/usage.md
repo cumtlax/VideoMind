@@ -1,5 +1,7 @@
 # VideoMind 使用与实现说明
 
+> 本文保留旧版本用法。v24 启动、命令及配置见[项目首页](../README.md)，旧 CLI 仅供兼容测试。
+
 ## 交互演示
 
 在提问处输入“动态演示这个算法”或 `/demo`，模型会根据对话和视频字幕选择演示主题，无需开启 `--vision`。视频涉及多个算法时，可以直接指定 `/demo 三数之和`。也可以输入 `/demo 缓存穿透的处理过程` 生成交互课。“视频里有没有动态演示”这类问题仍会进入视频问答。
@@ -14,11 +16,11 @@
 
 ## 命令行问答
 
-运行 `uv run main.py` 后直接对话，例如“帮我分析 examples/demo.mp4”。输入 `/videos` 查看清单、`/switch 1` 切换、`/resume` 从断点继续、`/chat 问题` 独立闲聊。具体示例见[使用指南](guide.md#快速启动)。
+运行 `uv run main.py` 后直接对话，例如“帮我分析 agent/tests/fixtures/demo.mp4”。输入 `/videos` 查看清单、`/switch 1` 切换、`/resume` 从断点继续、`/chat 问题` 独立闲聊。具体示例见[使用指南](guide.md#快速启动)。
 
 全片概述的正文最多 250 字符，最多 3 个时间点。用 OpenCC 将中文概述的输入和正文统一为简体。核验依据仍来自原始字幕，可能包含繁体或识别错误。简繁转换不纠正听写错误。普通问答默认用简体中文作答，引用字幕和回看链接按需展示。
 
-交互时，/evidence 查看最近一次回答、概括或章节的引用，/clear 或退出后清空该视图。引用详情只在本进程内保留，命名会话的历史保存简短摘要。单次命令可直接展开引用，例如 uv run main.py examples/demo.srt --ask "概括视频内容" --evidence。
+交互时，/evidence 查看最近一次回答、概括或章节的引用，/clear 或退出后清空该视图。引用详情只在本进程内保留，命名会话的历史保存简短摘要。单次命令可直接展开引用，例如 uv run main.py agent/tests/fixtures/demo.srt --ask "概括视频内容" --evidence。
 
 抖音精选页等包含 modal_id 的地址会转换为 https://www.douyin.com/video/视频ID，交给专用解析器。转换只解决地址识别，平台仍可能要求有效 Cookie 或返回 HTTP 429。启动时可用 --cookies 指定本地 Netscape 格式文件，例如 uv run main.py --cookies "D:\Private\douyin-cookies.txt"，随后在对话里粘贴链接。Cookie 不要提交仓库或发到聊天。短分享链接交给 yt-dlp 解析，实际可用性需要测试。
 
@@ -63,7 +65,7 @@
 | --- | --- |
 | 打开后先等待选段 | `uv run main.py --on-demand` |
 | 指定原片时间段 | `uv run main.py "D:\课程\Redis.mp4" --range 10:00 12:00` |
-| 局部离线检索 | `uv run main.py examples/demo.srt --range 3 7 --search "空值"` |
+| 局部离线检索 | `uv run main.py agent/tests/fixtures/demo.srt --range 3 7 --search "空值"` |
 | 交互中切换范围 | `/range 600 720`，也可输入“10:00 到 12:00 讲了什么” |
 | 补齐和检索全片 | `/all`，已完成的分段会复用 |
 | 预处理全片并生成本地场景预览 | `uv run main.py "D:\课程\Redis.mp4" --prepare` |
@@ -101,11 +103,11 @@ uv run main.py $videoUrl --session redis --trace
 
 ```powershell
 uv sync --locked
-uv run main.py examples/demo.mp4 --prepare --download-model
-uv run main.py examples/demo.srt --search "空值缓存"
-uv run main.py examples/demo.mp4 --frame 14
-uv run main.py examples/demo.srt --ask "空值缓存多久？" --trace
-uv run main.py examples/demo.mp4 --vision --trace
+uv run main.py agent/tests/fixtures/demo.mp4 --prepare --download-model
+uv run main.py agent/tests/fixtures/demo.srt --search "空值缓存"
+uv run main.py agent/tests/fixtures/demo.mp4 --frame 14
+uv run main.py agent/tests/fixtures/demo.srt --ask "空值缓存多久？" --trace
+uv run main.py agent/tests/fixtures/demo.mp4 --vision --trace
 ```
 
 最后一条进入连续问答，可问“画面中锁的过期时间是多少？”，输入 /exit 退出。随附的 16 秒测试视频没有音轨，配套字幕第 3 秒提到空值缓存 60 秒，第 12 秒开始画面单独展示锁的 TTL 为 30 秒。可对照 .frames 中的截图核实。
@@ -113,9 +115,9 @@ uv run main.py examples/demo.mp4 --vision --trace
 ## v6 中断恢复、并发和用量
 
 ~~~powershell
-uv run main.py examples/demo.mp4 --prepare --workers 2
-uv run main.py examples/demo.srt --session study --strategy deep --max-calls 10 --trace --ask "分别说明空值缓存时间和商品编号变化时的方案"
-uv run scripts/evaluate.py examples/demo.srt evaluation/demo.json --repeat 5
+uv run main.py agent/tests/fixtures/demo.mp4 --prepare --workers 2
+uv run main.py agent/tests/fixtures/demo.srt --session study --strategy deep --max-calls 10 --trace --ask "分别说明空值缓存时间和商品编号变化时的方案"
+uv run scripts/evaluate.py agent/tests/fixtures/demo.srt agent/tests/fixtures/demo.json --repeat 5
 ~~~
 
 **断点恢复**　深度模式在规划后、每个子任务结束后保存进度。中断时，用同一命名会话和问题重新执行即可。来源、会话、实际传入的历史、模型、网关、策略、视觉开关和检索模式需要一致。已完成的子任务复用原结果及剩余工具和图片额度，未完成的子任务从头开始。--refresh 跳过已有进度并重新规划。完整回答与断点清理在同一个 PostgreSQL 事务中提交。/clear 同时清除本会话的断点。匿名会话退出后无法恢复。深度模式断点包含子问题、检索词、已完成子答案和概括引文。重启恢复时可以用 /evidence 查看已完成概括的引用。旧版断点不参与新版恢复。
@@ -124,17 +126,17 @@ uv run scripts/evaluate.py examples/demo.srt evaluation/demo.json --repeat 5
 
 **成本**　--max-calls 限制每次提问发起的模型请求次数，默认 96，可显式设置更高的正整数，原有各阶段上限仍生效。中断后再次执行会单独计数。--trace 显示本次用量和耗时。可用 --prices 1 2 传入每百万输入、输出 token 的单价（示例数值），当全部请求都返回用量时才估算费用。计价单位与传入单价相同，不区分缓存折扣等特殊计价规则。
 
-**本地评测**　[scripts/evaluate.py](../scripts/evaluate.py) 输出 JSON，包括 Recall@5、MRR@5、负例返回空结果的比例和检索 P95。需要纯关键词时加 --mode keyword。样例与实测边界见 [评测记录](../evaluation/README.md)。
+**本地评测**　[scripts/evaluate.py](../scripts/evaluate.py) 输出 JSON，包括 Recall@5、MRR@5、负例返回空结果的比例和检索 P95。需要纯关键词时加 --mode keyword。样例与实测边界见 [评测记录](evaluation.md)。
 
 ## 会话记忆与上下文压缩
 
 未命名会话只在当前进程保留历史，`.env` 中可设置默认会话名。用 --session 给会话取名，退出后在同一个工作目录打开同一份视频和字幕即可续聊。下列命令中，两条普通问题需要聊天接口，/demo 交由 Agent 处理，/chapters 和 /chapter N 在缓存缺失时调用模型，其余管理命令在本机处理。
 
 ~~~powershell
-uv run main.py examples/demo.srt --session redis --ask "/remember 我熟悉 Java，解释时请举一个简短例子"
-uv run main.py examples/demo.srt --session redis --ask "空值缓存多久？"
-uv run main.py examples/demo.srt --session redis --trace --ask "那商品编号一直变化呢？"
-uv run main.py examples/demo.srt --session redis --ask "/history"
+uv run main.py agent/tests/fixtures/demo.srt --session redis --ask "/remember 我熟悉 Java，解释时请举一个简短例子"
+uv run main.py agent/tests/fixtures/demo.srt --session redis --ask "空值缓存多久？"
+uv run main.py agent/tests/fixtures/demo.srt --session redis --trace --ask "那商品编号一直变化呢？"
+uv run main.py agent/tests/fixtures/demo.srt --session redis --ask "/history"
 ~~~
 
 省略 --ask 可进入连续问答。通过 /help 查看命令。
@@ -175,7 +177,7 @@ uv run main.py examples/demo.srt --session redis --ask "/history"
 用演示视频检查 Agent 能否区分字幕里的空值缓存时间和屏幕里的锁过期时间。需要支持工具调用和图片输入的聊天模型。
 
 ~~~powershell
-uv run main.py examples/demo.mp4 --vision --strategy deep --trace --ask "分别说明空值缓存多久、画面中的锁多久过期，并标出依据。"
+uv run main.py agent/tests/fixtures/demo.mp4 --vision --strategy deep --trace --ask "分别说明空值缓存多久、画面中的锁多久过期，并标出依据。"
 ~~~
 
 | --strategy | 行为 |
@@ -197,8 +199,8 @@ uv run main.py examples/demo.mp4 --vision --strategy deep --trace --ask "分别�
 默认 auto 模式在模型可用时启用混合检索，未安装时自动使用 BM25。仅需关键词检索可以跳过模型下载。用下面两条命令对照同一个问题，--trace 会打印各路召回和最终排序的原始字幕编号。
 
 ```powershell
-uv run main.py examples/demo.srt --search "空值缓存多久" --retrieval keyword --trace
-uv run main.py examples/demo.srt --search "空值缓存多久" --retrieval hybrid --trace
+uv run main.py agent/tests/fixtures/demo.srt --search "空值缓存多久" --retrieval keyword --trace
+uv run main.py agent/tests/fixtures/demo.srt --search "空值缓存多久" --retrieval hybrid --trace
 ```
 
 详见 [retrieval.py](../agent/src/videomind/rag/retrieval.py)。BM25 在检索时统一简繁和英文大小写，对部分英语词形做低权重匹配。跨两条字幕的中文双字词在同一语段内可共同命中。模型看到的引文仍保留原字形和原时间戳。
@@ -208,8 +210,8 @@ uv run main.py examples/demo.srt --search "空值缓存多久" --retrieval hybri
 交互检索会在模型额度允许时补全部分追问里的指代。改写失败时沿用原词。改写后的词和原词共同参与召回。对缺少共同语段支持的英文改写，系统会限制孤立匹配。规则和相似度门槛都可能漏检。纯 `--search` 无额外聊天请求。以下命令先查看分章，再查询指定范围。
 
 ~~~powershell
-uv run main.py examples/demo.srt --prepare --retrieval keyword
-uv run main.py examples/demo.srt --search "空值" --within-chapter 1 --with-context --trace
+uv run main.py agent/tests/fixtures/demo.srt --prepare --retrieval keyword
+uv run main.py agent/tests/fixtures/demo.srt --search "空值" --within-chapter 1 --with-context --trace
 ~~~
 
 在交互模式下，先用 `/chapter 2` 查看第二章，再问“这一章为什么要这样做”。若启用了历史上下文，Agent 可以利用会话中的章号和先前问题定位。检索词、候选排名和语段补充可通过 `--trace` 检查。参见 [v12 检索报告](reports/rag-v12.md)。

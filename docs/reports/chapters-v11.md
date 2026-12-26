@@ -20,7 +20,7 @@
 在项目根目录运行下面的命令，将路径换成自己的长视频字幕。第一次使用新资料时，可将调用预算设为 2，模拟提前停止。后续命令会复用缓存。
 
 ~~~powershell
-$srt = ".videomind/bench5787/reference.srt"
+$srt = "E:/VIDEOMIND_DATA/evaluation/bench5787/reference.srt"
 .\.venv\Scripts\python.exe main.py $srt --prepare --retrieval keyword
 .\.venv\Scripts\python.exe main.py $srt --chapters --max-calls 2 --trace
 .\.venv\Scripts\python.exe main.py $srt --chapters --trace

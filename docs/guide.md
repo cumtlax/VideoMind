@@ -1,5 +1,7 @@
 # VideoMind 详细使用指南
 
+> 本文保留旧版本用法。v24 启动、命令及配置见[项目首页](../README.md)，旧 CLI 仅供兼容测试。
+
 VideoMind 是一个用 Python 和 LangChain 开发的命令行视频学习助手。输入本地视频、在线视频链接或 SRT 字幕，就可以围绕同一段内容连续提问、查看原文和时间点，或生成能在浏览器里操作的教学演示。
 
 例如，看完一节双指针算法课，可以先问“这节课的主线是什么”，再问“为什么和偏大时能排除右端点”，最后输入“用数组 [2,3,4,6,8] 演示两数之和，目标值为 9”。这三次请求分别需要理解全片、查找局部证据和生成交互页面。
@@ -19,7 +21,7 @@ uv run main.py
 
 如果仓库放在其他目录，请替换第一行路径。所有命令都从仓库根目录运行，方便复用同一份模型、索引和会话。
 
-自然语言输入（包括问候、切换视频和设置偏好）会调用聊天模型，需配置问答密钥。可用 `--trace` 查看模型选择的会话工具。启动后直接提问，例如“帮我分析 examples/demo.mp4”，或“请总结这个视频，链接是 https://www.bilibili.com/video/BV1bP411c7oJ/”。每次提供一个新来源。只粘贴路径或链接会打开视频，附上问题会立即分析。
+自然语言输入（包括问候、切换视频和设置偏好）会调用聊天模型，需配置问答密钥。可用 `--trace` 查看模型选择的会话工具。启动后直接提问，例如“帮我分析 agent/tests/fixtures/demo.mp4”，或“请总结这个视频，链接是 https://www.bilibili.com/video/BV1bP411c7oJ/”。每次提供一个新来源。只粘贴路径或链接会打开视频，附上问题会立即分析。
 
 - 输入 `/videos` 查看清单，星号标记最近打开的视频。输入 `/switch 2`、`回到上一个视频` 或 `回到 Redis 视频` 切换。匹配多个标题时请用编号。
 - 输入“对比这两个视频”比较最近打开的两段视频。系统分别检索和采样字幕，验证双方引用。输入 `/chat 什么是 Java 多态` 可单独闲聊，普通聊天仅在本次运行保留。
@@ -63,7 +65,7 @@ uv run main.py --help
 按[数据库配置](#记忆与上下文)启用 PostgreSQL + pgvector。字幕检索、预处理和问答使用同一数据库。离线算法演示和单帧导出可独立运行。
 
 ~~~powershell
-uv run main.py examples/demo.srt --retrieval keyword --search "空值缓存"
+uv run main.py agent/tests/fixtures/demo.srt --retrieval keyword --search "空值缓存"
 ~~~
 
 这条命令直接搜索示例字幕，无需聊天密钥或向量模型。第一条结果应为以下内容。
@@ -113,7 +115,7 @@ $env:MODEL = '替换为模型标识'
 运行一次真实问答，检查鉴权和工具调用是否可用。
 
 ~~~powershell
-uv run main.py examples/demo.srt --ask "示例中的空值缓存多久？" --trace
+uv run main.py agent/tests/fixtures/demo.srt --ask "示例中的空值缓存多久？" --trace
 ~~~
 
 预期答案是 **60 秒**，依据位于第 3 至 7 秒。真实请求可能计费。模型服务会收到问题、选中的历史和相关字幕，概括时可能分批收到全片字幕，开启视觉后还可能收到截图。
@@ -122,10 +124,10 @@ uv run main.py examples/demo.srt --ask "示例中的空值缓存多久？" --tra
 
 ### 区分字幕和画面中的信息
 
-仓库自带 [Redis 演示视频](../examples/demo.mp4) 和[同名字幕](../examples/demo.srt)。下面的命令会直接打开视频并进入连续问答。
+仓库自带 [Redis 演示视频](../agent/tests/fixtures/demo.mp4) 和[同名字幕](../agent/tests/fixtures/demo.srt)。下面的命令会直接打开视频并进入连续问答。
 
 ~~~powershell
-uv run main.py examples/demo.mp4 --vision --trace
+uv run main.py agent/tests/fixtures/demo.mp4 --vision --trace
 ~~~
 
 在提问处逐行输入下面的内容。
@@ -142,7 +144,7 @@ uv run main.py examples/demo.mp4 --vision --trace
 字幕中空值缓存的时长是 **60 秒**。第 12 秒起，画面里的锁过期时间是 **30 秒**。这两个数字对应不同对象。最后一问需要抽帧，单独传入 SRT 无法查看画面。也可用以下命令单独导出第 14 秒的截图核对。
 
 ~~~powershell
-uv run main.py examples/demo.mp4 --frame 14
+uv run main.py agent/tests/fixtures/demo.mp4 --frame 14
 ~~~
 
 ### 学习在线视频并保留进度
@@ -170,7 +172,7 @@ uv run main.py "https://www.bilibili.com/video/BV1bP411c7oJ/" --session algorith
 
 ~~~powershell
 uv run main.py "D:\课程\Redis.mp4" --range 15:00 16:30 --trace
-uv run main.py examples/demo.srt --range 3 7 --search "缓存" --retrieval keyword
+uv run main.py agent/tests/fixtures/demo.srt --range 3 7 --search "缓存" --retrieval keyword
 ~~~
 
 也可以启动 `main.py --on-demand`，选择视频后按下列顺序操作。只想看指定片段时，可以在 `/all` 之前退出。
@@ -277,8 +279,8 @@ flowchart TD
 默认 `--retrieval auto` 在语义模型不可用时可退回关键词检索。`keyword` 只用关键词，`hybrid` 要求混合检索可用。首次安装语义模型时需要联网，中文等非英语为主的字幕默认下载 BGE，英语为主的字幕下载多语言 E5。
 
 ~~~powershell
-uv run main.py examples/demo.srt --prepare --download-model --trace
-uv run main.py examples/demo.srt --retrieval hybrid --search "缓存穿透"
+uv run main.py agent/tests/fixtures/demo.srt --prepare --download-model --trace
+uv run main.py agent/tests/fixtures/demo.srt --retrieval hybrid --search "缓存穿透"
 ~~~
 
 ### 查看检索依据
@@ -286,7 +288,7 @@ uv run main.py examples/demo.srt --retrieval hybrid --search "缓存穿透"
 默认 `--search` 显示最多 5 条直接命中。配合 `--with-context` 可以补全同一语段里解释原因的字幕，最多共 12 条。`--within-chapter` 从 1 开始，限定搜索范围。以下命令使用示例字幕，无需聊天模型。
 
 ~~~powershell
-uv run main.py examples/demo.srt --retrieval keyword --search "空值" --within-chapter 1 --with-context --trace
+uv run main.py agent/tests/fixtures/demo.srt --retrieval keyword --search "空值" --within-chapter 1 --with-context --trace
 ~~~
 
 交互问答会自动补充邻近字幕。对英文课程的中文检索词和部分指代不清的追问，Agent 可在预算足够时调用模型生成独立检索词，同时保留原词。查看[检索评测与限制](reports/rag-v12.md)。
@@ -316,7 +318,7 @@ uv run main.py examples/demo.srt --retrieval keyword --search "空值" --within-
 | `--strategy deep` | 先拆分为 1 到 3 个子任务，预检索后逐项执行，对普通证据回答进行独立审查，必要时定向补查 |
 
 ~~~powershell
-uv run main.py examples/demo.srt --strategy deep --trace --ask "分别说明空值缓存时间和商品编号变化时的处理方案"
+uv run main.py agent/tests/fixtures/demo.srt --strategy deep --trace --ask "分别说明空值缓存时间和商品编号变化时的处理方案"
 ~~~
 
 一轮提问默认最多 96 次模型请求，`--max-calls` 可设置为任意正整数。各子任务共享 8 次模型发起的工具调用和 4 次抽帧额度。工具内部的概括、演示编排也可能请求模型，因此工具调用次数和模型请求次数通常不同。
@@ -405,7 +407,7 @@ DASHSCOPE_WORKSPACE_ID=
 用下面的命令体验连续修改演示。示例字幕提供会话来源，算法由用户指定。
 
 ~~~powershell
-uv run main.py examples/demo.srt --session practice --context-tokens 16000 --trace
+uv run main.py agent/tests/fixtures/demo.srt --session practice --context-tokens 16000 --trace
 ~~~
 
 ~~~text
@@ -485,18 +487,6 @@ uv run main.py "D:\课程\Redis.mp4" --range 0 90 --search "缓存"
 
 运行目录下的 `.videomind/` 保存连接配置、模型和媒体缓存，`.frames/` 保存手动导出的截图，`outputs/demos/` 保存可离线打开的 HTML。不要把密钥、Cookie 或私有视频提交到 Git。
 
-## 从 v15 升级
-
-已有 PostgreSQL 会话可直接使用，首次启动自动补建表。未使用旧版文件数据库时跳过迁移。旧版静态向量文件在下次索引时按需重算。
-
-独立脚本 [migrate_v15.py](../scripts/migrate_v15.py) 只读旧文件。先停止旧程序，在项目根目录试运行。按实际存在的文件选择参数，核对数量后加 `--apply` 提交。
-
-~~~powershell
-uv run scripts/migrate_v15.py --dialogs .videomind/dialogs.sqlite3 --blocks .videomind/index/blocks.sqlite3
-~~~
-
-脚本不会覆盖已有向量。会话数据存在冲突时整批回滚。问答编号重新分配，摘要和历史向量在会话打开与查询时重建。试运行不提交数据，可能创建空表并占用序列号。请保留原始备份直至核验完成。
-
 ## 测试与评测
 
 先把 `VIDEOMIND_TEST_DSN` 设置为已启用 vector 的独立空库连接串。测试会写入模拟向量与会话，请勿使用日常数据库。在仓库根目录运行以下命令。JavaScript 算法测试需要 Node.js。最后一条命令使用关键词模式评测检索，无需聊天模型。
@@ -504,9 +494,9 @@ uv run scripts/migrate_v15.py --dialogs .videomind/dialogs.sqlite3 --blocks .vid
 ~~~powershell
 uv run --locked python -m unittest discover -s agent/tests -t agent -v
 node --test agent/tests/algorithm.test.js
-uv run scripts/evaluate.py examples/demo.srt evaluation/demo.json --mode keyword
+uv run scripts/evaluate.py agent/tests/fixtures/demo.srt agent/tests/fixtures/demo.json --mode keyword
 ~~~
 
-评测报告中的 `recall@5` 衡量前五条结果覆盖了多少标注时间区间，`mrr@5` 反映首个命中结果的排名，`p95_ms` 表示检索耗时的第 95 百分位，单位为毫秒。示例集用于验证流程，更多数据见[评测说明](../evaluation/README.md)和[真实长视频复测报告](reports/fixes5787.md)。
+评测报告中的 `recall@5` 衡量前五条结果覆盖了多少标注时间区间，`mrr@5` 反映首个命中结果的排名，`p95_ms` 表示检索耗时的第 95 百分位，单位为毫秒。示例集用于验证流程，更多数据见[评测说明](evaluation.md)和[真实长视频复测报告](reports/fixes5787.md)。
 
 更多细节可查阅[完整使用说明](usage.md)、[目录与调用关系](architecture.md)和 [Python 包说明](../agent/README.md)。

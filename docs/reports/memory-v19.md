@@ -21,7 +21,7 @@
 
 ## 真实课程字幕回放
 
-将本机两份课程 SRT 每五条连续字幕拼成一轮模拟回答，问题只带分组编号。末尾加入两轮无关对话，让最后一组字幕也进入归档。使用多语言 E5 和关键词混合召回。两份[标注](../../evaluation/)各有四个正例和一个负例。每个正例的相关集合由字幕与标注时间段的重叠确定。
+将本机两份课程 SRT 每五条连续字幕拼成一轮模拟回答，问题只带分组编号。末尾加入两轮无关对话，让最后一组字幕也进入归档。使用多语言 E5 和关键词混合召回。两份[标注](../evaluation.md)各有四个正例和一个负例。每个正例的相关集合由字幕与标注时间段的重叠确定。
 
 | 字幕 | 模拟课程轮数 | v18 Recall@3 | v19 Recall@3 | v18 Precision@3 | v19 Precision@3 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -32,7 +32,7 @@ Recall@3 为前三条中命中的相关轮数除以全部标注相关轮数，Pr
 
 ## 复现方法
 
-在仓库根目录设置 `VIDEOMIND_TEST_DSN` 指向独立的、已启用 vector 的测试库。第一条命令需要本地 BGE。第二条另需多语言 E5 和 `.videomind/dataset/{postgres,redisjson}.srt`，字幕和模型不随仓库发布。对比旧版本时保留 v19 的脚本，切换 Python 导入路径到 v18 的 agent/src，并使用另一个空测试库。
+在仓库根目录设置 `VIDEOMIND_TEST_DSN` 指向独立的、已启用 vector 的测试库。第一条命令需要本地 BGE。第二条另需多语言 E5 和 `E:/VIDEOMIND_DATA/evaluation/dataset/{postgres,redisjson}.srt`，字幕和模型不随仓库发布。对比旧版本时保留 v19 的脚本，切换 Python 导入路径到 v18 的 agent/src，并使用另一个空测试库。
 
 ~~~powershell
 uv run --locked python scripts/benchmark_memory.py

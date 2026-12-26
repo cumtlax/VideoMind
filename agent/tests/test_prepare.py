@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from videomind.video.prepare import scene_times, subtitles
 
-ROOT = Path(__file__).resolve().parents[2] / "examples"
+ROOT = Path(__file__).resolve().parent / "fixtures"
 
 
 class PrepareTests(unittest.TestCase):

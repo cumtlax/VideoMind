@@ -1,0 +1,34 @@
+"""v24 存储边界的无数据库单元测试。"""
+
+import os
+import unittest
+from unittest.mock import patch
+
+from videomind.storage.v24_database import _schema_sql, schema_name
+
+
+class V24StorageTests(unittest.TestCase):
+    def test_schema_name_has_safe_default(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(schema_name(), "videomind_v24")
+
+    def test_schema_name_rejects_dynamic_sql(self):
+        with patch.dict(os.environ, {"VIDEOMIND_SCHEMA": "videomind;DROP TABLE users"}):
+            with self.assertRaises(ValueError):
+                schema_name()
+
+    def test_schema_contains_exact_v24_tables_and_constraints(self):
+        text = _schema_sql("videomind_v24").as_string(None)
+        for table in (
+            "users", "conversations", "videos", "video_tasks", "video_parts",
+            "video_segments", "video_vectors", "messages",
+        ):
+            self.assertIn(f'"videomind_v24"."{table}"', text)
+        self.assertIn("public.vector NOT NULL", text)
+        self.assertIn("WAITING_FOR_VIDEO", text)
+        self.assertIn("UNIQUE(task_id, part_number)", text)
+        self.assertIn("UNIQUE(segment_id, model)", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

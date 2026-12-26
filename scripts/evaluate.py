@@ -1,4 +1,4 @@
-"""在项目根目录执行 uv run scripts/evaluate.py examples/demo.srt evaluation/demo.json。"""
+"""在项目根目录执行 uv run scripts/evaluate.py agent/tests/fixtures/demo.srt agent/tests/fixtures/demo.json。"""
 from videomind.evaluate import main
 import sys
 

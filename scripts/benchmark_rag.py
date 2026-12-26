@@ -7,10 +7,11 @@ import re
 from videomind.evaluate import evaluate
 from videomind.video.media import read_srt
 from videomind.rag.retrieval import Retriever
+from evaluation_paths import labels, transcript
 
 
 def load(name):
-    return json.loads(Path("evaluation", name + ".json").read_text(encoding="utf-8"))
+    return json.loads(labels(name).read_text(encoding="utf-8"))
 
 
 def main():
@@ -25,8 +26,7 @@ def main():
     report = {}
     for name in ("reference", "segmented", "redisjson", "postgres", "demo"):
         lecture = name in ("reference", "segmented")
-        folder = ".videomind/bench5787" if lecture else ".videomind/dataset"
-        source = Path("examples" if name == "demo" else folder, name + ".srt")
+        source = transcript(name)
         index = Retriever(read_srt(source), "hybrid")
         if lecture:
             cases = load("logical_replication")

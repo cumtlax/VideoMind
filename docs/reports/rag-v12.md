@@ -2,7 +2,7 @@
 
 基线为 v11 的 d025b8b。两版使用相同的本地 SRT、时间窗、BGE 或 E5 权重。每组预热一次后，每题重复 3 次计时。下表的 Recall@5 是前五条直接命中覆盖的标注窗口比例，按问题平均。MRR@5 是首个命中排名倒数的平均值。时间只包含本地检索，不包含建库、生成译词、补充上下文和生成答案。
 
-中文问题分为直接检索和固定改写两组。固定译词由聊天模型仅根据问题批量生成，保存在 [rewrites.json](../../evaluation/rewrites.json)。v11 按原流程只搜索译词，v12 同时检索译词与原词。线上 Agent 可能直接选择英文检索词，结果会有差异。
+中文问题分为直接检索和固定改写两组。固定译词由聊天模型仅根据问题批量生成，保存在 [rewrites.json](../evaluation.md)。v11 按原流程只搜索译词，v12 同时检索译词与原词。线上 Agent 可能直接选择英文检索词，结果会有差异。
 
 | 视频和查询 | 正例 | Recall@5 v11 → v12 | MRR@5 v11 → v12 | P95 毫秒 v11 → v12 |
 | --- | ---: | ---: | ---: | ---: |
@@ -23,10 +23,10 @@
 
 ## 复现
 
-从仓库根目录运行。字幕来源见 [数据集说明](../../evaluation/README.md) 和 [逻辑复制复测](fixes5787.md)。需要本地字幕和向量模型，评测不会调用聊天服务。
+从仓库根目录运行。字幕来源见 [数据集说明](../evaluation.md) 和 [逻辑复制复测](fixes5787.md)。需要本地字幕和向量模型，评测不会调用聊天服务。
 
 ~~~powershell
-.\.venv\Scripts\python.exe scripts/benchmark_rag.py --repeat 3 --output .videomind/rag12/results.json
+.\.venv\Scripts\python.exe scripts/benchmark_rag.py --repeat 3 --output E:/VIDEOMIND_DATA/evaluation/rag12/results.json
 ~~~
 
 复现旧版需让 Python 加载 v11 的 videomind 包，在相同的工作目录中运行上面的 v12 脚本并加 `--translated-only`。这个开关只切换查询方式，不能单独把 v12 的排序算法还原为 v11。

@@ -77,6 +77,16 @@ class CloudTests(unittest.TestCase):
         with wave.open(io.BytesIO(base64.b64decode(audio.split(",")[1]))) as wav:
             self.assertEqual(wav.readframes(16000), self.pcm)
 
+    def test_short_wav_retries_as_mp3_once(self):
+        self.post.side_effect = [httpx.Response(400), stream(event(1, 20, 1400, "尾段"))]
+        self.assertEqual(self.run_block(), [(0.02, 1, "尾段")])
+        self.assertEqual(
+            [c.kwargs["json"]["parameters"]["format"] for c in self.post.call_args_list], ["wav", "mp3"]
+        )
+        self.post.side_effect = [httpx.Response(400), httpx.Response(400)]
+        with self.assertRaisesRegex(ValueError, "400"):
+            self.run_block()
+
     def test_auth_failure_and_endpoint(self):
         os.environ["DASHSCOPE_WORKSPACE_ID"] = "ws-test"
         self.post.return_value = httpx.Response(401, text="fake-test-key")

@@ -1,0 +1,111 @@
+"""在同一批可见片段上执行 BM25、pgvector、RRF 和特征重排序。"""
+
+import re
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from dataclasses import dataclass
+from functools import lru_cache
+
+from videomind.rag.e5 import MODEL, query_vector
+from videomind.rag.rerank import fuse, rerank
+from videomind.rag.retrieval import Retriever, excerpt
+from videomind.rag.tokenization import keywords, normalize
+from videomind.storage.v24_repositories import VectorRepository
+from videomind.video.media import Cue
+
+
+@dataclass
+class SearchResult:
+    hits: list
+    status: str
+    ranks: dict
+
+
+@lru_cache(maxsize=3)
+def lexical_index(cues):
+    return Retriever(cues, "keyword")
+
+
+def _semantic(rows, query):
+    return VectorRepository().nearest([r[0] for r in rows], MODEL, query_vector(query.strip()))
+
+
+def search(rows, query, *, trace=False, hybrid=True, expand=True):
+    # 生成摘要不作为原始证据。索引中的位置始终映射到原视频片段 UUID。
+    rows = [
+        r
+        for r in rows
+        if r[1] in ("SUBTITLE", "ASR", "OCR", "FRAME_DESCRIPTION", "VIDEO_METADATA") and r[4].strip()
+    ]
+    if not rows:
+        return SearchResult([], "无已提交资料", {})
+    cues = [Cue(str(sid), a / 1000, b / 1000, text) for sid, _, a, b, text in rows]
+    q = normalize(query)
+    keys = keywords(q)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        if hybrid:
+            future = pool.submit(copy_context().run, _semantic, rows, query)
+        index = lexical_index(tuple(cues))
+        sparse = index.lexical(q, keys, range(len(cues)))
+    dense = {}
+    status = "BM25"
+    if hybrid:
+        try:
+            nearest = future.result()
+            if nearest:
+                status = "BM25 + pgvector + RRF"
+                if nearest[0][2] < len(rows):
+                    status += "（部分向量缺失，未索引片段只用 BM25）"
+                peak = nearest[0][1]
+                # E5 余弦分数集中，舍弃低分背景和距离峰值过远的命中。
+                threshold = max(peak - 0.045, 0.80 if sparse else 0.85)
+                if not sparse and len(nearest) >= 3 and peak - nearest[-1][1] >= 0.035:
+                    threshold = max(0.81, peak - 0.025)
+                dense = {index.positions[str(sid)]: score for sid, score, _ in nearest if score >= threshold}
+            else:
+                status = "降级为 BM25（暂无匹配版本向量）"
+        except (ValueError, OSError, RuntimeError):
+            status = "降级为 BM25（向量检索不可用）"
+    lexical = sorted(sparse, key=lambda i: (-sparse[i], i))
+    semantic = sorted(dense, key=dense.get, reverse=True)
+    # 中文查英文时，单个夹杂的英语术语未必能表达完整问题。
+    cross = index.english and re.search(r"[一-鿿]", q)
+    weight = 0.35 if cross and semantic and len(keys) > 2 else 1.0
+    fused = fuse(lexical, semantic, weights=(weight, 1))
+    ranked = rerank(index, fused, sparse, dense, keys, q, lexical_weight=weight)
+    # 短句常把对象与答案分在相邻两条。防止重复的泛词挤掉强语义命中。
+    if len(ranked) == 5 and lexical and len(semantic) >= 2:
+        for pos in semantic[:2]:
+            if pos not in ranked and dense[pos] >= 0.85 and pos not in index.noise:
+                victim = next((i for i in reversed(ranked[1:]) if i not in semantic[:2]), None)
+                if victim is not None:
+                    ranked.remove(victim)
+                    ranked.append(pos)
+    stages = {"BM25": lexical, "pgvector": semantic, "RRF": fused, "重排序": ranked}
+    ranks = {name: [rows[i][0] for i in order[:5]] for name, order in stages.items()}
+    if trace:
+        print(status, {k: [str(x)[:8] for x in v] for k, v in ranks.items()}, file=sys.stderr)
+    # 直接命中优先，再补紧邻的同类型字幕。不跨时间筛选范围、场景或长停顿。
+    candidates = list(ranked)
+    if expand:
+        for i in ranked:
+            for j in (i - 1, i + 1):
+                if (
+                    0 <= j < len(rows)
+                    and rows[i][1] == rows[j][1]
+                    and rows[i][1] in ("ASR", "SUBTITLE")
+                    and index.parents[i] == index.parents[j]
+                ):
+                    candidates.append(j)
+    selected = []
+    seen = set()
+    for i in candidates:
+        identity = rows[i][1], index.normalized[i]
+        if identity in seen:
+            continue
+        seen.add(identity)
+        selected.append((*rows[i][:4], excerpt(cues[i], keys, limit=1200).text))
+        if len(selected) == 8:
+            break
+    return SearchResult(selected, status, ranks)

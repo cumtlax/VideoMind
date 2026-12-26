@@ -1,3 +1,3 @@
-# 业务后端预留目录
+# FastAPI 后端规划
 
-后续 Spring Boot 用户、视频、会话与任务接口放在这里。Python Agent 核心位于 ../agent/，接口形式待开发后端时确定。
+本目录仅作预留。后续需要 Web 服务时再用 FastAPI 接入 [Python Agent](../agent/)。v24 通过命令行使用，详见[架构建议](../建议.md#web-前后端)。

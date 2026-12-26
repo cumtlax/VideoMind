@@ -99,12 +99,12 @@ def parse_response(response, duration):
     return sorted(part for group in sentences.values() for part in group)
 
 
-def request_block(pcm, rate, model):
+def request_block(pcm, rate, model, *, force_mp3=False):
     if not any(pcm):
         return []
     key, host = asr_settings()
     duration = len(pcm) / (rate * 2)
-    if duration > 12:
+    if duration > 12 or force_mp3:
         # 控制 JSON 请求大小。30 秒音频编码后约 240 KB（含 Base64）。
         encoded = subprocess.run(
             [
@@ -163,6 +163,9 @@ def request_block(pcm, rate, model):
         status = response.status_code
         if status == 200:
             return parse_response(response, duration)
+        if status == 400 and fmt == "wav":
+            # 短尾段 WAV 可能被拒绝。只重编码本块，保留原始时长，不重复提交整段。
+            return request_block(pcm,rate,model,force_mp3=True)
         if status in (401, 403):
             raise ValueError(f"百炼 ASR 鉴权失败（{status}），请检查北京地域 DASHSCOPE_API_KEY 和模型权限。")
         if attempt == 2 or (status != 429 and status < 500):

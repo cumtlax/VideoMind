@@ -12,25 +12,29 @@ from prompt_toolkit.patch_stdout import patch_stdout
 from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import is_dumb_terminal
 
-from videomind.commands import BY_NAME, COMMANDS
+from videomind.commands import COMMANDS
 
 PROMPT = "提问（/ 命令，/exit 退出）> "
 
 
 class SlashCompleter(Completer):
+    def __init__(self, commands=COMMANDS):
+        self.commands = commands
+
     def get_completions(self, document, complete_event):
         prefix = document.text.lower()
         if not document.is_cursor_at_the_end or not prefix.startswith("/"):
             return
-        matches = [cmd for cmd in COMMANDS if cmd.name.startswith(prefix)]
+        matches = [cmd for cmd in self.commands if cmd.name.startswith(prefix)]
         # /chapter 必须排在 /chapters 前，否则可能误提交为全片目录。
         for cmd in sorted(matches, key=lambda c: c.name != prefix):
             meta = "  ".join(filter(None, (cmd.description, cmd.args)))
             yield Completion(cmd.name, start_position=-len(prefix), display_meta=meta)
 
 
-def create_session(**options):
-    completer = SlashCompleter()
+def create_session(commands=COMMANDS, **options):
+    completer = SlashCompleter(commands)
+    by_name = {command.name: command for command in commands}
     keys = KeyBindings()
 
     def refresh(buffer):
@@ -54,7 +58,7 @@ def create_session(**options):
         choice = buffer.complete_state.current_completion
         if choice is None:
             return
-        command = BY_NAME[choice.text]
+        command = by_name[choice.text]
         explicit = buffer.text == command.name
         needs_space = command.requires_args or (command.args and not submit)
         buffer.document = Document(command.name + (" " if needs_space else ""))
@@ -102,8 +106,10 @@ def create_session(**options):
     return session
 
 
-def question_reader():
+def question_reader(commands=None, *, on_idle=None):
     """每个交互会话复用同一编辑器。管道、重定向与简易终端保留逐行输入。"""
+
+    options = {} if commands is None else {"commands":commands}
 
     def plain():
         return input(PROMPT)
@@ -116,17 +122,33 @@ def question_reader():
         from prompt_toolkit.output.win32 import NoConsoleScreenBufferError
 
         try:
-            session = create_session(output=create_output())
+            session = create_session(output=create_output(),**options)
         except (NoConsoleScreenBufferError, OSError):
             return plain
     elif is_dumb_terminal():
         return plain
     else:
-        session = create_session()
+        session = create_session(**options)
 
     def read():
         # 后台转写进度输出后重绘当前输入。
         with patch_stdout():
-            return session.prompt()
+            if on_idle is None:
+                return session.prompt()
+            from threading import Thread,Event
+            stop=Event()
+            def monitor():
+                while not stop.wait(2):
+                    try:
+                        on_idle()
+                    except (ValueError,OSError):
+                        continue
+            thread=Thread(target=monitor,name="videomind-notices",daemon=True)
+            thread.start()
+            try:
+                return session.prompt()
+            finally:
+                stop.set()
+                thread.join()
 
     return read

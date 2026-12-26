@@ -19,7 +19,7 @@ from videomind.cli import main
 from videomind.core.decision import video_task
 from videomind.rag.retrieval import Retriever
 
-ROOT = Path(__file__).resolve().parents[2] / "examples"
+ROOT = Path(__file__).resolve().parent / "fixtures"
 SOURCE = ROOT / "demo.srt"
 CUES = read_srt(SOURCE)
 
@@ -47,7 +47,7 @@ class MemoryTests(unittest.TestCase):
 
         def cli(command):
             return subprocess.check_output(
-                [sys.executable, str(ROOT.parent / "main.py"), str(SOURCE),
+                [sys.executable, "-m", "videomind.cli", str(SOURCE),
                  "--session", tmp_name, "--ask", command], encoding="utf-8")
 
         self.assertIn("60 秒", cli("/history"))

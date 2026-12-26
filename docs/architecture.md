@@ -1,124 +1,85 @@
-# VideoMind v23 架构
+# VideoMind v24 架构边界
 
-VideoMind 在一个 Python 进程中处理视频和连续问答。命令行负责接收输入和显示结果，问答服务负责一次学习会话，Agent 负责决定如何取证和交付答案。PostgreSQL 和 pgvector 保存字幕、向量与命名会话。后台线程可以在用户提问时继续转写。
+VideoMind v24 的架构设计和分阶段实施顺序以项目根目录的 [`建议.md`](../建议.md) 为准。
 
-## 会话和视频边界
+## 本轮保留的边界
 
-`conversation.py` 管理一个对话，`service.Session` 管理一个视频。`load_video` 只能打开本轮输入中提取的来源，模型不能传入路径或链接。历史视频按当前会话内的编号选择。新视频成功准备后关闭旧时间轴的后台任务，保留分段缓存。命名会话由 PostgreSQL 的 `session_videos` 保存来源及最近访问顺序，匿名会话共享临时表。学习位置保存在对应媒体的 `study.cursor`，与后台转写进度分别记录。跨视频比较分别检索并为证据编号加 A、B 前缀，比较结果不写入单视频的历史。
+本轮只实现以下内容：
 
-全片摘要先逐章校验。超过 8 章时以连续 6 章为一组生成阶段摘要，缓存到 `.videomind/stages/`。缓存键包含章节指纹和实际摘要，最后一次汇总才加入用户问题及历史。默认输入预算 128000 tokens，默认每轮最多 96 次模型请求。
+- 命令行入口和单 Agent
+- 视频解析 Workflow
+- PostgreSQL + pgvector
+- RabbitMQ 与后台 Worker
+- 多模态 RAG
+- 会话记忆和上下文管理
+- 本地视频与在线视频来源
 
-## 模型决策与程序约束
+以下内容暂不实现：
 
-[会话工具和系统提示](../agent/src/videomind/core/decision.py) 定义了模型可见的能力。对话入口将用户提供的路径或链接替换为本轮来源标记，保留原问题。模型可直接闲聊、澄清，或选择一个会话工具。程序按当前清单、来源和权限动态开放工具，校验参数后执行。
+- FastAPI 后端
+- Vue 3 前端
+- 用户注册登录
+- 多用户权限系统
+- 独立的多 Agent 协作
+- MCP 服务
+- Redis、Elasticsearch、Milvus 等额外基础设施
 
-| 工具 | 作用 |
-| --- | --- |
-| `load_video`、`list_videos`、`switch_video` | 打开本轮来源、查看清单、选择已有视频 |
-| `video_task` | 选择视频、章节、时间范围、输出要求和规划模式，再由视频 Agent 循环调用取证与生成工具 |
-| `compare_videos`、`resume_study` | 比较两份材料、按断点继续 |
-| `update_learning`、`study_state` | 保存有用户原文依据的偏好与进度、查看学习记录 |
+## 进程边界
 
-普通聊天和视频工具共享每轮模型请求上限。模型返回无效调用时允许一次纠正。显式命令由本地分派，模型不能执行清空历史等管理指令。视频回答继续校验来源、时长及画面。普通聊天没有视频取证，路由可能误判，可用 `--trace` 核对。
+```text
+main.py       CLI、单 Agent、用户问答
+worker.py     视频解析、增量索引、任务恢复
+PostgreSQL    任务、视频、分段、会话和消息状态
+pgvector      视频资料和记忆向量
+RabbitMQ      视频解析任务分发、重试和死信
+```
 
-## 一次提问如何执行
+## 迁移说明
 
-以“视频里的空值缓存多久？”为例。下面的图表示运行时调用关系。
+当前仓库仍保留 v23 的 `core/`、`memory/`、`generation/` 和旧 `video/` 实现，作为阶段 1 到阶段 6 的迁移来源。它们不再作为 v24 的新增代码入口。新代码应按 `建议.md` 中的 `agent`、`workflow`、`context`、`rag`、`models`、`storage` 和 `tools` 边界逐步迁移。
 
-~~~mermaid
-flowchart TD
-    CLI["main.py → cli.py"] --> C["conversation.py · Conversation"]
-    C --> D
-    C <--> L
-    C --> S["service.py · Session"]
-    S --> V["video · 字幕、分段和时间轴"]
-    V --> R["rag · 检索索引"]
-    S --> M["memory · 学习记录和历史"]
-    S --> A["core · 规划与执行"]
-    A <--> L["LangChain 聊天模型"]
-    A --> T["tools · 可用工具与调用额度"]
-    T --> R
-    T --> V
-    T --> G["generation · 摘要和交互课"]
-    T --> A
-    A --> E["core · 引用校验和审查"]
-    E --> S
-    V --> D["storage · PostgreSQL + pgvector"]
-    M --> D
-    R --> D
-~~~
+v24 使用全新的 PostgreSQL 数据库或独立 `videomind_v24` schema，不迁移 v23 的学习数据，也不继续扩展 `study`、`profiles` 和 `notes` 业务模型。
 
-1. [cli.py](../agent/src/videomind/cli.py) 解析参数。[config.py](../agent/src/videomind/config.py) 读取已由 `.env` 加载的数据库配置，只有需要聊天模型时才读取密钥、地址和模型名。
-2. [service.py](../agent/src/videomind/service.py) 的 `prepare_video()` 获取字幕或分段来源，确定媒体标识并关联字幕存储。`initial_view()` 选择本次可见的时间范围。
-3. `Session.answer()` 取得当前时间轴快照，按预算选入学习偏好和历史问答。它把问题、字幕索引、历史和可选的视频源交给 [ask()](../agent/src/videomind/core/agent.py)。
-4. 快速模式直接执行。深度模式由 [planner.py](../agent/src/videomind/core/planner.py) 划分最多三个子任务。子任务共享调用额度，分别记录工具结果、截图和证据。
-5. 模型可以调用 `search_video` 搜索“空值缓存”，也可以用 `get_transcript` 查看时间段。只有开启视觉且有视频源时才提供 `get_frames`。
-6. [answer.py](../agent/src/videomind/core/answer.py) 校验模型输出。[evidence.py](../agent/src/videomind/core/evidence.py) 核对本轮模型可见的证据编号和引文，[claims.py](../agent/src/videomind/core/claims.py) 校验对象和时长。深度模式还会运行 [reviewer.py](../agent/src/videomind/core/reviewer.py)，必要时定向补查一次。
-7. 服务将完成的问答、学习状态更新和相应断点清理放在同一事务中。CLI 显示答案和选定的证据。历史摘录只帮助理解问题，不能充当本轮视频证据。
+阶段 1 已新增 `storage/v24_database.py`、`storage/v24_models.py` 和
+`storage/v24_repositories.py`。它们使用独立的 `videomind_v24` schema，提供
+用户、会话、视频、解析任务、视频分段、视频资料、向量和消息的基础存储边界。
 
-## 模块分工
+## 阶段 4 的实际运行路径
 
-源码位于 [agent/src/videomind](../agent/src/videomind/)。从下面的入口可以找到各项功能。
+根目录 `main.py`、`uv run videomind` 和 `python -m videomind` 统一指向 [v24_cli.py](../agent/src/videomind/v24_cli.py)。旧入口仅供兼容回归，使用 `python -m videomind.cli`。首次安装或升级后运行 `uv run main.py --init-db`，更新当前视频字段和分段去重约束，日常启动不执行 DDL。
 
-| 模块 | 主要职责 | 关键文件 |
-| --- | --- | --- |
-| [core](../agent/src/videomind/core/) | 规划、模型往返、结果审核、上下文裁剪和调用计量 | agent.py、prompts.py、answer.py、context.py、runtime.py |
-| [tools](../agent/src/videomind/tools/) | 定义 LangChain 工具、按请求注册、去重、处理工具错误 | registry.py、state.py 和五个工具模块 |
-| [video](../agent/src/videomind/video/) | 在线解析、字幕选择、音视频处理、转写、快照和章节 | online.py、captions.py、prepare.py、transcription.py、segments.py、timeline.py、boundaries.py、chapters.py |
-| [rag](../agent/src/videomind/rag/) | 分块、分词、查询改写、BM25 与向量召回、融合排序 | chunking.py、tokenization.py、rewrite.py、embedding.py、retrieval.py、rerank.py |
-| [memory](../agent/src/videomind/memory/) | 学习记录、记忆召回、历史组装和显式记忆命令 | manager.py、learning.py、policy.py、recall.py、history.py、commands.py |
-| [storage](../agent/src/videomind/storage/) | 建表、连接池、会话事务、问答归档、字幕和向量读写 | database.py、postgres.py、memory.py、archive.py、transcripts.py、vectors.py |
-| [generation](../agent/src/videomind/generation/) | 分层概括、教学内容生成和本地 HTML 模板 | overview.py、demo.py、templates/ |
-| [utils](../agent/src/videomind/utils/) | 繁简转换、模型 JSON 解析和均匀采样 | text.py、parsing.py、sampling.py |
+1. CLI 从用户原文提取来源，调用 `load_video(open)`。模型不能提供文件路径。视频、会话选择、任务与待投递标记先在同一事务中保存。[tasks.py](../agent/src/videomind/workflow/tasks.py) 在提交后通知 RabbitMQ，队列不可用时保留待投递状态。
+2. [Worker](../agent/src/videomind/worker.py) 独占 PostgreSQL 会话锁。主线程保持队列心跳，每次交给工作线程一个任务，完成后确认消息。当前一条消息对应整个任务，按 90 秒逐段提交，尚未拆为多条批次消息。长任务仍可能触及 RabbitMQ 消费确认超时。
+3. [Workflow](../agent/src/videomind/workflow/pipeline.py) 处理本地媒体或在线链接，优先字幕，缺少字幕时分段转写。每条原文保留毫秒时间戳。处理失败时按 30、120、600 秒退避。失败耗尽后拒收消息并交由 RabbitMQ 死信路由。
+4. [单 Agent](../agent/src/videomind/v24_agent.py) 使用[五个工具](../agent/src/videomind/v24_tools.py)。除登记来源外，问答直接查库。视频列表按首次加入排序，每个视频只读取当前会话最新任务已就绪的分段。模型引用由程序回查编号、引文和时长，默认隐藏证据明细。
+5. `load_video` 管理视频，`search_video` 按短关键词分视频检索，`get_video_content` 读取区间，`get_frames` 需视觉授权且每轮最多四帧，`create_output` 负责分批摘要、Markdown 和交互式 HTML。摘要直接显示，文件路径由本地代码返回。
 
-## 终端交互
+## 阶段 5 的混合检索
 
-[terminal.py](../agent/src/videomind/terminal.py) 在交互提问时创建一个 prompt_toolkit 会话。命令菜单和纯文本帮助共用 [commands.py](../agent/src/videomind/commands.py) 的命令名称、参数和说明。选项移动只改变高亮，Tab 或 Enter 才替换输入。CLI 继续负责命令分发，`/summary` 作为自然语言概括请求进入 Agent。管道输入和单次问答不依赖菜单。
+- Worker 分段调用 [IndexService](../agent/src/videomind/workflow/index.py)。E5 使用 passage 和 query 前缀，按模型版本、维度与内容哈希复用。已有字幕标记 SUBTITLE，语音分段转写标记 ASR。视频标题作为元信息。OCR 和画面描述支持检索已入库记录，尚无自动视觉采集。
+- [search_video](../agent/src/videomind/v24_tools.py) 对每个视频独立限定会话、最新任务、已完成分段、时间和类型。摘要不作为原片证据。检索读入限定范围的文本，缓存最近三份 BM25 索引，长视频仍有文本传输和内存开销。
+- [混合检索](../agent/src/videomind/rag/hybrid.py) 并行执行 BM25 与 pgvector 精确余弦检索。向量侧过滤过期和低分记录。每路最多取 20 个候选，按权重除以 10 加名次的和进行 RRF 融合。中文查询英文资料时，若有语义命中且关键词超过两个，关键词路权重降至 0.35。
+- 重排序结合融合顺位、余弦分差、BM25 分数、稀有词覆盖、短语命中和相邻语段支持。每个视频先取前五条，再补相邻字幕和去重，合计最多八条。保留来源与时间。仅有生成画面描述时不能独立证明画面事实。
+- 向量不可用时工具标记降级并保留 BM25。索引恢复使用 `uv run main.py --reindex`。见[离线评测](reports/rag-v24.md)。
 
-## 工具与交付
+## 阶段 6 的会话记忆
 
-[ToolRegistry](../agent/src/videomind/tools/registry.py) 每次执行时构造本轮可用的工具。模型选择工具，Python 执行调用并返回 `ToolMessage`。重复调用不会再次执行。工具参数错误会反馈给模型，生成失败会保留错误信息，已完成的成果仍可交付。
+[会话存储](../agent/src/videomind/storage/conversation.py) 使用现有 conversations 和 messages 表。问答通过 turn_id 成对保存，工具结果保留简短摘录，证据与文件路径随回答保存。普通聊天、单视频、视频组合按会话和视频 ID 集合隔离。初始请求使用当前视频历史，工具确定新目标后，下一次模型请求换用对应范围。跨视频比较不改变当前选择。
 
-| 模型看到的工具 | 定义位置 | 调用的能力 |
-| --- | --- | --- |
-| search_video | [search.py](../agent/src/videomind/tools/search.py) | 可选查询改写、章节限制和混合检索 |
-| get_transcript | [transcript.py](../agent/src/videomind/tools/transcript.py) | 截取时间范围，记录已展示的字幕 |
-| get_frames | [frames.py](../agent/src/videomind/tools/frames.py) | 检查时间范围和额度，提取本地或在线截图 |
-| summarize_video | [summary.py](../agent/src/videomind/tools/summary.py) | 全片分层摘要、章节目录或单章摘要 |
-| create_demo | [demo.py](../agent/src/videomind/tools/demo.py) | 生成可交互页面，按需复用已交付的演示参数 |
+[上下文组装](../agent/src/videomind/context/builder.py) 优先保留最近四轮完整问答。较早历史按需使用 BM25、E5 + pgvector 和 RRF，最多回查三轮。每次最多为 64 条旧回答补建问答向量。首次召回暂未编码的旧记录仍可用关键词检索。视频事实需要本轮取证。模型识别明确纠错时须引用本轮用户原话和可见的历史轮次，旧问答退出召回并作废关联摘要。历史页面仍可查看原文。
 
-[ToolContext](../agent/src/videomind/tools/state.py) 分开保存字幕 S、截图 F 和生成结果 R。模型可先概括再生成演示，最后选取 R 编号。程序按编号交付真实摘要和文件路径，只提交已交付结果的学习状态。局部摘要不会覆盖完整视频的章节与概括记录。
+[预算](../agent/src/videomind/context/budget.py) 取项目上限、1,000,000 和模型总窗口减输出预留的最小值。总窗口由配置提供，不自动识别供应商。以 1M 总窗口和 8,192 输出预留为例，输入上限为 991,808，初始再按 1.35 倍估算余量控制，并依据接口用量调整。系统提示、工具定义、图片和工具结果均计入预算。历史同时受 HISTORY_TOKENS 和 HISTORY_CHARS 限制，任一设为零就不注入历史。
 
-## 数据与并发
+[滚动压缩](../agent/src/videomind/context/compressor.py) 在 auto 模式按总输入或两项历史预算任一达到配置阈值触发。manual 仅由 /compact 触发，off 不生成也不使用摘要。手动命令按当前会话的视频组合分别处理，每组最多处理一个能放入预算的早期批次。自动摘要和问答共享每轮调用限额。摘要可能产生模型费用，未缩短、生成失败或版本冲突时不覆盖有效记录。
 
-- 预处理和分段转写共用 [transcription.py](../agent/src/videomind/video/transcription.py)。FFmpeg 提取 16 kHz 单声道 WAV，按最多 30 秒分块，通过百炼非实时 HTTP 提交 Base64 编码的 WAV 或 MP3，按 sentence_end 收集最终句并将毫秒时间戳映射回原片。已知时长的长视频按 90 秒分段，支持按需处理。时间轴在新索引就绪后发布快照，使当前问答可以继续使用原快照。
-- 字幕元数据按媒体标识存入 videos、transcript_parts、subtitles。静音段有完成记录。文本向量按模型版本和内容哈希复用，pgvector 负责持久化，单视频检索用 NumPy 计算相似度。
-- 命名会话按视频和会话名隔离。显式设置的 profile 可跨同名会话共享。未命名会话使用临时表，连接归还前清理。历史向量通过 pgvector 余弦距离检索，与关键词结果按 RRF 融合。
-- [memory/history.py](../agent/src/videomind/memory/history.py) 选择历史内容，[core/context.py](../agent/src/videomind/core/context.py) 管理完整模型请求的 token 预算，保留工具调用和结果的配对关系。
-- 模型文件、媒体缓存和章节缓存保存在 `.videomind/`，导出截图放在 `.frames/`，演示页面放在 `outputs/demos/`。v19 保留原表和原始轮次，首次连接需要表结构变更权限。
+/clear 需要独立终端确认。清空、摘要和问答提交均在会话行锁内核对版本，旧请求不能将已清空的内容重新写回。视频任务和生成文件保持不变。
 
-## 长期记忆的写入与召回
+## 阶段 7 的待答请求
 
-1. **写入。** [manager.py](../agent/src/videomind/memory/manager.py) 在同一事务中保存原始问答、更新偏好和学习状态、标记被质疑的旧轮次、同步归档。若同一会话在纠错期间又出现其他回答，会拒绝将纠错错误地应用于新回答。
-2. **索引。** 离开最近两轮的有效回答同时保留短摘录和清洗后正文的关键词索引。命中时从原文提取相关句。长回答按 240 字窗口、200 字步长增量生成片段向量，按轮次取最佳命中。相同模型再次访问可复用向量。
-3. **排序。** [policy.py](../agent/src/videomind/memory/policy.py) 根据模型返回的序号与召回类型分配历史预算。在 RRF 候选集内综合词项覆盖、短语、排名、重要性和时间衰减。无查询的近期回顾会略过 90 天前的普通项，明确检索仍可找回。相同问题只选一个候选，原始问答保留。
-4. **上下文。** 近期候选中最多向前检查六个有效回答，尝试匹配“第二种”等显式序号和数字列表。字符、token 两个预算同时约束入选内容。模型仍必须检索本轮视频证据，不能直接引用旧答案。
-5. **升级。** 首次连接补齐 turns 的时间、优先级、主题及纠错关联，增加 extracts 的索引版本标记和 memory_passages 表。旧轮次缺少时间戳时不施加时间惩罚。首次打开旧会话自动补建原文索引，首次语义查询重新生成相应向量，长会话首次处理可能较慢。无须删除数据库或导入旧文件。
+CLI 根据单 Agent 选择的工具、时间参数或结构化等待请求判断所需资料。读取已有资料时正常回答，局部回答标明进度。指定区间按原片毫秒检查连续覆盖，不能跳过中间缺口。全片总结等待 READY 和全范围覆盖。只有资料尚未就绪时才排队，已处理范围检索不到匹配内容并不等于需要等待。
 
-详见 [v19 对照评测](reports/memory-v19.md)。
+[待答存储](../agent/src/videomind/storage/pending.py) 在 messages 中保留用户原问题、时间范围、任务版本、会话、视频范围和视觉权限。来源路径在 CLI 已替换为当前视频。相同会话、任务版本和问题指纹的重复待答请求复用一条记录。RabbitMQ 仍只传视频任务。
 
-## 开发与验证
+[Worker 续答线程](../agent/src/videomind/resume.py) 由分段提交事件唤醒，并按队列扫描间隔兜底。等待时只查库。请求从 WAITING_FOR_VIDEO 转为 READY_TO_RUN，原子领取后变为 RUNNING。资料就绪后使用同一套 Agent 和工具，历史按原问题提交时间截断，禁止切换用户当前视频。结果、证据、文件关联和 COMPLETED 标记一起提交。失败变为 FAILED，可重新提问。替换视频任务会使旧请求失效。
 
-公开问答入口仍为 `from videomind.agent import ask`。需要连续问答时使用 `service.Session`，可传入模型实例并直接调用 `answer()`。调用方负责关闭时间轴和记忆连接。完整示例见 [test_session_without_cli](../agent/tests/test_architecture.py)。原来直接引用内部模块的脚本需按上表更新导入路径。
-
-新增工具时，在 tools 下实现 `make_tool(ctx)`，在 registry.py 声明可用条件。将算法写入对应业务模块。若新增交付类型，还需更新结果校验和模型提示。
-
-在项目根目录设置 `VIDEOMIND_TEST_DSN` 指向单独的、已启用 vector 的 PostgreSQL 测试库。不要使用日常学习库。
-
-~~~powershell
-uv sync --locked
-uv run --locked python -m unittest discover -s agent/tests -t agent -q
-node --test agent/tests/algorithm.test.js
-~~~
-
-[架构测试](../agent/tests/test_architecture.py) 检查模块依赖、工具名称和参数、执行状态隔离及独立服务调用。使用方式和数据库部署见[详细指南](guide.md)。
+交互终端等待输入时检查新结果，普通管道模式在启动和读取输入后检查。重新进入同名会话会显示等待状态或未读结果。/history 保留已完成的问答。/clear 后已删除的请求无法回写，但已经发出的模型调用仍可能计费。Worker 重启时恢复中断的 RUNNING 请求，模型调用可能重做，数据库仅接受一次最终结果。

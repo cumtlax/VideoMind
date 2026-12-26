@@ -11,7 +11,7 @@ from videomind.video.media import read_srt
 from videomind.rag.retrieval import Retriever
 
 
-ROOT = Path(__file__).resolve().parents[2] / "examples"
+ROOT = Path(__file__).resolve().parent / "fixtures"
 CUES = read_srt(ROOT / "demo.srt")
 TTL = {"question": "空值缓存多久？", "query": "空值缓存", "visual": False}
 FILTER = {"question": "编号变化怎么办？", "query": "布隆过滤器", "visual": False}

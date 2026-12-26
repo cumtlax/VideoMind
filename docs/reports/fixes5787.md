@@ -16,7 +16,7 @@ ASR 同时改了分段、前文条件、温度、语言探测和重试。因此�
 
 ## 同一批检索题
 
-用例为 [logical_replication.json](../../evaluation/logical_replication.json)，12 个英文主题、12 个对应中文主题和 4 个负例。时间窗按官方字幕标注，未穷举其他正确位置。Recall@5 为每题窗口命中比例再平均，5 次重复用于计时。无语言改写时的对照如下。
+用例为 [logical_replication.json](../evaluation.md)，12 个英文主题、12 个对应中文主题和 4 个负例。时间窗按官方字幕标注，未穷举其他正确位置。Recall@5 为每题窗口命中比例再平均，5 次重复用于计时。无语言改写时的对照如下。
 
 | 字幕 | 查询 | v7 混合 Recall@5 | 修复后混合 Recall@5 |
 |---|---|---:|---:|
@@ -49,9 +49,9 @@ ASR 同时改了分段、前文条件、温度、语言探测和重试。因此�
 
 ~~~powershell
 python main.py "https://archive.fosdem.org/2025/schedule/event/fosdem-2025-5787-logical-replication-live-session-keep-on-streaming/" --prepare --download-model --trace
-python main.py .videomind/bench5787/lecture.webm --asr-lang en --prepare --trace
-python scripts/compare.py .videomind/bench5787/reference.srt evaluation/logical_replication.json
-python scripts/compare.py .videomind/bench5787/reference.srt evaluation/logical_replication.json --rewrite
+python main.py E:/VIDEOMIND_DATA/evaluation/bench5787/lecture.webm --asr-lang en --prepare --trace
+python scripts/compare.py E:/VIDEOMIND_DATA/evaluation/bench5787/reference.srt E:/VIDEOMIND_DATA/evaluation/labels/logical_replication.json
+python scripts/compare.py E:/VIDEOMIND_DATA/evaluation/bench5787/reference.srt E:/VIDEOMIND_DATA/evaluation/labels/logical_replication.json --rewrite
 python -m unittest discover -s agent/tests -t agent -v
 ~~~
 

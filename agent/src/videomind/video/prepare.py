@@ -41,7 +41,7 @@ def convert(video, args, output):
 
 
 def subtitles(video, explicit=None, model_name="fun-asr-realtime", refresh=False, *, workspace=None,
-              incremental=False):
+              incremental=False, allow_silent=False):
     sidecar = explicit or video.with_suffix(".srt")
     if explicit or sidecar.is_file():
         return read_srt(sidecar), sidecar
@@ -70,6 +70,8 @@ def subtitles(video, explicit=None, model_name="fun-asr-realtime", refresh=False
                 output.replace(embedded)
                 return cues, embedded
         if not any(s["codec_type"] == "audio" for s in tracks):
+            if allow_silent and any(s["codec_type"]=="video" for s in tracks):
+                return [], None
             raise ValueError("没有可用字幕或音轨，请用 --srt 指定字幕")
         if incremental:
             duration = duration_of(info.get("format", {}).get("duration"))

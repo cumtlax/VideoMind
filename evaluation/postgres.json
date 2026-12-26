@@ -1,7 +1,0 @@
-[
-  {"query":"star join", "windows":[[1080,1119],[2412,2414]]},
-  {"query":"parallel queries", "windows":[[1650,1654]]},
-  {"query":"bitmap index scans", "windows":[[1774,1786]]},
-  {"query":"parallel index builds", "windows":[[2122,2125]]},
-  {"query":"sourdough fermentation", "windows":[]}
-]

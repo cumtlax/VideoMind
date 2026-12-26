@@ -1,0 +1,93 @@
+import os
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from videomind.rag.hybrid import search
+from videomind.rag.rerank import fuse
+from videomind.storage.v24_database import initialize
+from videomind.storage.v24_repositories import (
+    ConversationRepository,
+    PartRepository,
+    SegmentRepository,
+    TaskRepository,
+    UserRepository,
+)
+from videomind.v24_tools import V24ToolContext, build_tools
+from videomind.workflow.index import IndexService
+
+
+class RankingTests(unittest.TestCase):
+    def test_rrf_rewards_shared_hit(self):
+        self.assertEqual(fuse([1, 2], [3, 2])[0], 2)
+
+    def test_keyword_fallback_and_repeat_filter(self):
+        rows = [
+            (uuid4(), kind, i * 1000, i * 1000 + 900, "空值缓存")
+            for i, kind in enumerate(["ASR", "ASR", "OCR", "SUMMARY"])
+        ]
+        with patch("videomind.rag.hybrid.query_vector", side_effect=ValueError):
+            result = search(rows, "空值缓存")
+        self.assertIn("降级", result.status)
+        self.assertCountEqual([r[1] for r in result.hits], ["ASR", "OCR"])
+
+    def test_neighbor_expansion(self):
+        rows = [
+            (uuid4(), "SUBTITLE", a, a + 1000, text)
+            for a, text in [(0, "引入"), (1000, "滑动窗口"), (2000, "下一步"), (70000, "无关内容")]
+        ]
+        result = search(rows, "滑动窗口", hybrid=False)
+        self.assertEqual(result.hits[0], rows[1])
+        self.assertIn(rows[2], result.hits)
+        self.assertNotIn(rows[-1], result.hits)
+
+
+@unittest.skipUnless(os.getenv("VIDEOMIND_TEST_DSN"), "需要独立 pgvector 测试库")
+class PgvectorTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                VIDEOMIND_POSTGRES_DSN=os.environ["VIDEOMIND_TEST_DSN"],
+                VIDEOMIND_SCHEMA="videomind_v24_rag_test",
+            )
+        )
+        initialize()
+        self.session = ConversationRepository().create(UserRepository().get_or_create("rag"))
+        self.video, self.task, _ = TaskRepository().register(
+            self.session, str(uuid4()), "LOCAL", "课程", "config"
+        )
+        part = PartRepository().create(self.task, self.video, 0, 0, 60000, status="READY")
+        for i, (kind, text) in enumerate(
+            [
+                ("SUBTITLE", "空值缓存 60 秒。"),
+                ("OCR", "Excel 数据透视表"),
+                ("FRAME_DESCRIPTION", "一只金毛犬在海边奔跑"),
+                ("ASR", "今天学习量子力学"),
+            ]
+        ):
+            SegmentRepository().create(self.video, kind, i * 10000, i * 10000 + 1000, text, part_id=part)
+        self.rows = SegmentRepository().evidence(self.session, self.task)
+
+    def test_real_e5_pgvector_and_reindex(self):
+        index = IndexService()
+        self.assertGreaterEqual(index.backfill(), 4)
+        self.assertEqual(index.backfill(), 0)
+        result = search(self.rows, "A golden retriever running on the beach", expand=False)
+        self.assertFalse(result.ranks["BM25"])
+        self.assertIn("pgvector", result.status)
+        self.assertEqual(result.hits[0][1], "FRAME_DESCRIPTION")
+        self.assertEqual(result.hits[0][2], 20000)
+
+    def test_scope_point_and_type(self):
+        self.assertFalse(SegmentRepository().evidence(uuid4(), self.task))
+        ctx = V24ToolContext(self.session, self.video)
+        tool = next(x for x in build_tools(ctx) if x.name == "search_video")
+        result = tool.invoke(
+            {"query": "数据透视表", "segment_type": "OCR", "start_ms": 10000, "end_ms": 11000}
+        )
+        self.assertIn("数据透视表", result)
+        self.assertEqual([r["type"] for r in ctx.refs.values()], ["OCR"])
+        self.assertIn(
+            "没有匹配", tool.invoke({"query": "数据透视表", "segment_type": "OCR", "end_ms": 10000})
+        )

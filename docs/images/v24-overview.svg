@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="450" viewBox="0 0 880 450" role="img" aria-labelledby="title desc">
+  <title id="title">VideoMind 视频处理与问答</title>
+  <desc id="desc">左侧后台逐段解析视频，把字幕、关键画面和时间戳存入资料库。右侧 Agent 从资料库检索并核实证据，回答用户问题。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M1 1 6 4 1 7" fill="none" stroke="#52667b" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></marker>
+  </defs>
+  <rect width="880" height="450" rx="20" fill="#f7f9fc"/>
+  <g font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" text-anchor="middle" fill="#172b41">
+    <g font-size="23" font-weight="bold">
+      <text x="208" y="45" fill="#2059ad">后台处理视频</text>
+      <text x="672" y="45" fill="#08745c">Agent 回答问题</text>
+    </g>
+    <g stroke-width="1.5">
+      <g fill="white" stroke="#c6d6eb">
+        <rect x="48" y="72" width="320" height="64" rx="12"/>
+        <rect x="48" y="182" width="320" height="84" rx="12"/>
+      </g>
+      <g fill="white" stroke="#b8dcd2">
+        <rect x="512" y="72" width="320" height="64" rx="12"/>
+        <rect x="512" y="182" width="320" height="84" rx="12"/>
+      </g>
+      <rect x="48" y="316" width="320" height="96" rx="12" fill="#e3eeff" stroke="#b6cff4"/>
+      <rect x="512" y="316" width="320" height="96" rx="12" fill="#daf4eb" stroke="#a6dccb"/>
+    </g>
+    <g fill="none" stroke="#52667b" stroke-width="2" marker-end="url(#arrow)">
+      <path d="M208 142V172"/>
+      <path d="M208 272V306"/>
+      <path d="M672 142V172"/>
+      <path d="M672 272V306"/>
+      <path d="M374 364H436Q448 364 448 352V236Q448 224 460 224H502"/>
+    </g>
+    <g font-size="20">
+      <text x="208" y="111">上传文件或粘贴链接</text>
+      <text x="672" y="111">用户提问</text>
+      <text x="208" y="218" font-weight="bold">逐段解析视频</text>
+      <text x="672" y="218" font-weight="bold">查找并核实证据</text>
+      <text x="208" y="357" font-weight="bold" fill="#2059ad">视频资料库</text>
+      <text x="672" y="357" font-weight="bold" fill="#08745c">给出回答</text>
+    </g>
+    <g font-size="16" fill="#455b72">
+      <text x="208" y="246">读取字幕、识别语音、提取画面</text>
+      <text x="672" y="246">按问题定位原文或回看画面</text>
+      <text x="208" y="386">字幕、关键画面、时间戳</text>
+      <text x="672" y="386">按需附时间点、笔记或演示</text>
+      <rect x="392" y="277" width="112" height="34" rx="17" fill="#f7f9fc"/>
+      <text x="448" y="300">读取资料</text>
+    </g>
+  </g>
+</svg>

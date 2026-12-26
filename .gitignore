@@ -2,8 +2,9 @@
 .venv/
 .venv-*/
 __pycache__/
+.ruff_cache/
 *.mp4
-!examples/demo.mp4
+!agent/tests/fixtures/demo.mp4
 *.mkv
 *.mov
 *.webm
@@ -16,3 +17,4 @@ dialogs.sqlite3*
 build/
 dist/
 /outputs/demos/
+/outputs/notes/

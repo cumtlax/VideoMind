@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "videomind-agent"
-version = "0.23.0"
-description = "VideoMind video question answering core"
+version = "0.24.0"
+description = "VideoMind long-video analysis agent"
 requires-python = ">=3.12"
 dependencies = [
     "pydantic>=2,<3",
@@ -25,10 +25,12 @@ dependencies = [
     "psycopg[binary]>=3.2,<4",
     "psycopg-pool>=3.2,<4",
     "pgvector>=0.4,<1",
+    "pika>=1.3,<2",
 ]
 
 [project.scripts]
-videomind = "videomind.cli:run"
+videomind = "videomind.v24_cli:run"
+videomind-worker = "videomind.worker:run"
 
 [tool.setuptools.packages.find]
 where = ["agent/src"]

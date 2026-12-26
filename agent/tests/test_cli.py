@@ -12,7 +12,7 @@ from tests.test_review import CUES, GOOD, scripted
 from tests.test_overview import summary_model
 from tests.test_evidence import request
 
-EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
+EXAMPLES = Path(__file__).resolve().parent / "fixtures"
 
 
 class CliTests(unittest.TestCase):

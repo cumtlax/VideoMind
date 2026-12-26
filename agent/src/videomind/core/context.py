@@ -119,6 +119,10 @@ def fit(messages, limit, schema=0):
             content = "\n".join(kept) or "重复字幕见后续工具结果。"
             if len(content) < len(msg.content):
                 replace(i, msg.model_copy(update={"content": content}))
+    # 优先移除低相关度召回记录，再裁剪近期问答。保留原始工具协议。
+    for i in background:
+        if total > limit and (rows[i].id or "").startswith("vm-recap-"):
+            replace(i)
     rounds = [i for i, msg in enumerate(rows) if isinstance(msg, AIMessage) and msg.tool_calls]
     for n in sorted(pairs, reverse=True):
         if total <= limit:
@@ -127,7 +131,7 @@ def fit(messages, limit, schema=0):
             for i in pairs[n]:
                 replace(i)
     for i in reversed(background):
-        if total > limit and ((rows[i].id or "").startswith("vm-recap-") or rows[i].id == "vm-summary"):
+        if total > limit and rows[i] is not None and ((rows[i].id or "").startswith("vm-recap-") or rows[i].id == "vm-summary"):
             replace(i)
     for start, end in zip(rounds, rounds[1:]):
         if total <= limit:

@@ -11,7 +11,7 @@ from videomind.core.evidence import render
 from videomind.video.media import read_srt, interval
 from videomind.rag.retrieval import search
 
-ROOT = Path(__file__).resolve().parents[2] / "examples"
+ROOT = Path(__file__).resolve().parent / "fixtures"
 cues = read_srt(ROOT / "demo.srt")
 
 

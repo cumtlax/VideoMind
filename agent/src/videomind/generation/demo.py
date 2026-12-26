@@ -121,7 +121,7 @@ def generate_demo(question, **kwargs):
     return build_demo(question, **kwargs)[0]
 
 
-def build_demo(question, *, model=None, cues=(), history=(), index=None, link=None, previous=None):
+def build_demo(question, *, model=None, cues=(), history=(), index=None, link=None, previous=None, output_dir=None):
     kind = topic(question)
     if previous and not kind and previous["kind"] in TOPICS:
         kind = previous["kind"]
@@ -140,7 +140,7 @@ def build_demo(question, *, model=None, cues=(), history=(), index=None, link=No
     for name in ("demo.css", "algorithm.js", "player.js"):
         page = page.replace("{{" + name + "}}", assets.joinpath(name).read_text(encoding="utf-8"))
     payload = json.dumps(spec, ensure_ascii=False).replace("<", r"\u003c").replace(">", r"\u003e")
-    folder = Path("outputs/demos")
+    folder = Path(output_dir) if output_dir else Path("outputs/demos")
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{spec['kind']}-{uuid4().hex[:10]}.html"
     with path.open("x", encoding="utf-8") as f:

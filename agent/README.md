@@ -4,7 +4,7 @@
 
 ~~~powershell
 uv sync --locked
-uv run videomind examples/demo.srt --search "空值缓存"
+uv run videomind --session demo
 uv run --locked python -m unittest discover -s agent/tests -t agent -v
 ~~~
 

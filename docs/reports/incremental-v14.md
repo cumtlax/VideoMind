@@ -14,7 +14,7 @@
 | 重建处理对象并复用完整缓存 | 1.703 秒 |
 | 热启动新增向量 | 0 |
 
-在 [logical_replication.json](../../evaluation/logical_replication.json) 的 12 个英文正例上，按原片时间窗计算 Recall@5 为 91.67%，MRR@5 为 0.8083。只统计直接检索的前五条，未计入额外补充的相邻原文。该组样本较小，未测量逐字转写正确率。
+在 [logical_replication.json](../evaluation.md) 的 12 个英文正例上，按原片时间窗计算 Recall@5 为 91.67%，MRR@5 为 0.8083。只统计直接检索的前五条，未计入额外补充的相邻原文。该组样本较小，未测量逐字转写正确率。
 
 以上为一次本机观测。计时从媒体探测开始，不含 Python 进程启动、依赖导入、首次模型下载、场景扫描、平台传输和聊天模型生成。不同阶段与测试、开发任务共享本机资源，未做严格的跨版本测速。
 
@@ -33,8 +33,8 @@
 将以下路径换成没有配套字幕的教学视频。第一条进入交互模式，出现提示时可输入 /progress 和问题。第二条展示指定范围内的离线检索。第三条只运行增量回归测试。
 
 ~~~powershell
-.\.venv\Scripts\python.exe main.py .videomind/bench5787/lecture.webm --asr-lang en --trace
-.\.venv\Scripts\python.exe main.py .videomind/bench5787/lecture.webm --asr-lang en --range 15:00 16:30 --search "database" --trace
+.\.venv\Scripts\python.exe main.py E:/VIDEOMIND_DATA/evaluation/bench5787/lecture.webm --asr-lang en --trace
+.\.venv\Scripts\python.exe main.py E:/VIDEOMIND_DATA/evaluation/bench5787/lecture.webm --asr-lang en --range 15:00 16:30 --search "database" --trace
 .\.venv\Scripts\python.exe -X utf8 -m unittest discover -s agent/tests -t agent -p test_incremental.py -v
 ~~~
 

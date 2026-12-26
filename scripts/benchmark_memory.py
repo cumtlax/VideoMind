@@ -4,7 +4,7 @@ import argparse
 import json
 import os
 from contextlib import closing
-from pathlib import Path
+from evaluation_paths import labels as label_path, transcript
 
 from videomind.core.decision import video_task
 from videomind.memory import Memory
@@ -62,8 +62,8 @@ def benchmark(m, encoder=None):
 
 def lecture(m, name, encoder):
     """用真实字幕模拟学习历史，每五条字幕构成一轮，按已有时间标注评测。"""
-    cues = read_srt(Path(".videomind/dataset") / (name + ".srt"))
-    labels = json.loads((Path("evaluation") / (name + ".json")).read_text(encoding="utf8"))
+    cues = read_srt(transcript(name))
+    labels = json.loads(label_path(name).read_text(encoding="utf8"))
     chunks = {}
     for i in range(0, len(cues), 5):
         group = cues[i : i + 5]
