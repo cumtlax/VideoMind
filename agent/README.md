@@ -1,11 +1,10 @@
 # Python Agent
 
-核心代码位于 src/videomind/，测试位于 tests/。请在仓库根目录运行命令，便于复用 .videomind/ 模型、缓存和 `.env` 连接配置。
+运行入口在项目根目录。
 
-~~~powershell
-uv sync --locked
-uv run videomind --session demo
-uv run --locked python -m unittest discover -s agent/tests -t agent -v
-~~~
+```powershell
+uv run main.py --session study
+uv run worker.py
+```
 
-环境和依赖统一由根目录的 [pyproject.toml](../pyproject.toml) 和 [uv.lock](../uv.lock) 管理。请先[配置数据库](../docs/guide.md#记忆与上下文)，测试时设置指向独立测试库的 VIDEOMIND_TEST_DSN。
+核心代码位于 `src/videomind/`，测试位于 `tests/`。详细架构和使用方式见项目根目录的 `README.md`、`docs/architecture.md` 和 `建议.md`。

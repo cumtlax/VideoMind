@@ -1,1 +1,0 @@
-"""VideoMind utils."""

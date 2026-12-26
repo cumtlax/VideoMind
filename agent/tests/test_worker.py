@@ -1,0 +1,143 @@
+"""真实 PostgreSQL，隔离 schema，手动推进重试时间，不向日常队列发布。"""
+
+import os
+import random
+import string
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from videomind.cli.app import VideoMindCLI
+from videomind.storage import cache
+from videomind.storage.database import (
+    DatabaseError,
+    connection,
+    initialize,
+    upgrade_worker_index,
+    worker_lock,
+)
+from videomind.storage.repositories import PartRepository, SegmentRepository
+from videomind.workflow.queue import TaskMessage
+from videomind.workflow.worker import VideoWorker
+
+
+@unittest.skipUnless(os.getenv("VIDEOMIND_TEST_DSN"), "需要独立测试库")
+class WorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                VIDEOMIND_POSTGRES_DSN=os.environ["VIDEOMIND_TEST_DSN"],
+                VIDEOMIND_SCHEMA="worker_" + uuid4().hex,
+            )
+        )
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(cache, "ROOT", folder / "cache"))
+        initialize()
+        self.session = VideoMindCLI(uuid4().hex).conversation_id
+        self.queue = Mock()
+        self.worker = VideoWorker(queue=self.queue)
+        self.tasks = self.worker.tasks
+        self.path = folder / "test.srt"
+        self.path.write_text("bad", encoding="utf-8")
+        self.video, self.task, _ = self.tasks.register(self.session, str(self.path), "LOCAL", "test", "v1")
+
+    def send(self, generation=1):
+        return self.worker.process(TaskMessage(self.task, generation).body())
+
+    def test_upgrade_long_text_and_duplicate(self):
+        part = PartRepository().create(self.task, self.video, 0, 0, 90000)
+        repo = SegmentRepository()
+        with connection() as db:
+            db.execute("DROP INDEX segments_per_part_digest")
+            db.execute("DROP FUNCTION segment_digest(text)")
+            db.execute("""CREATE UNIQUE INDEX segments_per_part ON video_segments
+                       (video_id,part_id,segment_type,source_start_ms,source_end_ms,content)""")
+            db.execute(
+                """INSERT INTO video_segments(id,video_id,part_id,segment_type,source_start_ms,source_end_ms,content)
+                       VALUES(%s,%s,%s,'ASR',0,1000,'旧记录')""",
+                (uuid4(), self.video, part),
+            )
+        with worker_lock() as db:
+            upgrade_worker_index(db)
+            upgrade_worker_index(db)
+        initialize()
+        text = "长字幕" + "".join(random.Random(0).choices(string.ascii_letters, k=12000))
+        for kind in ("ASR", "OCR", "SUBTITLE", "FRAME_DESCRIPTION"):
+
+            def put(value, kind=kind):
+                return repo.create(self.video, kind, 0, 1000, value, part_id=part)
+
+            first = put(text)
+            self.assertEqual(first, put(text))
+            self.assertNotEqual(first, put(text + "尾"))
+        rows = repo.for_video(self.video)
+        self.assertEqual(len(rows), 9)
+        self.assertIn("旧记录", [row[5] for row in rows])
+        self.assertEqual(sum(row[5] == text for row in rows), 4)
+
+    def test_transient_exhaustion_and_stale_delivery(self):
+        def transient(*args, **kwargs):
+            with connection() as db:
+                db.execute("DO $$ BEGIN RAISE EXCEPTION USING ERRCODE='40001'; END $$")
+
+        self.worker.workflow.run = Mock(side_effect=transient)
+        for gen, seconds in enumerate([30, 120, 600], 1):
+            self.assertTrue(self.send(gen))
+            self.assertTrue(self.send(gen))
+            self.assertTrue(self.send(gen + 1))
+            self.assertEqual(self.worker.workflow.run.call_count, gen)
+            self.assertEqual(self.worker.publisher.republish_pending(), 0)
+            with connection() as db:
+                row = db.execute(
+                    """SELECT status,generation,delivery_state,
+                    extract(epoch from next_retry_at-updated_at) FROM video_tasks WHERE id=%s""",
+                    (self.task,),
+                ).fetchone()
+                self.assertEqual(row, ("RETRYING", gen + 1, "PENDING", seconds))
+                db.execute("UPDATE video_tasks SET next_retry_at=now() WHERE id=%s", (self.task,))
+            self.assertEqual(self.worker.publisher.republish_pending(), 1)
+            self.queue.publish.assert_called_with(TaskMessage(self.task, gen + 1))
+        self.assertFalse(self.send(4))
+        self.assertEqual(self.tasks.details(self.task).status, "FAILED")
+        self.assertEqual(self.worker.workflow.run.call_count, 4)
+        self.assertFalse(self.tasks.pending_delivery())
+
+    def test_permanent_sql_error_and_following_task(self):
+        def permanent(*args, **kwargs):
+            with connection() as db:
+                db.execute("DO $$ BEGIN RAISE EXCEPTION USING ERRCODE='54000'; END $$")
+
+        with patch.object(self.worker.workflow, "run", side_effect=permanent):
+            self.assertFalse(self.send())
+        self.assertEqual(self.tasks.details(self.task).status, "FAILED")
+        self.assertIn("54000", self.tasks.videos_for_conversation(self.session)[0].error_message)
+        self.path.write_text("1\n00:00:00,000 --> 00:00:10,000\n正常字幕\n", encoding="utf-8")
+        self.task = self.tasks.create(self.video, conversation_id=self.session, config_fingerprint="new")
+        self.assertTrue(self.send())
+        self.assertTrue(self.send())
+        self.assertEqual(self.tasks.details(self.task).status, "READY")
+
+    def test_invalid_subtitle_no_retry(self):
+        self.assertFalse(self.send())
+        self.assertEqual(self.tasks.details(self.task).status, "FAILED")
+        self.assertFalse(self.tasks.pending_delivery())
+
+    def test_uncommitted_failure_propagates_for_redelivery(self):
+        with (
+            patch.object(self.tasks, "record_failure", side_effect=DatabaseError(Mock(sqlstate="08006"))),
+            self.assertRaises(DatabaseError),
+        ):
+            self.send()
+        self.assertFalse(self.send())
+
+    def test_cancellation_wins(self):
+        def cancel(*args, **kwargs):
+            self.tasks.update(self.task, status="CANCELLED")
+            raise TimeoutError
+
+        self.worker.workflow.run = cancel
+        self.assertTrue(self.send())
+        self.assertEqual(self.tasks.details(self.task).status, "CANCELLED")

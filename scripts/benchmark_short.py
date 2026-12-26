@@ -1,4 +1,4 @@
-"""只读评测 v24 已解析的短视频。运行前同一会话中需包含这四个本地样本。"""
+"""只读评测 已解析的短视频。运行前同一会话中需包含这四个本地样本。"""
 
 import argparse
 from pathlib import Path
@@ -7,8 +7,8 @@ from time import perf_counter
 
 from videomind.config import load_environment
 from videomind.rag.hybrid import search
-from videomind.storage.v24_database import connection
-from videomind.storage.v24_repositories import (
+from videomind.storage.database import connection
+from videomind.storage.repositories import (
     SegmentRepository,
     TaskRepository,
     VideoRepository,

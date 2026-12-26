@@ -3,7 +3,7 @@
 from hashlib import sha256
 
 from videomind.rag.e5 import MODEL, encode
-from videomind.storage.v24_repositories import VectorRepository
+from videomind.storage.repositories import VectorRepository
 
 
 class IndexService:

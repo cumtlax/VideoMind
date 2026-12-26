@@ -1,6 +1,5 @@
 """在线单视频。外部链接只交给 yt-dlp，模型只能指定时间点。"""
 import json
-import math
 import re
 import shutil
 import subprocess
@@ -8,9 +7,9 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlsplit
 
+from videomind.storage import cache
 from videomind.video.captions import caption_tracks, choose_track, page_caption
 from videomind.video.media import extract, read_srt
 from videomind.video.prepare import subtitles
@@ -50,9 +49,9 @@ def canonical_url(url):
 def download_error(detail):
     msg = detail.lower()
     if any(word in msg for word in ("sign in", "login", "not a bot", "authentication")):
-        return "平台要求登录或验证。可提供有访问权限的 --cookies 文件，或用 --srt 指定字幕。"
+        return "平台要求登录或验证。请改用有权限访问的本地视频或 SRT 字幕文件。"
     if "fresh cookies" in msg or "cookies are needed" in msg:
-        return "平台要求有效的 Cookie。请先在浏览器正常打开视频，再用 --cookies 指定本地 Cookie 文件。"
+        return "平台要求有效的 Cookie。请改用有权限访问的本地视频或 SRT 字幕文件。"
     if re.search(r"\b429\b", msg):
         return ("平台返回限流（HTTP 429），请稍后再试。"
                 "若浏览器也出现验证，请先在浏览器完成平台验证；本程序无法保证受限链接可用。")
@@ -67,16 +66,10 @@ class OnlineVideo:
     def __init__(self, url, cookies=None, refresh=False):
         self.url = canonical_url(url)
         self.stem = sha256(self.url.encode()).hexdigest()[:24]
-        self.folder = Path(".videomind/sources") / self.stem
-        self.folder.mkdir(parents=True, exist_ok=True)
+        self.folder = cache.folder("sources",self.stem)
         self.cookies = cookies
         self.refresh = refresh
         self.info = None
-
-    def link(self, t):
-        if self.url.startswith(("https://www.youtube.com/watch?v=", "https://www.bilibili.com/video/")):
-            return f"{self.url}&t={int(t)}"
-        return ""
 
     def run(self, work, *args, timeout=90):
         command = [sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist",
@@ -88,7 +81,7 @@ class OnlineVideo:
             shutil.copyfile(self.cookies, work / "auth.txt")
             command.extend(["--cookies", "auth.txt"])
         try:
-            result = subprocess.run([*command, *args], cwd=work, capture_output=True,
+            result = subprocess.run([*command, *args], cwd=work, capture_output=True, check=False,
                                     timeout=timeout, encoding="utf-8", errors="replace")
         except subprocess.TimeoutExpired:
             raise ValueError("获取在线视频超时，请稍后重试") from None
@@ -98,7 +91,7 @@ class OnlineVideo:
 
     def metadata(self):
         if self.info is None:
-            with TemporaryDirectory(dir=self.folder) as tmp:
+            with cache.temporary() as tmp:
                 result = self.run(Path(tmp), "--dump-single-json", "--flat-playlist",
                                   "--ignore-no-formats-error", "--", self.url)
             info = json.loads(result.stdout)
@@ -125,21 +118,24 @@ class OnlineVideo:
         if explicit:
             return read_srt(explicit), explicit
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", language):
-            raise ValueError("--sub-lang 需要语言代码，如 zh、en 或 auto")
+            raise ValueError("字幕语言需要语言代码，如 zh、en 或 auto")
         caption = self.folder / f"captions-{language}.srt"
         speech = self.folder / f"cloud-v1-{language}-{model}.srt"
         if not self.refresh:
             cached = [p for p in (caption, speech) if p.is_file()]
             for path in sorted(cached, key=lambda p: p.stat().st_mtime_ns, reverse=True):
                 try:
-                    return read_srt(path), path
+                    cues=read_srt(path)
+                    cache.record(self.stem,"字幕",True)
+                    return cues,path
                 except ValueError:
                     pass
+        cache.record(self.stem,"字幕")
         info = self.metadata()
         for key, automatic in caption_tracks(info, language):
             print(f"读取平台字幕 {key}（{'自动' if automatic else '人工'}）", file=sys.stderr)
             # 每次尝试独立目录，避免前一个失败的字幕文件被误读。
-            with TemporaryDirectory(dir=self.folder) as tmp:
+            with cache.temporary() as tmp:
                 try:
                     path = self.captions(Path(tmp), key, automatic)
                     cues = read_srt(path)
@@ -148,7 +144,7 @@ class OnlineVideo:
                     continue
                 path.replace(caption)
                 return cues, caption
-        with TemporaryDirectory(dir=self.folder) as tmp:
+        with cache.temporary() as tmp:
             work = Path(tmp)
             if info.get("extractor", "").lower() in ("generic", "html5") and not info.get("direct"):
                 try:
@@ -170,7 +166,7 @@ class OnlineVideo:
                         probe = subprocess.run([
                             "ffprobe", "-v", "error", "-protocol_whitelist", "http,https,tcp,tls",
                             "-show_entries", "format=duration", "-of", "csv=p=0", self.url
-                        ], capture_output=True, timeout=15)
+                        ], capture_output=True, check=False, timeout=15)
                         if not probe.returncode:
                             duration = duration_of(probe.stdout)
                     except (OSError, subprocess.TimeoutExpired):
@@ -179,8 +175,6 @@ class OnlineVideo:
                     parts = Segments(self, self.folder, duration, model,
                                      self.refresh, track=language)
                     return parts, parts.folder
-                if incremental == "range":
-                    raise ValueError("平台未提供时长，无法按需取音轨。请指定字幕或使用 --full-audio。")
             print("未取得可用字幕，获取音轨并调用百炼转写。无独立音轨时可能下载完整媒体。", file=sys.stderr)
             self.run(work, "-f", "bestaudio/best", "-o", "audio.%(ext)s",
                      "--", self.url, timeout=1800)
@@ -201,31 +195,27 @@ class OnlineVideo:
             raise ValueError("未获取到音频片段")
         # 部分站点忽略区间参数，此时不可将片头内容错误标注为请求时间。
         probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                                "-of", "csv=p=0", str(path.resolve())], capture_output=True, timeout=20)
+                                "-of", "csv=p=0", str(path.resolve())], capture_output=True, check=False, timeout=20)
         duration = duration_of(probe.stdout)
         if duration is not None and duration > end - start + 2:
             raise ValueError("平台未按指定范围返回音频")
         return path
 
-    def frame(self, t):
-        if not math.isfinite(t) or not 0 <= t < 360000:
-            raise ValueError("抽帧时间无效")
-        data = self.frames([t]).get(t)
-        if not data:
-            raise ValueError("未取得指定位置的画面")
-        return data
-
     def frames(self, timestamps):
+        with cache.lock("frames-"+self.stem):
+            return self._frames(timestamps)
+
+    def _frames(self, timestamps):
         found, groups = {}, []
         for t in sorted(set(timestamps)):
             if not 0 <= t < 360000:
                 continue
-            path = self.folder / f"frame-{round(t*1000)}.jpg"
-            if path.exists() and not self.refresh:
-                data = path.read_bytes()
-                if data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9"):
-                    found[t] = data
-                    continue
+            path = cache.folder("frames",self.stem) / f"frame-{round(t*1000)}.jpg"
+            data = None if self.refresh else cache.jpeg(path)
+            cache.record(self.stem,"截图",bool(data))
+            if data:
+                found[t]=data
+                continue
             if not groups or t - groups[-1][-1] > 4 or t - groups[-1][0] > 10:
                 groups.append([])
             groups[-1].append(t)
@@ -247,7 +237,7 @@ class OnlineVideo:
         if not group:
             return {}
         start = group[0]
-        with TemporaryDirectory(dir=self.folder) as tmp:
+        with cache.temporary() as tmp:
             work = Path(tmp)
             self.run(work, "-f", "bv[height<=720]/b[height<=720]/bv/b",
                      "--download-sections", f"*{start:.3f}-{group[-1]+2:.3f}", "--force-keyframes-at-cuts",
@@ -263,6 +253,6 @@ class OnlineVideo:
                     continue
                 staged = work / "preview.jpg"
                 staged.write_bytes(data)
-                staged.replace(self.folder / f"frame-{round(t*1000)}.jpg")
+                staged.replace(cache.folder("frames",self.stem) / f"frame-{round(t*1000)}.jpg")
                 result[t] = data
             return result

@@ -42,3 +42,15 @@ def require(row, mode, start=None, end=None):
     if row.status in ("FAILED", "CANCELLED", "READY"):
         raise ValueError("任务已结束且未覆盖所需资料，请重新提交视频或调整区间。")
     raise AwaitVideo(row, mode, start, end)
+
+
+def require_all(requests, check=require):
+    """先检查全部目标。任何目标永久失败时不再等待其他目标。"""
+    waiting = None
+    for row, spec in requests:
+        try:
+            check(row, **spec)
+        except AwaitVideo as exc:
+            waiting = waiting or exc
+    if waiting:
+        raise waiting

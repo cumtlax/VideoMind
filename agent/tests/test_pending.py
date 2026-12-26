@@ -1,0 +1,333 @@
+"""阶段 7。使用真实 PostgreSQL 和可控模型，模拟分段完成、进程退出和重投。"""
+
+import os
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from langchain_core.messages import AIMessage
+from videomind.cli.app import VideoMindCLI
+from videomind.storage import pending
+from videomind.storage.database import initialize
+from videomind.storage.repositories import (
+    PartRepository,
+    SegmentRepository,
+    TaskRepository,
+)
+from videomind.workflow import resume
+from videomind.workflow.coverage import covered
+
+
+def call(name, **args):
+    return AIMessage(content="", tool_calls=[{"id": "call", "name": name, "args": args}])
+
+
+class CoverageTests(unittest.TestCase):
+    def test_gap_and_adjacent(self):
+        self.assertFalse(covered([[0, 2000], [3000, 6000]], 1000, 5000))
+        self.assertTrue(covered([[2000, 5000], [0, 2000]], 1000, 5000))
+
+
+@unittest.skipUnless(os.environ.get("VIDEOMIND_TEST_DSN"), "需要独立测试库")
+class PendingTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                VIDEOMIND_POSTGRES_DSN=os.environ["VIDEOMIND_TEST_DSN"],
+                VIDEOMIND_SCHEMA="pending_" + uuid4().hex,
+            )
+        )
+        initialize()
+        self.cli = VideoMindCLI(uuid4().hex)
+        self.session = self.cli.conversation_id
+        self.repo = TaskRepository()
+        self.video, self.task, _ = self.repo.register(self.session, str(uuid4()), "LOCAL", "缓存", "demo")
+        self.cli.current_video_id = self.video
+        self.cli.model = Mock()
+        self.cli.model.invoke.return_value = AIMessage(content='{"verdict":"supported"}')
+        self.invoke = self.cli.model.bind_tools.return_value.invoke
+        self.start = call("get_video_content", start_ms=0, end_ms=10000)
+        self.end = call("get_video_content", start_ms=90000, end_ms=100000)
+        self.reply = AIMessage(content='{"answer":"空值缓存 60 秒。","sources":[{"id":"S0001"}]}')
+        self.part(0)
+
+    def part(self, n):
+        part = PartRepository().create(self.task, self.video, n, n * 90000, (n + 1) * 90000, status="READY")
+        SegmentRepository().create(
+            self.video,
+            "SUBTITLE",
+            n * 90000,
+            n * 90000 + 9000,
+            "空值缓存 60 秒。",
+            part_id=part,
+        )
+        self.repo.update(self.task, status="PARTIAL", total_parts=3, completed_parts=n + 1)
+
+    def queue(self):
+        self.invoke.side_effect = [self.end]
+        return self.cli.ask("90 到 100 秒讲了什么")
+
+    def test_usage_includes_tools_review_and_resets(self):
+        self.cli.trace = True
+        self.start.usage_metadata = {"input_tokens":1000,"output_tokens":12,"total_tokens":1012}
+        self.reply.response_metadata = {"token_usage":{"prompt_tokens":200,"completion_tokens":21}}
+        self.cli.model.invoke.return_value.usage_metadata = {"input_tokens":50,"output_tokens":3,"total_tokens":53}
+        self.invoke.side_effect = [self.start,self.reply,self.end]
+        with redirect_stderr(StringIO()) as log:
+            answer = self.cli.ask("前十秒讲了什么")
+            self.cli.ask("后面呢")
+        self.assertNotIn("主模型调用",answer)
+        self.assertNotIn("主模型调用", self.cli.command("/history"))
+        first, second = [line for line in log.getvalue().splitlines() if "[本轮]" in line]
+        self.assertIn("主模型调用 3/",first)
+        self.assertIn("输入 1,250 · 输出 36 · 合计 1,286 tokens",first)
+        self.assertIn("未收到 Token 用量",second)
+        self.assertNotIn("1,286",second)
+
+    def test_no_trace_by_default(self):
+        self.invoke.side_effect = [self.start,self.reply]
+        with redirect_stderr(StringIO()) as log:
+            self.cli.ask("前十秒讲了什么")
+        self.assertNotIn("主模型调用",log.getvalue())
+
+    def test_trace_failure_reports_only_known_usage(self):
+        self.cli.trace=True
+        self.start.usage_metadata={"input_tokens":15,"output_tokens":2,"total_tokens":17}
+        self.invoke.side_effect=[self.start,TimeoutError("timeout")]
+        with redirect_stderr(StringIO()) as log,self.assertRaises(TimeoutError):
+            self.cli.ask("前十秒讲了什么")
+        self.assertIn("仅统计已返回用量的 1/2 次",log.getvalue())
+        self.assertIn("合计 17 tokens",log.getvalue())
+
+    def test_background_usage_delivered_once_after_restart(self):
+        self.cli.trace=True
+        with redirect_stderr(StringIO()):
+            self.queue()
+        self.part(1)
+        self.invoke.side_effect=[self.end,self.reply]
+        for reply in (self.end,self.reply,self.cli.model.invoke.return_value):
+            reply.usage_metadata={"input_tokens":10,"output_tokens":1,"total_tokens":11}
+        resume.scan(lambda req:resume.answer(req,lambda:self.cli.model))
+        restarted=VideoMindCLI(self.cli.session,trace=True)
+        with redirect_stdout(StringIO()) as out,redirect_stderr(StringIO()) as log:
+            restarted.notifications()
+            restarted.notifications()
+        self.assertIn("60 秒",out.getvalue())
+        self.assertNotIn("tokens",out.getvalue())
+        self.assertEqual(log.getvalue().count("[后台续答]"),1)
+        self.assertIn("合计 33 tokens",log.getvalue())
+
+    def test_partial_and_resume_in_original_session(self):
+        self.invoke.side_effect = [self.start, self.reply]
+        answer = self.cli.ask("前十秒讲了什么")
+        self.assertIn("60 秒", answer)
+        self.assertIn("仅依据", answer)
+        self.assertIn("问题已保存", self.queue())
+        self.assertIn("无需重复", self.queue())
+        self.assertEqual(len(pending.waiting()), 1)
+        model = Mock()
+        model.invoke.return_value = AIMessage(content='{"verdict":"supported"}')
+        model.bind_tools.return_value.invoke.side_effect = [self.end, self.reply]
+
+        def respond(req):
+            return resume.answer(req, lambda: model)
+
+        resume.scan(respond)
+        model.bind_tools.assert_not_called()
+        other, _, _ = self.repo.register(self.session, str(uuid4()), "LOCAL", "其他", "new")
+        self.part(1)
+        resume.scan(respond)
+        resume.scan(respond)
+        model.bind_tools.assert_called_once()
+        restarted = VideoMindCLI(self.cli.session)
+        self.assertEqual(restarted.current_video_id, other)
+        turns = restarted.store.turns([self.video])
+        self.assertEqual(len(turns), 2)
+        self.assertEqual(turns[-1].evidence[0]["start_ms"], 90000)
+        self.assertEqual(len(pending.notices(self.session)), 1)
+        with patch("builtins.print") as output:
+            restarted.notifications()
+            restarted.notifications()
+            output.assert_called_once()
+
+    def test_full_wait_restart_and_clear(self):
+        self.invoke.side_effect = [call("create_output", type="summary")]
+        self.assertIn("自动回答", self.cli.ask("概括整段视频"))
+        responder = Mock()
+        resume.scan(responder)
+        responder.assert_not_called()
+        req = pending.waiting()[0]
+        self.assertTrue(pending.claim(req))
+        self.assertFalse(pending.claim(req))
+        pending.recover()
+        self.assertTrue(pending.claim(req))
+        self.cli.store.clear(self.cli.store.version())
+        self.assertFalse(pending.finish(req, "迟到的结果"))
+        self.assertFalse(self.cli.store.turns())
+
+    def test_failure_and_retry(self):
+        self.queue()
+        self.repo.update(self.task, status="FAILED")
+        model = Mock()
+        resume.scan(model)
+        model.assert_not_called()
+        self.assertEqual(pending.notices(self.session)[0][3], "FAILED")
+        self.repo.update(self.task, status="PARTIAL")
+        self.assertIn("问题已保存", self.queue())
+        self.part(1)
+        resume.scan(Mock(side_effect=ValueError()))
+        self.assertEqual(len(pending.notices(self.session)), 2)
+
+    def test_foreground_survives_background_commit(self):
+        self.queue()
+        self.part(1)
+        snapshot = self.cli.store.clear_snapshot()
+
+        def foreground(messages):
+            with ThreadPoolExecutor(1) as executor:
+                executor.submit(resume.scan, lambda req: ("后台回答", [], [])).result(timeout=10)
+            return AIMessage(content='{"chat":"前台回答"}')
+
+        self.cli.model.invoke.return_value = AIMessage(content='{"verdict":"chat"}')
+        self.invoke.side_effect = foreground
+        self.assertEqual(self.cli.ask("你好"), "前台回答")
+        self.assertEqual([t.answer for t in self.cli.store.turns()], ["后台回答", "前台回答"])
+        with self.assertRaisesRegex(ValueError, "重新确认"):
+            self.cli.store.clear(*snapshot)
+        self.assertEqual(len(self.cli.store.turns()), 2)
+
+    def test_parallel_append_and_clear_barrier(self):
+        store = self.cli.store
+        version = store.version()
+        with ThreadPoolExecutor(2) as executor:
+            jobs = [
+                executor.submit(store.save, self.video, str(i), str(i), [], version=version)
+                for i in range(2)
+            ]
+            for job in jobs:
+                job.result(timeout=10)
+        self.assertEqual({t.answer for t in store.turns()}, {"0", "1"})
+        store.clear(store.version())
+        with self.assertRaises(ValueError):
+            store.save(self.video, "旧问题", "迟到", [], version=version)
+        self.assertFalse(store.turns())
+
+    def test_compare_data_ready_at_different_times(self):
+        other, task, _ = self.repo.register(self.session, str(uuid4()), "LOCAL", "第二个", "new")
+        self.cli.current_video_id = other
+        pair = AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "id": "a",
+                    "name": "get_video_content",
+                    "args": {"video_id": "1", "start_ms": 90000, "end_ms": 100000},
+                },
+                {
+                    "id": "b",
+                    "name": "get_video_content",
+                    "args": {"video_id": "2", "start_ms": 0, "end_ms": 10000},
+                },
+            ],
+        )
+        self.invoke.side_effect = [pair, pair]
+        self.assertIn("问题已保存", self.cli.ask("对比两个视频"))
+        self.assertIn("无需重复", self.cli.ask("对比两个视频"))
+        (req,) = pending.waiting()
+        self.assertEqual(req.spec["tasks"], {str(self.video): str(self.task), str(other): str(task)})
+        self.assertIn("对比两个视频", self.cli.command("/progress"))
+        self.assertTrue(pending.for_task(self.session, self.task))
+        self.part(1)
+        wait = Mock()
+        resume.scan(wait)
+        wait.assert_not_called()
+        p = PartRepository().create(task, other, 0, 0, 10000, status="READY")
+        SegmentRepository().create(other, "SUBTITLE", 0, 9000, "讲解键盘", part_id=p)
+        self.repo.update(task, status="READY", total_parts=1, completed_parts=1)
+        self.repo.select_video(self.session, self.video)
+        self.invoke.side_effect = [
+            pair,
+            AIMessage(content='{"answer":"分别讨论缓存和键盘","sources":[{"id":"S0001"},{"id":"S0002"}]}'),
+        ]
+        resume.scan(lambda req: resume.answer(req, lambda: self.cli.model))
+        resume.scan(wait)
+        wait.assert_not_called()
+        (turn,) = self.cli.store.turns()
+        self.assertEqual(set(turn.scope), {other, self.video})
+        self.assertEqual([e["start_ms"] for e in turn.evidence], [90000, 0])
+        self.assertEqual(VideoMindCLI(self.cli.session).current_video_id, self.video)
+        self.assertFalse(pending.for_task(self.session, task))
+
+    def test_already_failed_second_read_does_not_queue_partial_comparison(self):
+        _, task, _ = self.repo.register(self.session, str(uuid4()), "LOCAL", "另一个", "new")
+        self.repo.update(task, status="FAILED")
+        self.invoke.return_value = AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "id": "a",
+                    "name": "get_video_content",
+                    "args": {"video_id": "1", "start_ms": 90000, "end_ms": 100000},
+                },
+                {"id": "b", "name": "get_video_content", "args": {"video_id": "2"}},
+            ],
+        )
+        with self.assertRaisesRegex(ValueError, "任务已结束"):
+            self.cli.ask("比较两段")
+        self.assertFalse(pending.waiting())
+
+    def test_second_failed_video_is_not_hidden_by_first_wait(self):
+        _, task, _ = self.repo.register(self.session, str(uuid4()), "LOCAL", "另一个", "new")
+        self.invoke.side_effect = [
+            call(
+                "search_video",
+                query="缓存",
+                video_ids=["1", "2"],
+                start_ms=90000,
+                end_ms=100000,
+            )
+        ]
+        self.cli.ask("比较两段")
+        self.repo.update(task, status="FAILED")
+        responder = Mock()
+        resume.scan(responder)
+        responder.assert_not_called()
+        self.assertFalse(pending.waiting())
+        self.assertEqual(pending.notices(self.session)[0][3], "FAILED")
+
+    def test_same_question_distinct_ranges(self):
+        self.invoke.side_effect = [
+            self.end,
+            call("get_video_content", start_ms=180000, end_ms=190000),
+        ]
+        for _ in range(2):
+            self.assertIn("问题已保存", self.cli.ask("这里讲什么"))
+        self.assertEqual(len(pending.waiting()), 2)
+
+    def test_replaced_after_claim(self):
+        self.queue()
+        (req,) = pending.waiting()
+        self.assertTrue(pending.claim(req))
+        self.repo.register(self.session, self.repo.details(self.task).source, "LOCAL", "更新", "new")
+        pending.finish(req, "过时内容")
+        self.assertFalse(self.cli.store.turns())
+        self.assertIn("来源已变更", pending.notices(self.session)[0][4])
+
+    def test_explicit_multi_wait(self):
+        other, _, _ = self.repo.register(self.session, str(uuid4()), "LOCAL", "其他", "new")
+        self.invoke.return_value = AIMessage(content='{"wait_for":{"mode":"full","video_ids":["1","2"]}}')
+        self.assertIn("问题已保存", self.cli.ask("对比全片"))
+        (req,) = pending.waiting()
+        self.assertEqual(set(req.spec["needs"]), {str(self.video), str(other)})
+
+    def test_superseded_task(self):
+        self.queue()
+        self.repo.create(self.video, conversation_id=self.session, config_fingerprint="updated")
+        responder = Mock()
+        resume.scan(responder)
+        responder.assert_not_called()
+        self.assertIn("来源已变更", pending.notices(self.session)[0][4])

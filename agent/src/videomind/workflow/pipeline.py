@@ -1,4 +1,4 @@
-"""v24 视频解析 Workflow 的顺序编排。"""
+"""视频解析 Workflow 的顺序编排。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
-from videomind.storage.v24_repositories import (
+from videomind.storage.database import DatabaseError
+from videomind.storage.repositories import (
     PartRepository,
     SegmentRepository,
     TaskRepository,
@@ -34,8 +35,7 @@ class WorkflowResult:
 class VideoWorkflow:
     """按来源检查、内容分析、分段保存和索引的顺序处理一个视频。
 
-    阶段 2 先提供可重入的单任务执行器。RabbitMQ 消费、失败重试和后台
-    Worker 在阶段 3 接入，届时 Worker 只需要调用 ``run``。
+    Worker 负责队列投递确认和失败重试。重复执行时复用已完成的分段。
     """
 
     PART_MS = 90_000
@@ -58,9 +58,7 @@ class VideoWorkflow:
         self.parts = parts or PartRepository()
         self.segments = segments or SegmentRepository()
 
-    def _part_ranges(self, duration_ms: int | None):
-        if not duration_ms or duration_ms <= 0:
-            return [(0, self.PART_MS)]
+    def _part_ranges(self, duration_ms: int):
         return [
             (start, min(start + self.PART_MS, duration_ms)) for start in range(0, duration_ms, self.PART_MS)
         ]
@@ -107,8 +105,13 @@ class VideoWorkflow:
                         cue = replace(cue, end=duration / 1000)
                     by_part.setdefault(round(cue.start * 1000) // self.PART_MS, []).append(cue)
         for number, (start, end) in enumerate(ranges):
-            if isinstance(self.tasks, TaskRepository) and self.tasks.progress(task_id).status == "CANCELLED":
-                return WorkflowResult(task_id, video_id, "CANCELLED", len(ranges), completed, count, indexed)
+            if (
+                isinstance(self.tasks, TaskRepository)
+                and self.tasks.progress(task_id).status == "CANCELLED"
+            ):
+                return WorkflowResult(
+                    task_id, video_id, "CANCELLED", len(ranges), completed, count, indexed
+                )
             existing = self.parts.get(task_id, number) if hasattr(self.parts, "get") else None
             if existing and existing[4] == "READY":
                 completed += 1
@@ -125,7 +128,9 @@ class VideoWorkflow:
                 drafts = self.analyzer.transcript_segments(rows)
                 if number == 0 and isinstance(self.tasks, TaskRepository):
                     title = info.metadata.get("title") or getattr(info.source, "stem", None)
-                    if title and (not isinstance(info.source, Path) or info.source.suffix.lower() != ".srt"):
+                    if title and (
+                        not isinstance(info.source, Path) or info.source.suffix.lower() != ".srt"
+                    ):
                         drafts.append(SegmentDraft("VIDEO_METADATA", 0, 0, str(title)))
                 records = [
                     (
@@ -147,6 +152,8 @@ class VideoWorkflow:
                     self.tasks.update(task_id, current_stage="INDEXING")
                     try:
                         indexed += self.indexer.index(ids, [d.content for d in drafts])
+                    except DatabaseError:
+                        raise
                     except (ValueError, OSError, RuntimeError) as exc:
                         logging.getLogger(__name__).warning(
                             "任务 %s 分段 %s 向量索引不可用，保留 BM25（%s）",

@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
-from videomind.storage.v24_database import connection
+from videomind.storage.database import connection
 
 
 @dataclass(frozen=True)
@@ -39,25 +39,52 @@ class MemoryStore:
     def locked(self, version):
         with connection() as db, db.transaction():
             row = db.execute(
-                "SELECT memory_version FROM conversations WHERE id=%s FOR UPDATE", (self.session,)
+                "SELECT memory_version FROM conversations WHERE id=%s FOR UPDATE",
+                (self.session,),
             ).fetchone()
             if not row or (version is not None and row[0] != version):
                 raise ValueError("会话已变化，本次操作取消，请重试。")
             yield db
 
-    def bump(self, db):
+    def touch(self, db, *, invalidate=False):
+        # 仅清空和纠错使在途问答失效。普通追加仍在会话行锁下串行提交。
         db.execute(
-            "UPDATE conversations SET memory_version=memory_version+1,updated_at=now() WHERE id=%s",
-            (self.session,),
+            """UPDATE conversations SET memory_version=memory_version+%s,
+               updated_at=clock_timestamp() WHERE id=%s""",
+            (int(invalidate), self.session),
         )
 
-    def clear(self, version):
+    def clear_snapshot(self):
+        with connection() as db:
+            return db.execute(
+                "SELECT memory_version,updated_at FROM conversations WHERE id=%s",
+                (self.session,),
+            ).fetchone()
+
+    def clear(self, version, updated_at=None):
         with self.locked(version) as db:
+            if (
+                updated_at is not None
+                and db.execute(
+                    "SELECT updated_at FROM conversations WHERE id=%s", (self.session,)
+                ).fetchone()[0]
+                != updated_at
+            ):
+                raise ValueError("确认期间会话已变化，请重新确认清空。")
             db.execute("DELETE FROM messages WHERE conversation_id=%s", (self.session,))
-            self.bump(db)
+            self.touch(db, invalidate=True)
 
     def save(
-        self, video, question, answer, evidence, *, scope=None, version=None, correction=None, artifacts=None
+        self,
+        video,
+        question,
+        answer,
+        evidence,
+        *,
+        scope=None,
+        version=None,
+        correction=None,
+        artifacts=None,
     ):
         scope = sorted(
             set(
@@ -99,7 +126,7 @@ class MemoryStore:
                         Jsonb(files),
                     ),
                 )
-            self.bump(db)
+            self.touch(db, invalidate=bool(correction))
         return turn
 
     def turns(self, scope=None, model="", limit=None, offset=0, before=None):
@@ -148,6 +175,13 @@ class MemoryStore:
             ).fetchone()[0]
             if n != 2 * len(ids):
                 raise ValueError("摘要来源已改变")
+            previous = db.execute(
+                """SELECT summary_sources FROM messages WHERE conversation_id=%s
+                AND scope=%s::uuid[] AND summary_sources IS NOT NULL""",
+                (self.session, scope),
+            ).fetchone()
+            if previous and previous[0] != ids[: len(previous[0])]:
+                raise ValueError("已有更新的摘要，请重试。")
             db.execute(
                 "DELETE FROM messages WHERE conversation_id=%s AND scope=%s::uuid[] AND summary_sources IS NOT NULL",
                 (self.session, scope),
@@ -157,8 +191,8 @@ class MemoryStore:
                 VALUES(%s,%s,%s::uuid[],'SYSTEM',%s,%s)""",
                 (uuid4(), self.session, scope, content, ids),
             )
-            self.bump(db)
-        return version + 1
+            self.touch(db)
+        return version
 
     def vectors(self, scope, model, pairs):
         with connection() as db, db.transaction(), db.cursor() as cur:

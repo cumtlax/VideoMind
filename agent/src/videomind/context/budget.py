@@ -4,7 +4,7 @@ import os
 from dataclasses import dataclass
 
 from videomind.config import setting
-from videomind.core.context import ContextBudget, message_cost
+from videomind.context.tokens import ContextBudget, message_cost
 
 
 @dataclass(frozen=True)

@@ -3,12 +3,12 @@ import re
 from collections import Counter
 
 from videomind.rag.tokenization import terms
-from videomind.utils.text import simplified
+from videomind.utils import simplified
 
 TRANSITION = re.compile(
     r"^(?:好[，,。 ]*)?(?:我们)?(?:接下来|下面我们|再来?看|再回顾|最后我们|第.{1,4}(?:章|节|部分)|"
-    r"(?:so[, ]+)?(?:the other thing|next|finally|moving on|let['’]s move|now let['’]s)\b)", re.I)
-STOP = set("the and that this for you are have with from what can there here about like just into".split())
+    r"(?:so[, ]+)?(?:the other thing|next|finally|moving on|let['’]s move|now let['’]s)\b)", re.IGNORECASE)
+STOP = {"the", "and", "that", "this", "for", "you", "are", "have", "with", "from", "what", "can", "there", "here", "about", "like", "just", "into"}
 
 
 def divide(cues):

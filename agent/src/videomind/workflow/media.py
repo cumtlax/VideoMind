@@ -6,9 +6,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from videomind.video.media import extract, read_srt
+from videomind.video.media import read_srt
 from videomind.video.online import OnlineVideo
-from videomind.video.prepare import scene_times, streams, subtitles
+from videomind.video.prepare import streams, subtitles
 
 
 @dataclass(frozen=True)
@@ -98,9 +98,3 @@ class MediaProcessor:
             return read_srt(track)
         cues, _ = subtitles(path, model_name=model_name, refresh=refresh, incremental=True, allow_silent=True)
         return cues
-
-    def scene_times(self, source: str | Path, *, refresh: bool = False):
-        return scene_times(Path(source).expanduser().resolve(), refresh=refresh)
-
-    def frame(self, source: str | Path, seconds: float) -> bytes:
-        return extract(Path(source).expanduser().resolve(), seconds)

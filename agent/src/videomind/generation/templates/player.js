@@ -28,13 +28,6 @@ function references(refs) {
   for (const ref of refs) {
     const detail = document.createElement('details')
     detail.append(node('summary', ref.time + '　原始字幕'), node('p', ref.text))
-    if (/^https?:\/\//i.test(ref.url)) {
-      const a = node('a', '回看 ' + ref.time + ' ↗')
-      a.href = ref.url
-      a.target = '_blank'
-      a.rel = 'noopener noreferrer'
-      detail.append(a)
-    }
     el('refs').append(detail)
   }
 }

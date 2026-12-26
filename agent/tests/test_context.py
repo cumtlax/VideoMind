@@ -1,166 +1,152 @@
-from contextlib import chdir, closing
-from pathlib import Path
-from tempfile import TemporaryDirectory
+"""上下文预算与真实 PostgreSQL 会话隔离。"""
+
+import os
 import unittest
-from unittest.mock import Mock
+from contextlib import redirect_stderr
+from io import StringIO
+from unittest.mock import Mock, patch
+from uuid import uuid4
 
-import numpy as np
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-
-from videomind.core.agent import ask
-from videomind.core.context import ContextBudget, fit, message_cost
-from videomind.generation.demo import plan_demo
-from videomind.memory import Memory
-from videomind.generation.overview import batches
-from videomind.rag.retrieval import Retriever
-from videomind.core.runtime import MeteredModel, Usage
-from tests.test_agent_tools import calls
-from tests.test_demo import payload
-from tests.test_review import CUES, ROOT, GOOD, scripted
+from langchain_core.messages import AIMessage
+from videomind.cli.app import VideoMindCLI
+from videomind.context.budget import Policy
+from videomind.context.builder import History
+from videomind.context.tokens import message_cost
+from videomind.storage.database import initialize
+from videomind.storage.repositories import TaskRepository
 
 
-class StudyTests(unittest.TestCase):
-    def setUp(self):
-        self.enterContext(chdir(self.enterContext(TemporaryDirectory())))
-        self.index = Retriever(CUES, "keyword")
-
-    def session(self, name="study"):
-        return closing(Memory(ROOT / "demo.srt", CUES, Path.cwd().name + name))
-
-    def demo(self, mem, request, reuse=False):
-        call = calls(("create_demo", request))
-        call.tool_calls[0]["args"]["reuse_previous"] = reuse
-        result = ask(scripted(call, {"results": ["R1"]}), CUES, request,
-                     history=mem.context(request), index=self.index, memory=mem)
-        mem.save(request, result)
-        return payload(Path(result.splitlines()[-1]))
-
-    def test_restart_and_change_only_one_parameter(self):
-        with self.session() as mem:
-            self.demo(mem, "两数之和 [1,3,5,8,11] 目标9")
-            for n in range(8):
-                mem.save(f"无关问题{n}", "无关回答")
-        with self.session("other") as other:
-            self.assertEqual(other.study(), {})
-        with self.session() as mem:
-            self.assertIn("目标值 9", mem.command("/state"))
-            self.assertEqual(mem.context("继续", 0), [])
-            spec = self.demo(mem, "只把目标改成 12", True)
-            self.assertEqual((spec["values"], spec["goal"]), ([1, 3, 5, 8, 11], 12))
-            spec = self.demo(mem, "换成 [2,4,8,9]", True)
-            self.assertEqual((spec["values"], spec["goal"]), ([2, 4, 8, 9], 12))
-            self.assertNotIn(str(Path.cwd()), str(mem.context("刚才的演示")))
-            spec = self.demo(mem, "三数之和", True)
-            self.assertEqual(spec["goal"], 0)
-            mem.command("/clear")
-            self.assertEqual(mem.study(), {})
-            self.assertEqual(mem.context("继续"), [])
-
-    def test_only_delivered_state_committed(self):
-        with self.session() as mem:
-            self.demo(mem, "二分查找")
-            model = scripted(calls(("create_demo", "三数之和"), ("summarize_video", "概括")),
-                             GOOD, {"results": ["R2"]})
-            result = ask(model, CUES, "概括", index=self.index, memory=mem)
-            self.assertNotIn("summary", mem.study())
-            mem.save("概括", result)
-            self.assertEqual(mem.study()["demo"]["kind"], "binary")
-            for i in range(5):
-                mem.save(str(i), "无关")
-            self.assertIn("60 秒", str(mem.context("接着说")))
-
-    def test_semantic_recall_without_keyword_overlap(self):
-        encoder = Mock(multilingual=False)
-        encoder.encode.side_effect = lambda texts: np.array([
-            [1., 0.] if "失效" in t or "过期" in t else [0., 1.] for t in texts])
-        with self.session() as mem:
-            for q in ["何时过期", "水星", "金星", "木星"]:
-                mem.save(q, "已讨论")
-            self.assertNotIn("何时过期", str(mem.context("多久失效")))
-            text = str(mem.context("多久失效", encoder=encoder))
-            self.assertIn("何时过期", text)
-            self.assertNotIn("水星", text)
-            mem.context("多久失效", encoder=encoder)
-            self.assertEqual(len(encoder.encode.call_args.args[0]), 1)
-            mem.command("/clear")
-            self.assertFalse(mem.archive.find())
+class BudgetTests(unittest.TestCase):
+    def test_reserved_output(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(Policy.load().limit, 991808)
+            os.environ["VIDEOMIND_MODEL_CONTEXT_TOKENS"] = "128000"
+            self.assertEqual(Policy.load().limit, 119808)
+            os.environ["VIDEOMIND_COMPRESSION_THRESHOLD"] = "0"
+            with self.assertRaises(ValueError):
+                Policy.load()
 
 
+@unittest.skipUnless(os.environ.get("VIDEOMIND_TEST_DSN"), "需要独立 pgvector 测试库")
 class ContextTests(unittest.TestCase):
-    def test_old_exchange_removed_as_unit_with_images_and_result_id_preserved(self):
-        old = AIMessage(content="", tool_calls=[
-            {"name": "get_frames", "args": {"timestamps": [1]}, "id": "frame"},
-            {"name": "summarize_video", "args": {"request": "概要"}, "id": "summary"}])
-        image = HumanMessage(content=[{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,xxx"}}])
-        messages = [SystemMessage(content="规则"), HumanMessage(content="问题"), old,
-                    ToolMessage(content="F1", tool_call_id="frame"),
-                    ToolMessage(content="[R1]\n摘要", tool_call_id="summary"), image,
-                    calls(("create_demo", "两数之和")), ToolMessage(content="[R2]\n文件", tool_call_id="call0")]
-        packed, initial, total = fit(messages, 500, schema=80)
-        self.assertGreater(initial, 1024)
-        self.assertLessEqual(total, 500)
-        self.assertIn("R1", str(packed))
-        self.assertEqual(packed[:2], messages[:2])
-        self.assertEqual(packed[-2:], messages[-2:])
-        self.assertNotIn(image, packed)
-        self.assertEqual([m.tool_call_id for m in packed if isinstance(m, ToolMessage)], ["call0"])
-        self.assertIn(image, messages)
+    def setUp(self):
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                VIDEOMIND_POSTGRES_DSN=os.environ["VIDEOMIND_TEST_DSN"],
+                VIDEOMIND_SCHEMA="videomind_test_memory",
+                VIDEOMIND_COMPRESSION_MODE="manual",
+            )
+        )
+        initialize()
+        self.cli = VideoMindCLI(uuid4().hex)
+        self.db = self.cli.store
+        self.a, self.b = [
+            TaskRepository().register(self.cli.conversation_id, str(uuid4()), "LOCAL", name, "abc")[0]
+            for name in ("一", "二")
+        ]
+        self.cli.current_video_id = self.a
+        self.cli.model = Mock()
+        self.cli.model.invoke.return_value = AIMessage(content="摘要：之前讨论了咖啡。")
+        self.first = self.db.save(self.a, "卡布奇诺", "制作咖啡需要牛奶。" * 10, [])
+        for i in range(5):
+            self.db.save(self.a, "数字" + str(i), "选择排序说明" * 12, [])
+        self.db.save(self.b, "隔离内容", "隔离结论", [])
+        self.db.save(None, "比较", "比较结果", [], scope=[self.a, self.b])
 
-    def test_history_removed_in_pairs_and_newest_cues_stay_whole(self):
-        messages = [SystemMessage(content="规则"), HumanMessage(content="旧问题", id="vm-q-0"),
-                    AIMessage(content="旧回答" * 300, id="vm-a-0"), HumanMessage(content="现在的问题"),
-                    calls(("search_video", "缓存")), ToolMessage(tool_call_id="call0",
-                    content="[S1] 缓存 160 秒\n[S2] " + "无关示例" * 300)]
-        fitted, _, cost = fit(messages, 300)
-        self.assertNotIn("旧问题", str(fitted))
-        self.assertNotIn("旧回答", str(fitted))
-        self.assertIn("现在的问题", str(fitted))
-        self.assertIn("160 秒", fitted[-1].content)
-        self.assertNotIn("S2", fitted[-1].content)
-        self.assertIn("S2", messages[-1].content)
-        self.assertEqual(cost, 4 + sum(map(message_cost, fitted)))
+    def history(self, scope=None, query="卡布奇诺"):
+        model = self.cli.metered()
+        return History(self.db, self.cli.policy, model).build(scope or [self.a], query)[0]
 
-    def test_oversized_question_stops_before_spending_budget(self):
-        raw = scripted(GOOD)
-        usage = Usage()
-        client = MeteredModel(raw, usage, ContextBudget(1024))
-        with self.assertRaisesRegex(ValueError, "必要输入"):
-            client.invoke([HumanMessage(content="超长问题" * 2000)])
-        raw.invoke.assert_not_called()
-        self.assertEqual(usage.calls, 0)
+    def test_recall_restart_and_scope(self):
+        self.assertEqual(VideoMindCLI(self.cli.session).current_video_id, self.b)
+        text = str(self.history())
+        self.assertIn("卡布奇诺", text)
+        self.assertNotIn("隔离内容", text)
+        self.assertNotIn("比较结果", text)
+        self.assertIn("比较结果", str(self.history([self.b, self.a])))
+        self.assertNotIn("卡布奇诺", str(self.history([self.b])))
+        self.assertTrue(self.db.turns([self.a], self.model_name())[0].indexed)
 
-    def test_long_caption_is_split_without_loss(self):
-        from videomind.video.media import Cue
-        text = "连续的长字幕，不能遗漏内容。" * 200
-        packets = list(batches([Cue("S1", 0, 60, text)], token_limit=300))
-        self.assertGreater(len(packets), 1)
-        self.assertEqual("".join(c.text for p in packets for c in p), text)
+    def model_name(self):
+        from videomind.rag.e5 import MODEL
 
-    def test_usage_feedback_applies_to_bound_and_unbound_calls(self):
-        reply = AIMessage(content="ok", usage_metadata={"input_tokens": 1800, "output_tokens": 1,
-                                                        "total_tokens": 1801})
-        raw = scripted(reply)
-        client = MeteredModel(raw, Usage(), ContextBudget(4096))
-        before = client.context.available
-        client.bind_tools([]).invoke([HumanMessage(content="test " * 900)])
-        self.assertLess(client.context.available, before)
+        return MODEL
 
-    def test_overflow_after_creation_keeps_real_file(self):
-        with TemporaryDirectory() as folder, chdir(folder):
-            raw = scripted(calls(("create_demo", "二分查找" + "额外说明" * 2000)))
-            result = ask(MeteredModel(raw, Usage(), ContextBudget(4096)), CUES,
-                         "生成二分查找演示", index=Retriever(CUES, "keyword"))
-            self.assertIn("--context-tokens", result)
-            self.assertTrue(Path(result.splitlines()[-1]).is_file())
-            raw.invoke.assert_called_once()
+    def test_manual_compaction_usage(self):
+        self.cli.trace = True
+        self.cli.model.invoke.return_value.usage_metadata = {"input_tokens":400,"output_tokens":11,"total_tokens":411}
+        with redirect_stderr(StringIO()) as log:
+            self.cli.command("/compact")
+            self.cli.command("/compact")
+        self.assertEqual(log.getvalue().count("[手动压缩]"),2)
+        self.assertEqual(log.getvalue().count("合计 411 tokens"),1)
+        self.assertIn("未调用主模型",log.getvalue())
 
-    def test_demo_sampling_keeps_search_hit_and_tail(self):
-        from videomind.video.media import Cue
-        cues = [Cue(f"S{i}", i, i+1, "两数之和双指针移动" * 20) for i in range(200)]
-        index = Mock()
-        index.search.return_value = [cues[1]]
-        raw = scripted({"kind": "two", "ids": ["S1", "S199"]})
-        model = MeteredModel(raw, Usage(), ContextBudget(4096))
-        _, refs = plan_demo(model, cues, "这个算法", [], index)
-        self.assertEqual(refs, [cues[1], cues[-1]])
-        self.assertLess(sum(map(message_cost, raw.invoke.call_args.args[0])), model.context.available)
+    def test_manual_off_and_correction(self):
+        self.assertIn("tokens", self.cli.command("/compact"))
+        self.assertIn("没有新的", self.cli.command("/compact"))
+        self.cli.model.invoke.assert_called_once()
+        self.assertIn("历史摘要", str(self.history()))
+        self.assertIn("卡布奇诺", self.cli.command("/history"))
+        self.cli.policy = Policy("off", 0.8, 32000, 30000, 990000)
+        self.assertNotIn("历史摘要", str(self.history()))
+        self.assertIn("关闭", self.cli.command("/compact"))
+        self.db.save(self.a, "更正", "已更正", [], correction=self.first)
+        self.assertIsNone(self.db.summary([self.a]))
+        self.assertNotIn("卡布奇诺", str(self.history()))
+        self.assertIn("已更正", self.cli.command("/history"))
+
+    def test_auto_and_limits(self):
+        self.cli.policy = Policy("auto", 0.5, 400, 500, 991808)
+        messages = self.history()
+        self.assertLessEqual(sum(message_cost(m) for m in messages), 400)
+        self.assertLessEqual(sum(len(m.content) for m in messages), 500)
+        self.assertIn("数字4", str(messages))
+        self.assertTrue(self.db.summary([self.a]))
+        self.cli.policy = Policy("auto", 0.5, 0, 500, 991808)
+        self.assertEqual(self.history(), [])
+
+    def test_no_late_writes(self):
+        version = self.db.version()
+        self.db.clear(version)
+        with self.assertRaises(ValueError):
+            self.db.summarize([self.a], [self.first], "失效摘要", version)
+        with self.assertRaises(ValueError):
+            self.db.save(self.a, "旧", "旧", [], version=version)
+        self.assertEqual(self.db.turns(), [])
+        self.assertEqual(len(self.cli.context().videos()), 2)
+
+    def test_history_pages_and_clear(self):
+        for i in range(4):
+            self.db.save(self.b, "更多", "补充", [])
+        self.assertNotIn("卡布奇诺", self.cli.command("/history"))
+        self.assertIn("卡布奇诺", self.cli.command("/history 2"))
+        with patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True):
+            with patch("builtins.input", return_value=""):
+                self.cli.command("/clear")
+            self.assertEqual(len(self.db.turns()), 12)
+            with patch("builtins.input", return_value="确认清空"):
+                self.cli.command("/clear")
+        self.assertFalse(self.db.turns())
+
+    def test_summary_failure_keeps_raw(self):
+        self.cli.model.invoke.side_effect = RuntimeError()
+        self.assertIn("失败", self.cli.command("/compact"))
+        self.assertEqual(len(self.db.turns()), 8)
+        self.assertIsNone(self.db.summary([self.a]))
+
+    def test_switch_replaces_history_in_loop(self):
+        bound = self.cli.model.bind_tools.return_value
+        bound.invoke.side_effect = [
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "a", "name": "load_video", "args": {"action": "switch", "video_id": "2"}}],
+            ),
+            AIMessage(content='{"chat":"已切换"}'),
+        ]
+        self.cli.ask("切回第二个视频")
+        final = str(bound.invoke.call_args.args[0])
+        self.assertIn("隔离内容", final)
+        self.assertNotIn("卡布奇诺", final)
+        self.assertEqual(self.cli.current_video_id, self.b)

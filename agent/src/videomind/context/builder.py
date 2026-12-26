@@ -5,7 +5,7 @@ import logging
 from langchain_core.messages import AIMessage, HumanMessage
 
 from videomind.context.compressor import compact
-from videomind.core.context import message_cost
+from videomind.context.tokens import message_cost
 from videomind.rag.e5 import MODEL, encode
 from videomind.rag.rerank import fuse
 from videomind.rag.retrieval import Retriever
@@ -25,7 +25,7 @@ def pair(turn, n):
 def recall(store, scope, turns, query):
     if not turns or not query.strip():
         return []
-    index = Retriever([Cue(str(t.id), i * 5, i * 5 + 1, t.text()) for i, t in enumerate(turns)], "keyword")
+    index = Retriever([Cue(str(t.id), i * 5, i * 5 + 1, t.text()) for i, t in enumerate(turns)])
     q = normalize(query)
     sparse = index.lexical(q, keywords(q), range(len(turns)))
     lexical = [turns[i].id for i in sorted(sparse, key=sparse.get, reverse=True)]

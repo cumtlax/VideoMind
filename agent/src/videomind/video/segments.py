@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+from videomind.storage import cache
 from videomind.video.media import Cue, stamp
 from videomind.video.transcription import STEP, recognize
 
@@ -31,6 +32,7 @@ def atomic_write(path, text):
 
 class Segments:
     def __init__(self, video, folder, duration, model_name, refresh=False, *, track=None):
+        self.key = folder.name
         self.video = video
         self.duration = duration
         self.count = math.ceil(duration / STEP)
@@ -47,31 +49,18 @@ class Segments:
             atomic_write(marker, generation)
         self.folder = root / generation
         self.folder.mkdir(exist_ok=True)
-        self.identity = sha256(str(self.folder.resolve()).encode()).hexdigest()
 
     def bounds(self, number):
         if not 0 <= number < self.count:
             raise ValueError("无效的分段编号")
         return number * STEP, min(self.duration, (number+1) * STEP)
 
-    def export(self, cues):
-        """完整覆盖后生成标准 SRT，供离线检索及评测使用。"""
-        path = self.folder / "complete.srt"
-        text = ""
-        if cues:
-            text = "".join(
-                f"{i}\n{stamp(c.start).replace('.', ',')} --> {stamp(c.end).replace('.', ',')}\n{c.text}\n\n"
-                for i, c in enumerate(cues, 1))
-        if text and (not path.exists() or path.read_bytes() != text.encode("utf-8")):
-            atomic_write(path, text)
-        return path
-
-    def intersect(self, start, end):
-        if not 0 <= start < end or not math.isfinite(end) or start >= self.duration:
-            raise ValueError(f"时间范围无效，媒体时长 {stamp(self.duration)}")
-        return range(int(start // STEP), math.ceil(min(end, self.duration) / STEP))
-
     def cached(self, number):
+        rows=self._cached(number)
+        cache.record(self.key,"ASR 分段",rows is not None)
+        return rows
+
+    def _cached(self, number):
         path = self.folder / f"{number}.json"
         if not path.is_file():
             return None
@@ -98,7 +87,7 @@ class Segments:
 
     def transcribe(self, number, trace=False):
         start, end = self.bounds(number)
-        with TemporaryDirectory(dir=self.folder) as tmp:
+        with cache.temporary() as tmp:
             work = Path(tmp)
             source = self.video.audio_section(work, start, end) if self.remote else self.video
             audio = work / "part.wav"
@@ -107,7 +96,7 @@ class Segments:
                 args += ["-ss", str(start)]
             args += ["-i", str(source.resolve()), "-map", "0:a:0", "-t", str(end-start),
                      "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(audio)]
-            result = subprocess.run(args, capture_output=True, timeout=90)
+            result = subprocess.run(args, capture_output=True, check=False, timeout=90)
             if result.returncode or not audio.is_file():
                 raise ValueError("FFmpeg 无法提取该段音频")
             rows = []

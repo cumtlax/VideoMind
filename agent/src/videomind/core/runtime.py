@@ -1,16 +1,8 @@
-"""一次问答的请求上限、用量和恢复身份。"""
-import json
+"""一次问答的请求上限与用量统计。"""
+
 from dataclasses import dataclass
-from hashlib import sha256
 
-from videomind.config import model_identity
-from videomind.core.context import DEFAULT_LIMIT, ContextBudget, schema_cost
-
-
-def job_key(question, history, strategy, vision, retrieval, context_tokens=DEFAULT_LIMIT, *, coverage=""):
-    fields = ["agent-context-v9", coverage, context_tokens, question, [(m.type, m.content) for m in history], strategy, vision,
-              retrieval, *model_identity()]
-    return sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
+from videomind.context.tokens import ContextBudget, schema_cost
 
 
 @dataclass
@@ -21,14 +13,33 @@ class Usage:
     inputs: int = 0
     outputs: int = 0
 
-    def summary(self, prices=None):
-        desc = f"模型请求 {self.calls}/{self.limit}，已报告用量 {self.measured} 次"
-        if self.measured:
-            desc += f"，输入 {self.inputs}，输出 {self.outputs} tokens"
-        if prices and self.measured == self.calls:
-            cost = (self.inputs * prices[0] + self.outputs * prices[1]) / 1_000_000
-            desc += f"，预估费用 {cost:.6f}"
-        return desc
+    def record(self, reply):
+        """优先使用 LangChain 统一字段，兼容接口只返回原始 usage 的情况。"""
+        counts = getattr(reply, "usage_metadata", None) or {}
+        if not counts:
+            metadata = getattr(reply, "response_metadata", None) or {}
+            counts = metadata.get("token_usage") or metadata.get("usage") or {}
+        if not isinstance(counts, dict):
+            return 0
+        inputs = counts.get("input_tokens", counts.get("prompt_tokens"))
+        outputs = counts.get("output_tokens", counts.get("completion_tokens"))
+        if type(inputs) is not int or inputs < 0:
+            return 0
+        if type(outputs) is int and outputs >= 0:
+            self.measured += 1
+            self.inputs += inputs
+            self.outputs += outputs
+        return inputs
+
+    def summary(self):
+        prefix = f"主模型调用 {self.calls}/{self.limit} 次"
+        if not self.calls:
+            return prefix + " · 未调用主模型"
+        if not self.measured:
+            return prefix + " · 未收到 Token 用量"
+        coverage = "" if self.measured == self.calls else f" · 仅统计已返回用量的 {self.measured}/{self.calls} 次"
+        return (f"{prefix}{coverage} · 输入 {self.inputs:,} · 输出 {self.outputs:,}"
+                f" · 合计 {self.inputs+self.outputs:,} tokens")
 
 
 class MeteredModel:
@@ -57,16 +68,11 @@ class MeteredModel:
     def invoke(self, messages):
         u = self.usage
         if u.calls >= u.limit:
-            raise ValueError("达到本次模型请求上限，可提高 --max-calls 后重试")
+            raise ValueError("达到本次模型请求上限，可提高 .env 中的 VIDEOMIND_MAX_CALLS 后重试")
         messages, estimated = self.context.prepare(messages, self.schema)
         self.last_input = tuple(messages)
         model = self.model
         u.calls += 1
         reply = model.invoke(messages)
-        counts = reply.usage_metadata or {}
-        self.context.observe(estimated, counts.get("input_tokens") or 0)
-        if "input_tokens" in counts and "output_tokens" in counts:
-            u.measured += 1
-            u.inputs += counts["input_tokens"]
-            u.outputs += counts["output_tokens"]
+        self.context.observe(estimated, u.record(reply))
         return reply

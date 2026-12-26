@@ -62,7 +62,7 @@ def page_caption(page, language, work):
     else:
         proc = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "webvtt",
                                "-i", "pipe:0", "-f", "srt", str(path)],
-                              input=data, capture_output=True, timeout=30)
+                              input=data, capture_output=True, check=False, timeout=30)
         if proc.returncode:
             return None
     return path

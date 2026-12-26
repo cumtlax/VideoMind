@@ -8,7 +8,8 @@ from urllib.parse import urlsplit
 import pika
 
 from videomind.config import asr_model
-from videomind.storage.v24_repositories import TaskRepository
+from videomind.storage import cache
+from videomind.storage.repositories import TaskRepository
 from videomind.video.online import canonical_url
 from videomind.workflow.media import sidecar
 from videomind.workflow.queue import TaskPublisher
@@ -30,6 +31,8 @@ def submit(conversation_id, source):
             identity.append((track.name, track.stat().st_size, track.stat().st_mtime_ns))
     fingerprint = sha256(f"stage4-cue:{asr_model()}:{identity}".encode()).hexdigest()
     video_id, task_id, reused = TaskRepository().register(conversation_id, source, kind, title, fingerprint)
+    key = cache.digest(source) if kind == "ONLINE" else cache.local_key(path)
+    cache.record(key, "任务", reused, video_id=video_id)
     if reused:
         return video_id, "已复用已有任务"
     publisher = None

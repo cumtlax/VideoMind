@@ -10,7 +10,7 @@ from uuid import UUID
 
 import pika
 
-from videomind.storage.v24_repositories import TaskRepository
+from videomind.storage.repositories import TaskRepository
 
 EXCHANGE = "videomind.workflow"
 ROUTING_KEY = "video.prepare"
@@ -106,12 +106,6 @@ class TaskQueue:
             return True
         except (pika.exceptions.UnroutableError, pika.exceptions.NackError):
             return False
-
-    def consume(self, callback):
-        self.open()
-        self.channel.basic_qos(prefetch_count=1)
-        self.channel.basic_consume(queue=QUEUE, on_message_callback=callback, auto_ack=False)
-        self.channel.start_consuming()
 
 
 class TaskPublisher:

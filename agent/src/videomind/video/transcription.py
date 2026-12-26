@@ -11,7 +11,7 @@ import wave
 import httpx
 
 from videomind.config import asr_settings
-from videomind.video.media import stamp
+from videomind.video.media import InvalidMedia, stamp
 
 STEP = 90
 REQUEST_SECONDS = 30
@@ -128,7 +128,7 @@ def request_block(pcm, rate, model, *, force_mp3=False):
                 "pipe:1",
             ],
             input=pcm,
-            capture_output=True,
+            capture_output=True, check=False,
             timeout=60,
         )
         if encoded.returncode or not encoded.stdout:
@@ -167,7 +167,7 @@ def request_block(pcm, rate, model, *, force_mp3=False):
             # 短尾段 WAV 可能被拒绝。只重编码本块，保留原始时长，不重复提交整段。
             return request_block(pcm,rate,model,force_mp3=True)
         if status in (401, 403):
-            raise ValueError(f"百炼 ASR 鉴权失败（{status}），请检查北京地域 DASHSCOPE_API_KEY 和模型权限。")
+            raise InvalidMedia(f"百炼 ASR 鉴权失败（{status}），请检查北京地域 DASHSCOPE_API_KEY 和模型权限。")
         if attempt == 2 or (status != 429 and status < 500):
             raise ValueError(f"百炼 ASR 请求失败（HTTP {status}），请检查模型、音频及服务额度。")
         time.sleep(2**attempt)

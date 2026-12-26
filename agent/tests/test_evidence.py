@@ -1,134 +1,175 @@
+"""只用模拟模型测试取证、上下文裁剪、语义复核和重试。"""
+
 import json
-from contextlib import redirect_stdout
-from io import StringIO
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+from uuid import uuid4
 
-from langchain_core.messages import AIMessage
-import numpy as np
-
-from videomind.core.agent import ask
-from videomind.core.evidence import render
-from videomind.core.decision import video_task
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from videomind.context.session import ToolContext
+from videomind.core.agent import VideoAgent
+from videomind.core.evidence import validate, visible_sources
+from videomind.core.runtime import MeteredModel, Usage
+from videomind.core.tools import build_tools
+from videomind.generation.overview import verify
+from videomind.storage.models import SessionVideo
 from videomind.video.media import Cue
-from videomind.rag.retrieval import Retriever
-from videomind.core.claims import check_durations
-from tests.test_review import CUES, GOOD, scripted
 
 
-def request(query):
-    return AIMessage(content="", tool_calls=[{
-        "name": "search_video", "args": {"query": query}, "id": "lookup"
-    }])
+def reply(answer, *keys):
+    return AIMessage(content=json.dumps({"answer": answer, "sources": [{"id": k} for k in keys]}))
+
+
+def verdict(value):
+    return AIMessage(content=json.dumps({"verdict": value}))
+
+
+def read(key):
+    return AIMessage(
+        content="",
+        tool_calls=[{"id": "read" + key, "name": "get_video_content", "args": {"video_id": key}}],
+    )
 
 
 class EvidenceTests(unittest.TestCase):
-    def test_original_is_verified_but_only_displayed_on_request(self):
-        cues = [Cue("S400042", 438, 440, "我們會用前面講過的切分器")]
-        draft = {"answer": "老師接著講解如何切分文檔。[S400042]",
-                 "sources": [{"id": "S400042", "quote": cues[0].text}]}
-        for question in ("最后一段字幕讲了什么？", "不用展示字幕原文", "请列出字幕原文"):
-            answer = ask(scripted(request("切分器"), draft), cues, question,
-                         decision=video_task(evidence=question == "请列出字幕原文"),
-                         index=Retriever(cues, "keyword"), link=lambda t: f"https://example.org?t={t}")
-            self.assertTrue(answer.startswith("老师接着讲解如何切分文档。"))
-            for part in ("[S400042]", "https://", cues[0].text, "00:07:18"):
-                self.assertEqual(part in answer, question == "请列出字幕原文")
+    def setUp(self):
+        self.rows = [
+            SessionVideo(
+                uuid4(), title, 30000, uuid4(), "READY", "READY", 1, 1, None, [[0, 30000]], "LOCAL", False
+            )
+            for title in ["连接池", "超时"]
+        ]
+        self.ctx = ToolContext(uuid4(), self.rows[0].id)
+        self.ctx.videos = lambda: self.rows
+        self.model = Mock()
+        self.calls = self.model.bind_tools.return_value.invoke
+        self.model.invoke.return_value = verdict("supported")
+        self.agent = VideoAgent(self.model, self.ctx)
+        self.records = self.enterContext(patch("videomind.context.session.SegmentRepository.evidence"))
+        self.records.return_value = [(uuid4(), "SUBTITLE", 0, 8000, "最多20个连接，不允许重试。")]
 
-    def test_no_implicit_evidence_override(self):
-        model = scripted(request("缓存"), GOOD)
-        self.assertNotIn("[S0002]", ask(model, CUES, "请给我字幕", decision=video_task(evidence=False)))
+    def test_chat_bypass_rejected_then_grounded(self):
+        self.calls.side_effect = [
+            AIMessage(content='{"chat":"999个连接"}'),
+            read("1"),
+            reply("最多20个连接", "S0001"),
+        ]
+        self.model.invoke.side_effect = [verdict("unsupported"), verdict("supported")]
+        self.assertEqual(self.agent.ask("视频讲了几个连接？"), "最多20个连接")
+        self.assertEqual(len(self.agent.evidence), 1)
+        self.assertEqual(self.model.invoke.call_count, 2)
 
-    def test_fast_retries_wrong_unit(self):
-        model = scripted(request("空值缓存"), dict(GOOD, answer="60 分钟"), GOOD)
-        answer = ask(model, CUES, "空值缓存多久？", index=Retriever(CUES, "keyword"))
-        self.assertNotIn("分钟", answer)
-        self.assertIn("60 秒", answer)
-        self.assertEqual(model.invoke.call_count, 3)
+    def test_greeting_still_works(self):
+        self.calls.return_value = AIMessage(content='{"chat":"你好！"}')
+        self.model.invoke.return_value = verdict("chat")
+        self.assertEqual(self.agent.ask("你好"), "你好！")
+        self.records.assert_not_called()
 
-    def test_swapped_durations(self):
-        sources = [{"id": "S1", "quote": "锁过期时间为30秒"},
-                   {"id": "S2", "quote": "空值缓存60秒"}]
+    def test_chat_and_claims_cannot_be_mixed(self):
+        self.calls.return_value = AIMessage(content='{"chat":"伪造内容","sources":[]}')
+        self.assertNotIn("伪造内容", self.agent.ask("介绍视频"))
+        self.assertEqual(self.calls.call_count, 3)
+        self.model.invoke.assert_not_called()
+
+    def test_reviewer_denies_inversion_and_invalid_output(self):
+        self.calls.side_effect = [read("1")] + [reply("允许重试", "S0001")] * 3
+        self.model.invoke.side_effect = [verdict("unsupported"), AIMessage(content="可以"), verdict("chat")]
+        self.assertNotIn(
+            "允许重试", self.agent.ask("允许重试吗", history=[HumanMessage(content="历史伪证")])
+        )
+        self.assertFalse(self.agent.evidence)
+        material = str(self.model.invoke.call_args.args[0])
+        self.assertNotIn("历史伪证", material)
+        self.assertIn("不允许重试", material)
+
+    def test_invalid_number_before_review(self):
+        self.calls.side_effect = [
+            read("1"),
+            reply("999个连接", "S0001"),
+            reply("20%", "S0001"),
+            reply("20个连接", "S0001"),
+        ]
+        self.assertEqual(self.agent.ask("多少个连接"), "20个连接")
+        self.model.invoke.assert_called_once()
+
+    def test_summary_rejects_invented_quote_or_number(self):
+        seen = {"S0001": Cue("S0001", 0, 1, "占比12.5%")}
+        for ref in [{"id": "S0001"}, {"id": "S0001", "quote": "99%"}]:
+            with self.assertRaises(ValueError):
+                verify(json.dumps({"answer": "99%", "sources": [ref]}), seen)
+
+    def test_frame_time_requires_visual_support(self):
+        frame = Cue("F1", 0, 0, "画面中有一张桌子")
         with self.assertRaises(ValueError):
-            check_durations({"answer": "锁过期时间为60秒，空值缓存30秒", "sources": sources})
+            validate({"answer": "等待5秒", "sources": [{"id": "F1"}]}, {"F1": frame})
 
-    def test_swapped_sources_with_matching_numbers(self):
-        seen = {"S1": Cue("S1", 0, 1, "锁过期时间为30秒"),
-                "S2": Cue("S2", 1, 2, "空值缓存60秒")}
-        claims = [{"subject": "锁", "answer": "锁过期时间为60秒",
-                   "sources": [{"id": "S2", "quote": "空值缓存60秒"}]},
-                  {"subject": "空值缓存", "answer": "空值缓存30秒",
-                   "sources": [{"id": "S1", "quote": "锁过期时间为30秒"}]}]
-        with self.assertRaises(ValueError):
-            render(json.dumps({"claims": claims}), seen)
-        claims[0].update(subject="空值缓存", answer="空值缓存1分钟")
-        claims[1].update(subject="锁", answer="锁过期时间为30秒")
-        self.assertIn("空值缓存1分钟", render(json.dumps({"claims": claims}), seen))
+    def test_cross_video_requires_both(self):
+        self.records.side_effect = [
+            self.records.return_value,
+            [(uuid4(), "ASR", 0, 2000, "超时后可以重试")],
+        ]
+        self.calls.side_effect = [
+            read("1"),
+            read("2"),
+            reply("都不能重试", "S0001"),
+            reply("前者不允许，后者允许重试", "S0001", "S0002"),
+        ]
+        self.assertIn("后者允许", self.agent.ask("对比两段视频"))
+        self.assertEqual(len(self.agent.evidence), 2)
+        self.model.invoke.assert_called_once()
 
-    def test_bad_tool_id_is_not_replayed(self):
-        bad = request("缓存")
-        bad.tool_calls[0]["id"] = None
-        model = scripted(bad, request("缓存"), GOOD)
-        result = ask(model, CUES, "缓存多久", index=Retriever(CUES, "keyword"))
-        self.assertIn("60 秒", result)
-        self.assertNotIn(bad, model.invoke.call_args.args[0])
+    def test_old_or_truncated_tool_message_cannot_supply_evidence(self):
+        cue = Cue("S0001", 0, 1, "旧证据")
+        messages = [
+            ToolMessage(content=cue.render(), id="old", tool_call_id="dup"),
+            ToolMessage(content="截断", id="new", tool_call_id="dup"),
+        ]
+        self.assertFalse(visible_sources(messages, {cue.id: cue}, {cue.id: "new"}))
 
-    def test_numeric_substrings(self):
-        cue = Cue("S0002", 0, 2, "本例缓存 160 秒")
-        data = dict(GOOD, sources=[{"id": cue.id, "quote": "60 秒"}])
-        with self.assertRaises(ValueError):
-            render(json.dumps(data), {cue.id: cue})
+    def test_review_shares_budget(self):
+        usage = Usage(3)
+        agent = VideoAgent(MeteredModel(self.model, usage), self.ctx)
+        self.calls.side_effect = [read("1"), reply("20个连接", "S0001")]
+        self.assertEqual(agent.ask("几个连接"), "20个连接")
+        self.assertEqual(usage.calls, 3)
 
-    def test_image_cannot_disable_subtitle_check(self):
-        data = dict(GOOD, answer="60 分钟", sources=GOOD["sources"] + [{"id": "F1"}])
-        with self.assertRaises(ValueError):
-            render(json.dumps(data), {"S0002": CUES[1], "F1": 1.0})
+    def test_budget_exhaustion_never_releases_draft(self):
+        usage = Usage(2)
+        agent = VideoAgent(MeteredModel(self.model, usage), self.ctx)
+        self.calls.side_effect = [read("1"), reply("最多20个连接", "S0001")]
+        self.assertIn("未取得可核实", agent.ask("几个连接"))
+        self.assertFalse(agent.evidence)
+        self.model.invoke.assert_not_called()
+        self.assertEqual(usage.calls, 2)
 
-    def test_long_hit_preserves_tail_and_next_candidate(self):
-        cues = [Cue("S0002", 1, 2, "未展示的开头" + "前言"*3100 + "空值缓存 60 秒"),
-                Cue("S0003", 2, 3, "其他缓存信息")]
-        index = Retriever(cues, "keyword")
-        model = scripted(request("空值缓存"), GOOD)
-        result = ask(model, cues, "多久？", index=index, include_evidence=True)
-        message = model.invoke.call_args.args[0][3].content
-        self.assertIn("空值缓存 60 秒", message)
-        self.assertIn("其他缓存信息", message)
-        self.assertLessEqual(len(message), 6000)
-        self.assertIn("00:00:01.000", result)
+    def test_source_replaced_during_review(self):
+        from dataclasses import replace
 
-    def test_multiple_excerpts_from_one_cue(self):
-        cues = [Cue("S0002", 0, 10, "缓存 60 秒" + "文本"*4000 + "锁 30 秒")]
-        first = request("缓存")
-        second = request("锁")
-        second.tool_calls[0]["id"] = "other"
-        claims = [{"subject": "缓存", "answer": "缓存 60 秒",
-                   "sources": [{"id": "S0002", "quote": "缓存 60 秒"}]},
-                  {"subject": "锁", "answer": "锁 30 秒",
-                   "sources": [{"id": "S0002-2", "quote": "锁 30 秒"}]}]
-        model = scripted(first, second, {"claims": claims})
-        answer = ask(model, cues, "缓存和锁", index=Retriever(cues, "keyword"), include_evidence=True)
-        self.assertIn("[S0002-2]", answer)
+        def change_task(messages):
+            self.rows[0] = replace(self.rows[0], task_id=uuid4())
+            return verdict("supported")
 
-    def test_duration_object_with_particle(self):
-        check_durations(GOOD, "空值的缓存留多久？请展示原文")
-        with self.assertRaises(ValueError):
-            check_durations(GOOD, "锁留多久？")
+        self.calls.side_effect = [read("1"), reply("最多20个连接", "S0001"), reply("")]
+        self.model.invoke.side_effect = change_task
+        self.assertIn("证据不足", self.agent.ask("几个连接"))
+        self.assertFalse(self.agent.evidence)
 
-    def test_visual_fast_needs_pixels(self):
-        model = scripted(request("空值缓存"), GOOD)
-        result = ask(model, CUES, "画面中的锁过期时间是多少？", decision=video_task(visual=True), index=Retriever(CUES, "keyword"))
-        self.assertIn("--vision", result)
+    def test_mixed_description_not_grounding(self):
+        self.records.return_value += [(uuid4(), "FRAME_DESCRIPTION", 0, 1, "看似20个连接")]
+        self.calls.side_effect = [read("1"), reply("20个连接", "S0001", "S0002"), reply("")]
+        self.assertIn("证据不足", self.agent.ask("几个连接"))
+        self.assertFalse(self.agent.evidence)
+        self.model.invoke.assert_not_called()
 
-    def test_semantic_hit_preserves_winning_chunk(self):
-        cue = Cue("S0002", 1, 2, "前言"*4000 + "空值缓存 60 秒")
-        with patch("videomind.rag.retrieval.Encoder") as encoder:
-            def build(texts, refresh):
-                return np.array([[float("空值缓存" in t)] for t in texts]), "test"
-            encoder.return_value.index.side_effect = build
-            encoder.return_value.encode.return_value = np.array([[1.]])
-            with redirect_stdout(StringIO()) as log:
-                index = Retriever([cue], "hybrid", trace=True)
-                model = scripted(request("不存在的商品保留多久"), GOOD)
-                ask(model, [cue], "多久？", index=index)
-            self.assertIn("RRF", log.getvalue())
-            self.assertIn("空值缓存 60 秒", model.invoke.call_args.args[0][3].content)
+    def test_rejected_note_not_written(self):
+        with TemporaryDirectory() as tmp:
+            self.ctx.output_dir = Path(tmp)
+            self.ctx.model = self.model
+            self.ctx.read(self.rows[0])
+            self.model.invoke.return_value = verdict("unsupported")
+            note = next(t for t in build_tools(self.ctx) if t.name == "create_output")
+            with self.assertRaises(ValueError):
+                note.invoke({"type": "note", "content": "允许重试"})
+            self.assertFalse(list(Path(tmp).rglob("*.md")))

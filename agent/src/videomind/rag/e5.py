@@ -1,11 +1,11 @@
-"""v24 索引和查询共用同一模型版本、文本规范化和前缀。"""
+"""索引和查询共用同一模型版本、文本规范化和前缀。"""
 
 from functools import lru_cache
 
 import numpy as np
 
 from videomind.rag.embedding import E5_REVISION, Encoder
-from videomind.utils.text import simplified
+from videomind.utils import simplified
 
 MODEL = f"multilingual-e5-small:{E5_REVISION}:mean-tw2s-v1"
 DIM = 384
@@ -13,7 +13,7 @@ DIM = 384
 
 @lru_cache(maxsize=1)
 def encoder():
-    return Encoder(multilingual=True)
+    return Encoder()
 
 
 def encode(texts, *, query=False):

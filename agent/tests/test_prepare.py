@@ -1,8 +1,8 @@
+import subprocess
+import unittest
 from contextlib import chdir
 from pathlib import Path
-import subprocess
 from tempfile import TemporaryDirectory
-import unittest
 from unittest.mock import patch
 
 from videomind.video.prepare import scene_times, subtitles

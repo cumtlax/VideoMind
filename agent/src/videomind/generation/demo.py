@@ -7,10 +7,9 @@ from uuid import uuid4
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from videomind.core.context import tokens
+from videomind.context.tokens import tokens
 from videomind.core.runtime import MeteredModel
-from videomind.utils.parsing import parse
-from videomind.utils.text import simplified
+from videomind.utils import parse, simplified
 from videomind.video.media import stamp
 
 TOPICS = {
@@ -25,16 +24,14 @@ def topic(question):
     return next((key for key, (_, pattern) in TOPICS.items() if re.search(pattern, text)), None)
 
 
-def examples(question, kind, previous=None):
+def examples(question, kind):
     match = re.search(r"[\[【]([^\]】]*)[\]】]", question)
-    target = re.search(r"(?:target|目标(?:值|和)?|查找值)\s*(?:改为|改成|换成|设为|调到|为|是|=|:|：)?\s*(-?\d+)", question, re.I)
+    target = re.search(r"(?:target|目标(?:值|和)?|查找值)\s*(?:改为|改成|换成|设为|调到|为|是|=|:|：)?\s*(-?\d+)", question, re.IGNORECASE)
     values, goal = {
         "three": ([-1, 0, 1, 2, -1, -4], 0),
         "two": ([2, 3, 4, 6, 8], 9),
         "binary": ([1, 3, 5, 7, 9, 11, 14], 11),
     }[kind]
-    if previous and previous["kind"] == kind:
-        values, goal = previous["values"], previous["goal"]
     if match:
         items = re.split(r"[,，\s]+", match[1].strip())
         if not all(re.fullmatch(r"-?\d{1,3}", x) for x in items):
@@ -60,27 +57,23 @@ TEACH = """依据当前视频字幕和用户请求，设计简体中文交互课
 correct 为从0开始的正确选项下标，每题2到4个选项，每步必须引用一条支持讲解的原字幕。不能确定时返回 {"kind":"unknown"}。"""
 
 
-def plan_demo(model, cues, question, history, index):
-    # 短字幕保留连续上下文，长视频再按主题检索和时间采样。
-    from videomind.utils.sampling import sample
-    hits = []
+def plan_demo(model, cues, question):
+    # 短字幕保留连续上下文，长视频按时间均匀采样。
+    from videomind.utils import sample
     if sum(len(c.text) + len(c.id) + 4 for c in cues) <= 12000:
         selected = cues
     else:
-        hits = list(index.search(question)) if index is not None else []
-        selected = hits + sample(cues, min(90, len(cues)))
+        selected = sample(cues, 90)
     by_id = {c.id: c for c in selected}
     lines = {c.id: f"[{c.id}] {simplified(c.text[:140])}" for c in by_id.values()}
     if isinstance(model, MeteredModel):
         room = model.context.available - tokens(TEACH) - tokens(question) - 128
         costs = {k: tokens(line) + 1 for k, line in lines.items()}
-        # 超预算时保留检索命中，并继续覆盖视频中段与结尾。
-        rest = list(by_id.values())[len(hits):]
-        while sum(costs[k] for k in by_id) > room and len(rest) > 1:
-            rest = sample(rest, (len(rest) + 1) // 2)
-            by_id = {c.id: c for c in hits + rest}
+        while sum(costs[k] for k in by_id) > room and len(by_id) > 1:
+            selected = sample(list(by_id.values()), (len(by_id) + 1) // 2)
+            by_id = {c.id:c for c in selected}
     context = "\n".join(lines[c.id] for c in sorted(by_id.values(), key=lambda c: c.start))
-    reply = model.invoke([SystemMessage(content=TEACH), *history,
+    reply = model.invoke([SystemMessage(content=TEACH),
                           HumanMessage(content=f"需求：{question}\n字幕：\n{context}")])
     data = parse(reply.content)
     kind = data.get("kind")
@@ -101,7 +94,7 @@ def plan_demo(model, cues, question, history, index):
         spec = {"kind": kind, "title": field(data.get("title"), 60), "steps": []}
         for row in steps:
             if not isinstance(row, dict):
-                raise ValueError("演示步骤格式错误")
+                raise ValueError("演示步骤格式错误")  # noqa: TRY004 - 使用统一的模型输出校验异常
             options, correct = row.get("choices"), row.get("correct")
             if (not isinstance(options, list) or not 2 <= len(options) <= 4
                     or type(correct) is not int or not 0 <= correct < len(options)):
@@ -117,33 +110,25 @@ def plan_demo(model, cues, question, history, index):
     return spec, [by_id[k] for k in ids]
 
 
-def generate_demo(question, **kwargs):
-    return build_demo(question, **kwargs)[0]
-
-
-def build_demo(question, *, model=None, cues=(), history=(), index=None, link=None, previous=None, output_dir=None):
+def generate_demo(question, *, model, cues, output_dir):
     kind = topic(question)
-    if previous and not kind and previous["kind"] in TOPICS:
-        kind = previous["kind"]
     if kind:
-        spec = {"kind": kind, "title": TOPICS[kind][0], **examples(question, kind, previous)}
+        spec = {"kind": kind, "title": TOPICS[kind][0], **examples(question, kind)}
         # 指定算法时示例独立计算，仅附上字幕中确实出现该名称的位置。
         refs = [c for c in cues if topic(c.text[:500]) == kind][:3]
     elif model is not None and cues:
-        spec, refs = plan_demo(model, cues, question, history, index)
+        spec, refs = plan_demo(model, cues, question)
     else:
-        raise ValueError("请指定两数之和、三数之和、二分查找，或先选择视频再输入 /demo。")
-    spec["refs"] = [{"time": stamp(c.start).split(".")[0], "text": c.text[:240],
-                     "url": link(c.start) if link else ""} for c in refs]
+        raise ValueError("请先选择视频并说明要演示的内容。")
+    spec["refs"] = [{"time":stamp(c.start).split(".")[0],"text":c.text[:240]} for c in refs]
     assets = files("videomind.generation").joinpath("templates")
     page = assets.joinpath("demo.html").read_text(encoding="utf-8")
     for name in ("demo.css", "algorithm.js", "player.js"):
         page = page.replace("{{" + name + "}}", assets.joinpath(name).read_text(encoding="utf-8"))
     payload = json.dumps(spec, ensure_ascii=False).replace("<", r"\u003c").replace(">", r"\u003e")
-    folder = Path(output_dir) if output_dir else Path("outputs/demos")
+    folder = Path(output_dir)
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{spec['kind']}-{uuid4().hex[:10]}.html"
     with path.open("x", encoding="utf-8") as f:
         f.write(page.replace("{{data}}", payload))
-    state = {k: spec[k] for k in ("kind", "title", "values", "goal") if k in spec}
-    return path.resolve(), {**state, "file": path.name}
+    return path.resolve()

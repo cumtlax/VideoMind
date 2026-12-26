@@ -11,7 +11,7 @@ from videomind.rag.e5 import MODEL, query_vector
 from videomind.rag.rerank import fuse, rerank
 from videomind.rag.retrieval import Retriever, excerpt
 from videomind.rag.tokenization import keywords, normalize
-from videomind.storage.v24_repositories import VectorRepository
+from videomind.storage.repositories import VectorRepository
 from videomind.video.media import Cue
 
 
@@ -24,7 +24,7 @@ class SearchResult:
 
 @lru_cache(maxsize=3)
 def lexical_index(cues):
-    return Retriever(cues, "keyword")
+    return Retriever(cues)
 
 
 def _semantic(rows, query):
