@@ -6,8 +6,8 @@ from uuid import uuid4
 
 import psycopg
 from psycopg.conninfo import make_conninfo
-from videomind.cli.app import VideoMindCLI
 from videomind.config import database_dsn
+from videomind.service import ChatService
 from videomind.storage.database import connection, initialize, pool, use_database
 from videomind.storage.repositories import TaskRepository
 from videomind.workflow import queue as mq
@@ -59,28 +59,28 @@ def isolated_queue():
 
 
 def prepare(videos):
-    cli = VideoMindCLI("sources")
+    chat = ChatService.open("evaluation", "sources")
     ready = {}
     with isolated_queue() as queue:
         worker = VideoWorker(queue=queue)
         for key, video in videos.items():
-            cli.register(str(video.path))
+            chat.register(str(video.path))
             method, _, body = queue.channel.basic_get(queue=mq.QUEUE, auto_ack=False)
             if not method or not worker.process(body):
                 raise RuntimeError(f"{key} Worker 未能处理任务")
             queue.channel.basic_ack(method.delivery_tag)
-            row = cli.context().select()
-            if row.status != "READY" or row.id != cli.current_video_id:
+            row = chat.context().select()
+            if row.status != "READY" or row.id != chat.current_video_id:
                 raise RuntimeError(f"{key} 任务未就绪")
             ready[key] = row
             print(f"{key} 已就绪，{row.completed_parts} 段", flush=True)
     return ready
 
 
-def attach(cli, video, row):
+def attach(chat, video, row):
     """复制 READY 任务快照，不共享问答、模型写入的画面和记忆。"""
     vid, task, reused = TaskRepository().register(
-        cli.conversation_id, str(video.path), "LOCAL", row.title, str(row.task_id)
+        chat.conversation_id, str(video.path), "LOCAL", row.title, str(row.task_id)
     )
     if reused or vid != row.id:
         raise ValueError("题目会话或视频不匹配")
@@ -118,4 +118,4 @@ def attach(cli, video, row):
                    completed_parts=%s,total_parts=%s,finished_at=now() WHERE id=%s""",
             (row.completed_parts, row.total_parts, task),
         )
-    cli.current_video_id = vid
+    chat.current_video_id = vid

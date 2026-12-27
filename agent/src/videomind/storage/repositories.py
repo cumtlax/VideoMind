@@ -197,7 +197,7 @@ class TaskRepository:
                 (limit,),
             ).fetchall()
 
-    def videos_for_conversation(self, conversation_id: UUID) -> list[SessionVideo]:
+    def videos_for_conversation(self, conversation_id: UUID, *, owner: UUID | None = None) -> list[SessionVideo]:
         # 编号取首次加入顺序，状态始终取同一会话的最新任务。
         with connection() as db:
             rows = db.execute(
@@ -215,9 +215,12 @@ class TaskRepository:
                        v.source_type,c.current_video_id=v.id
                 FROM latest t JOIN videos v ON v.id=t.video_id
                 JOIN conversations c ON c.id=t.conversation_id
+                JOIN users u ON u.id=c.user_id
+                WHERE v.owner_id IS NOT DISTINCT FROM (CASE WHEN u.username IS NOT NULL THEN u.id END)
+                  AND (%s::uuid IS NULL OR c.user_id=%s)
                 ORDER BY t.first_seen,v.id
             """,
-                (conversation_id,),
+                (conversation_id, owner, owner),
             ).fetchall()
         return [SessionVideo(*row) for row in rows]
 
@@ -236,13 +239,19 @@ class TaskRepository:
     def register(self, conversation_id, source, kind, title, fingerprint):
         """锁定会话，原子登记来源、关联、投递标记和当前选择。"""
         with connection() as db, db.transaction():
-            db.execute("SELECT id FROM conversations WHERE id=%s FOR UPDATE", (conversation_id,))
+            owner = db.execute(
+                """SELECT CASE WHEN u.username IS NOT NULL THEN u.id END
+                   FROM conversations c JOIN users u ON c.user_id=u.id
+                   WHERE c.id=%s FOR UPDATE OF c""",
+                (conversation_id,),
+            ).fetchone()
+            if not owner:
+                raise ValueError("会话不存在")
             video_id = db.execute(
-                """
-                INSERT INTO videos(id,source,source_type,title,media_path) VALUES(%s,%s,%s,%s,%s)
-                ON CONFLICT(source) DO UPDATE SET source=excluded.source RETURNING id
-            """,
-                (uuid4(), source, kind, title, source if kind == "LOCAL" else None),
+                """INSERT INTO videos(id,owner_id,source,source_type,title,media_path)
+                   VALUES(%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT(owner_id,source) DO UPDATE SET source=excluded.source RETURNING id""",
+                (uuid4(), owner[0], source, kind, title, source if kind == "LOCAL" else None),
             ).fetchone()[0]
             previous = db.execute(
                 """

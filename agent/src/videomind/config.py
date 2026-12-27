@@ -26,6 +26,13 @@ def database_dsn():
     return os.getenv("VIDEOMIND_POSTGRES_DSN")
 
 
+def upload_dir() -> Path:
+    value = os.getenv("VIDEOMIND_UPLOAD_DIR", ".videomind/uploads").strip()
+    path = Path(value).expanduser()
+    path.mkdir(parents=True, exist_ok=True)
+    return path.resolve()
+
+
 def model_from_env():
     from langchain_openai import ChatOpenAI
 
@@ -62,8 +69,6 @@ def asr_settings():
     if workspace and not re.fullmatch("[A-Za-z0-9-]{1,63}", workspace):
         raise ValueError("请检查 .env 中的 DASHSCOPE_WORKSPACE_ID")
     host = (
-        f"https://{workspace}.cn-beijing.maas.aliyuncs.com"
-        if workspace
-        else "https://dashscope.aliyuncs.com"
+        f"https://{workspace}.cn-beijing.maas.aliyuncs.com" if workspace else "https://dashscope.aliyuncs.com"
     )
     return key, host

@@ -1,10 +1,11 @@
-"""单 Worker 内的续答线程。等待期间只查询 PostgreSQL，模型不参与轮询。"""
+"""协调进程内的续答线程。等待期间只查询 PostgreSQL，模型不参与轮询。"""
 
 import logging
 from dataclasses import asdict
 from threading import Event, Thread
 from uuid import UUID
 
+import psycopg
 from openai import APIError
 from psycopg_pool import PoolTimeout
 
@@ -14,6 +15,7 @@ from videomind.context.builder import History
 from videomind.context.session import ToolContext
 from videomind.core.agent import VideoAgent
 from videomind.core.runtime import MeteredModel, Usage
+from videomind.service import generate_answer
 from videomind.storage import pending
 from videomind.storage.conversation import MemoryStore
 from videomind.storage.repositories import TaskRepository
@@ -56,25 +58,16 @@ def answer(req, factory=model_from_env):
     ctx.resume_hint = f"\n后台续答。按视频 UUID 分别核实以下原请求范围，时间单位毫秒：{ctx.limits}"
     agent = VideoAgent(model, ctx)
     try:
-        text = agent.ask(req.question, memory=memory)
+        return generate_answer(agent, req.question, memory)
     finally:
         if spec.get("trace"):
             req.usage.update(asdict(model.usage))
-    if not agent.evidence and not ctx.files:
-        raise ValueError("未获取可核验的证据")
-    if len(spec["tasks"]) > 1 and set(spec["tasks"]) - {item["video_id"] for item in agent.evidence}:
-        raise ValueError("跨视频回答缺少部分视频的证据")
-    if not ctx.summaries:
-        text = ctx.partial_label() + text
-    return (
-        text,
-        agent.evidence,
-        [*agent.tool_log, *({"file": str(p)} for p in ctx.files)],
-    )
 
 
-def scan(responder=answer):
+def scan(responder=answer, *, leader=None, stop=None):
     for req in pending.waiting():
+        if stop is not None and stop.is_set():
+            return
         error = None
         try:
             check(req)
@@ -84,7 +77,7 @@ def scan(responder=answer):
             if str(exc).startswith("PostgreSQL"):
                 raise
             error = str(exc)
-        if not pending.claim(req):
+        if not pending.claim(req, leader):
             continue
         if error:
             pending.finish(req, error=error)
@@ -109,14 +102,15 @@ def scan(responder=answer):
 
 
 class ReplyLoop:
-    def __init__(self, interval):
+    def __init__(self, interval, leader):
+        self.leader = leader
         self.interval = interval
         self.wake = Event()
         self.stop = Event()
         self.thread = Thread(target=self.run, name="videomind-replies")
 
     def __enter__(self):
-        pending.recover()
+        pending.recover(self.leader)
         self.thread.start()
         return self
 
@@ -129,13 +123,14 @@ class ReplyLoop:
         while not self.stop.is_set():
             self.wake.clear()
             try:
-                scan()
+                scan(leader=self.leader, stop=self.stop)
             except Exception as exc:  # noqa: BLE001 - 隔离单次扫描故障，避免后台线程退出
                 LOG.warning("续答扫描异常（%s）", type(exc).__name__)
                 # 仅单线程扫描，异常中断的领取可以在下一次恢复。
                 try:
-                    pending.recover()
-                except (ValueError, PoolTimeout, OSError):
-                    LOG.warning("暂时无法恢复续答请求")
+                    pending.recover(self.leader)
+                except (ValueError, PoolTimeout, OSError, psycopg.Error):
+                    LOG.warning("协调连接失效，停止当前续答线程")
+                    return
             if not self.stop.is_set():
                 self.wake.wait(self.interval)

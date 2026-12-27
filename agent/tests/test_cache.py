@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from videomind.cli.app import VideoMindCLI
+from videomind.service import ChatService
 from videomind.storage import cache
 from videomind.video.online import OnlineVideo
 from videomind.video.prepare import cache_dir
@@ -70,14 +71,15 @@ class CacheTests(unittest.TestCase):
         other.write_text("keep")
         frame = cache.ROOT / "frames" / self.key / "frame-1000.jpg"
         cli = VideoMindCLI.__new__(VideoMindCLI)
-        cli.context = Mock()
-        cli.context.return_value.select.return_value = Mock(id=uuid4(), title="lesson")
+        cli.chat = ChatService.__new__(ChatService)
+        cli.chat.context = Mock()
+        cli.chat.context.return_value.select.return_value = Mock(id=uuid4(), title="lesson")
         with (
             patch(
                 "videomind.storage.repositories.VideoRepository.get",
                 return_value=Mock(source=str(self.video), source_type="LOCAL"),
             ),
-            patch("videomind.cli.app.TaskRepository.active_cache_keys", return_value=set()),
+            patch("videomind.service.TaskRepository.active_cache_keys", return_value=set()),
         ):
             self.assertIn("预览", cli.command("/cache clean 1"))
             self.assertTrue(frame.exists())

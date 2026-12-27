@@ -98,12 +98,29 @@ def connection():
 
 
 @contextmanager
+def worker_connection():
+    with psycopg.connect(_dsn(), autocommit=True, connect_timeout=6) as db:
+        db.execute(sql.SQL("SET search_path TO {}, public").format(sql.Identifier(schema_name())))
+        yield db
+
+
+@contextmanager
 def worker_lock():
     # 独立会话持锁，退出或连接断开后 PostgreSQL 自动释放。
-    with psycopg.connect(_dsn(), autocommit=True, connect_timeout=6) as db:
+    with worker_connection() as db:
         if not db.execute("SELECT pg_try_advisory_lock(240003)").fetchone()[0]:
             raise ValueError("已有 VideoMind Worker 正在运行")
         yield db
+
+
+def coordinator_online():
+    with connection() as db:
+        return db.execute("""
+            SELECT EXISTS (
+                SELECT 1 FROM pg_locks
+                WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                AND locktype='advisory' AND granted AND classid=0 AND objid=240003 AND objsubid=1
+            )""").fetchone()[0]
 
 
 def _qualified(schema: str, table: str):
@@ -138,7 +155,7 @@ def _segment_index_sql(schema):
 def initialize() -> str:
     """初始化 schema 和八张核心表，返回 schema 名称。
 
-    初始化是幂等的，只创建缺失对象。不会删除旧表，也不会清空已有记录。
+    初始化是幂等的，创建缺失对象并升级索引。不会删除旧表，也不会清空已有记录。
     """
 
     schema = schema_name()
@@ -170,6 +187,12 @@ def _schema_sql(schema: str):
             created_at TIMESTAMPTZ NOT NULL DEFAULT now()
         );
 
+        -- CLI 与评测账户没有 Web 凭据，不能通过登录接口认领。
+        ALTER TABLE {users}
+            ADD COLUMN IF NOT EXISTS username TEXT,
+            ADD COLUMN IF NOT EXISTS password_hash TEXT;
+        CREATE UNIQUE INDEX IF NOT EXISTS users_web_username ON {users}(username);
+
         CREATE TABLE IF NOT EXISTS {conversations} (
             id UUID PRIMARY KEY,
             user_id UUID NOT NULL REFERENCES {users}(id) ON DELETE CASCADE,
@@ -189,9 +212,13 @@ def _schema_sql(schema: str):
             media_path TEXT,
             duration_ms BIGINT CHECK (duration_ms IS NULL OR duration_ms >= 0),
             metadata JSONB NOT NULL DEFAULT '{{}}'::jsonb,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-            UNIQUE(source)
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now()
         );
+        -- 非 Web 来源沿用旧的共享空间。替换索引和建表在同一事务内完成。
+        ALTER TABLE {videos} ADD COLUMN IF NOT EXISTS owner_id UUID REFERENCES {users}(id);
+        CREATE UNIQUE INDEX IF NOT EXISTS videos_owner_source
+            ON {videos}(owner_id, source) NULLS NOT DISTINCT;
+        ALTER TABLE {videos} DROP CONSTRAINT IF EXISTS videos_source_key;
 
         CREATE TABLE IF NOT EXISTS {video_tasks} (
             id UUID PRIMARY KEY,

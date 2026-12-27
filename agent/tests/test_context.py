@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage
-from videomind.cli.app import VideoMindCLI
+from videomind.cli.app import VideoMindCLI, write_trace
 from videomind.context.budget import Policy
 from videomind.context.builder import History
 from videomind.context.tokens import message_cost
@@ -40,14 +40,15 @@ class ContextTests(unittest.TestCase):
         )
         initialize()
         self.cli = VideoMindCLI(uuid4().hex)
-        self.db = self.cli.store
+        self.chat = self.cli.chat
+        self.db = self.chat.store
         self.a, self.b = [
-            TaskRepository().register(self.cli.conversation_id, str(uuid4()), "LOCAL", name, "abc")[0]
+            TaskRepository().register(self.chat.conversation_id, str(uuid4()), "LOCAL", name, "abc")[0]
             for name in ("一", "二")
         ]
-        self.cli.current_video_id = self.a
-        self.cli.model = Mock()
-        self.cli.model.invoke.return_value = AIMessage(content="摘要：之前讨论了咖啡。")
+        self.chat.current_video_id = self.a
+        self.chat.model = Mock()
+        self.chat.model.invoke.return_value = AIMessage(content="摘要：之前讨论了咖啡。")
         self.first = self.db.save(self.a, "卡布奇诺", "制作咖啡需要牛奶。" * 10, [])
         for i in range(5):
             self.db.save(self.a, "数字" + str(i), "选择排序说明" * 12, [])
@@ -55,11 +56,11 @@ class ContextTests(unittest.TestCase):
         self.db.save(None, "比较", "比较结果", [], scope=[self.a, self.b])
 
     def history(self, scope=None, query="卡布奇诺"):
-        model = self.cli.metered()
-        return History(self.db, self.cli.policy, model).build(scope or [self.a], query)[0]
+        model = self.chat.metered()
+        return History(self.db, self.chat.policy, model).build(scope or [self.a], query)[0]
 
     def test_recall_restart_and_scope(self):
-        self.assertEqual(VideoMindCLI(self.cli.session).current_video_id, self.b)
+        self.assertEqual(VideoMindCLI(self.cli.session).chat.current_video_id, self.b)
         text = str(self.history())
         self.assertIn("卡布奇诺", text)
         self.assertNotIn("隔离内容", text)
@@ -74,8 +75,8 @@ class ContextTests(unittest.TestCase):
         return MODEL
 
     def test_manual_compaction_usage(self):
-        self.cli.trace = True
-        self.cli.model.invoke.return_value.usage_metadata = {
+        self.chat.trace = write_trace
+        self.chat.model.invoke.return_value.usage_metadata = {
             "input_tokens": 400,
             "output_tokens": 11,
             "total_tokens": 411,
@@ -90,10 +91,10 @@ class ContextTests(unittest.TestCase):
     def test_manual_off_and_correction(self):
         self.assertIn("tokens", self.cli.command("/compact"))
         self.assertIn("没有新的", self.cli.command("/compact"))
-        self.cli.model.invoke.assert_called_once()
+        self.chat.model.invoke.assert_called_once()
         self.assertIn("历史摘要", str(self.history()))
         self.assertIn("卡布奇诺", self.cli.command("/history"))
-        self.cli.policy = Policy("off", 0.8, 32000, 30000, 990000)
+        self.chat.policy = Policy("off", 0.8, 32000, 30000, 990000)
         self.assertNotIn("历史摘要", str(self.history()))
         self.assertIn("关闭", self.cli.command("/compact"))
         self.db.save(self.a, "更正", "已更正", [], correction=self.first)
@@ -102,19 +103,19 @@ class ContextTests(unittest.TestCase):
         self.assertIn("已更正", self.cli.command("/history"))
 
     def test_auto_and_limits(self):
-        self.cli.policy = Policy("auto", 0.5, 400, 500, 991808)
+        self.chat.policy = Policy("auto", 0.5, 400, 500, 991808)
         messages = self.history()
         self.assertLessEqual(sum(message_cost(m) for m in messages), 400)
         self.assertLessEqual(sum(len(m.content) for m in messages), 500)
         self.assertIn("数字4", str(messages))
         self.assertTrue(self.db.summary([self.a]))
-        self.cli.policy = Policy("auto", 0.5, 0, 500, 991808)
+        self.chat.policy = Policy("auto", 0.5, 0, 500, 991808)
         self.assertEqual(self.history(), [])
 
     def test_summary_excludes_covered_turn_even_after_auto_compaction(self):
-        self.cli.policy = Policy("auto", 0.01, 32000, 30000, 991808)
-        self.cli.model.invoke.return_value = AIMessage(content="卡布奇诺使用牛奶和咖啡。")
-        h = History(self.db, self.cli.policy, self.cli.metered())
+        self.chat.policy = Policy("auto", 0.01, 32000, 30000, 991808)
+        self.chat.model.invoke.return_value = AIMessage(content="卡布奇诺使用牛奶和咖啡。")
+        h = History(self.db, self.chat.policy, self.chat.metered())
         msgs, _ = h.build([self.a], "卡布奇诺")
         self.assertIn("vm-summary", [m.id for m in msgs])
         self.assertNotIn(str(self.first), h.visible)
@@ -124,7 +125,7 @@ class ContextTests(unittest.TestCase):
     def test_missing_fact_and_correction_can_use_original(self):
         self.db.summarize([self.a], [self.first], "卡布奇诺的做法。", self.db.version())
         for query in ("牛奶", "请更正卡布奇诺的原话"):
-            h = History(self.db, self.cli.policy, self.cli.metered())
+            h = History(self.db, self.chat.policy, self.chat.metered())
             msgs, _ = h.build([self.a], query)
             self.assertNotIn("vm-summary", [m.id for m in msgs])
             self.assertIn(str(self.first), h.visible)
@@ -132,7 +133,7 @@ class ContextTests(unittest.TestCase):
 
     def test_oversized_summary_does_not_hide_original(self):
         self.db.summarize([self.a], [self.first], "卡布奇诺" * 2000, self.db.version())
-        self.cli.policy = Policy("manual", 0.8, 32000, 2000, 991808)
+        self.chat.policy = Policy("manual", 0.8, 32000, 2000, 991808)
         msgs = self.history()
         self.assertNotIn("vm-summary", [m.id for m in msgs])
         self.assertIn(str(self.first), str(msgs))
@@ -167,7 +168,7 @@ class ContextTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.db.save(self.a, "旧", "旧", [], version=version)
         self.assertEqual(self.db.turns(), [])
-        self.assertEqual(len(self.cli.context().videos()), 2)
+        self.assertEqual(len(self.chat.context().videos()), 2)
 
     def test_history_pages_and_clear(self):
         for i in range(4):
@@ -183,13 +184,13 @@ class ContextTests(unittest.TestCase):
         self.assertFalse(self.db.turns())
 
     def test_summary_failure_keeps_raw(self):
-        self.cli.model.invoke.side_effect = RuntimeError()
+        self.chat.model.invoke.side_effect = RuntimeError()
         self.assertIn("失败", self.cli.command("/compact"))
         self.assertEqual(len(self.db.turns()), 8)
         self.assertIsNone(self.db.summary([self.a]))
 
     def test_switch_replaces_history_in_loop(self):
-        bound = self.cli.model.bind_tools.return_value
+        bound = self.chat.model.bind_tools.return_value
         bound.invoke.side_effect = [
             AIMessage(
                 content="",
@@ -203,4 +204,4 @@ class ContextTests(unittest.TestCase):
         final = str(bound.invoke.call_args.args[0])
         self.assertIn("隔离内容", final)
         self.assertNotIn("卡布奇诺", final)
-        self.assertEqual(self.cli.current_video_id, self.b)
+        self.assertEqual(self.chat.current_video_id, self.b)

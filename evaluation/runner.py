@@ -16,9 +16,9 @@ from time import perf_counter
 from uuid import uuid4
 
 from filelock import FileLock
-from videomind.cli.app import VideoMindCLI
 from videomind.config import load_environment
 from videomind.core.telemetry import capture
+from videomind.service import ChatService
 from videomind.storage import cache
 from videomind.storage.database import use_database
 from videomind.video.media import stamp
@@ -77,24 +77,19 @@ def usage(events):
     }
 
 
-def ask(cli, question):
-    answer = None
+def ask(chat, question):
+    reply = None
     error = None
-    evidence = []
     with capture() as events:
         start = perf_counter()
         try:
-            answer = cli.ask(question)
+            reply = chat.ask(question)
         except Exception as exc:  # noqa: BLE001 - 独立记录单题失败，不保存凭证或服务端原始报错
             error = type(exc).__name__
         elapsed = round((perf_counter() - start) * 1000, 2)
-    status = "error" if error else "returned"
-    if not error:
-        latest = cli.store.turns(limit=1)
-        if latest and latest[0].question == question and latest[0].answer == answer:
-            evidence = latest[0].evidence
-        else:
-            status = "pending"
+    answer = reply.text if reply else None
+    evidence = reply.evidence if reply else []
+    status = "error" if reply is None else ("pending" if reply.wait_status else "returned")
     if status != "returned":
         outcome = status
     elif evidence:
@@ -120,10 +115,10 @@ def ask(cli, question):
     }
 
 
-def solve(row, cli):
+def solve(row, chat):
     turns = []
     for q in row["questions"]:
-        turn = ask(cli, q)
+        turn = ask(chat, q)
         turns.append(turn)
         if turn["status"] != "returned":
             break
@@ -171,10 +166,10 @@ def run_batch(rows, assets, root, folder, workers, vision):
             with use_database(dsn):
                 result = {"id": row["id"], "number": row["number"], "video_ids": row["video_ids"]}
                 try:
-                    cli = VideoMindCLI("exam-" + uuid4().hex, vision=vision)
+                    chat = ChatService.open("evaluation", "exam-" + uuid4().hex, vision=vision)
                     for key in row["video_ids"]:
-                        attach(cli, videos[key], ready[key])
-                    result.update(solve(row, cli))
+                        attach(chat, videos[key], ready[key])
+                    result.update(solve(row, chat))
                     result["video_map"] = {str(ready[k].id): k for k in row["video_ids"]}
                 except Exception as exc:  # noqa: BLE001 - 保留失败题号，允许按题续跑
                     result.update(

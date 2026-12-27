@@ -130,22 +130,14 @@ class LanguageTests(unittest.TestCase):
 
     def test_notifications_and_history(self):
         cli = VideoMindCLI.__new__(VideoMindCLI)
-        cli.conversation_id = uuid4()
-        cli.trace = False
-        cli.context = Mock()
-        cli.context.return_value.videos.return_value = []
-        cli.store = Mock()
+        cli.chat = Mock(trace=None)
+        cli.chat.videos.return_value = []
         turn = Mock(scope=[], invalidated=False)
         turn.text.return_value = "怎么查询？"
         turn.time.astimezone.return_value = datetime.now(UTC)
-        cli.store.turns.return_value = [turn]
+        cli.chat.history.return_value = [turn]
         self.assertIn("怎么查询", cli.command("/history"))
-        with (
-            patch(
-                "videomind.cli.app.pending.notices",
-                return_value=[(1, "视频", "为什么", "WAITING", None, "这是资料", None)],
-            ),
-            patch("builtins.print") as output,
-        ):
+        cli.chat.notices.return_value = [(1, "视频", "为什么", "WAITING", None, "这是资料", None)]
+        with patch("builtins.print") as output:
             cli.notifications()
             self.assertEqual(output.call_args.args[0], "【视频】为什么\n这是资料")

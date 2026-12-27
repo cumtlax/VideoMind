@@ -251,36 +251,37 @@ class StorageIntegrationTests(unittest.TestCase):
         self.publisher.return_value.submit.side_effect = pika.exceptions.AMQPConnectionError()
         self.session = uuid4().hex
         self.cli = VideoMindCLI(self.session)
+        self.chat = self.cli.chat
 
     def test_offline_reuse_isolation_and_restart(self):
-        self.assertIn("补发", self.cli.register(str(FIXTURE)))
-        a = self.cli.context().select()
-        self.assertIn("复用", self.cli.register(str(FIXTURE)))
+        self.assertIn("补发", self.chat.register(str(FIXTURE)))
+        a = self.chat.context().select()
+        self.assertIn("复用", self.chat.register(str(FIXTURE)))
         self.publisher.return_value.submit.assert_called_once()
-        another = VideoMindCLI(uuid4().hex)
+        another = VideoMindCLI(uuid4().hex).chat
         another.register(str(FIXTURE))
-        for cli in (self.cli, another):
-            video = cli.context().select()
+        for chat in (self.chat, another):
+            video = chat.context().select()
             VideoWorkflow().run(FIXTURE, video_id=video.id, task_id=video.task_id)
-        ctx = self.cli.context()
+        ctx = self.chat.context()
         self.assertIn("60 秒", ctx.read(a, "空值"))
         self.assertEqual(ctx.refs["S0001"]["start_ms"], 3000)
         self.assertEqual(ctx.refs["S0001"]["type"], "SUBTITLE")
         self.assertTrue(all(ref["task_id"] == str(a.task_id) for ref in ctx.refs.values()))
         self.assertEqual(len(ctx.refs), len({ref["segment_id"] for ref in ctx.refs.values()}))
         self.assertIn("没有匹配", ctx.read(a, "空值", 8000, 12000))
-        self.cli.register(str(FIXTURE.with_suffix(".srt")))
-        self.assertEqual(VideoMindCLI(self.session).current_video_id, self.cli.current_video_id)
-        self.assertEqual(self.cli.context().select("1").id, a.id)
+        self.chat.register(str(FIXTURE.with_suffix(".srt")))
+        self.assertEqual(VideoMindCLI(self.session).chat.current_video_id, self.chat.current_video_id)
+        self.assertEqual(self.chat.context().select("1").id, a.id)
 
     def test_frame_round_trip_text_only_and_reuse(self):
         self.enterContext(patch.dict(os.environ, DASHSCOPE_VISION_ENABLED="true", DASHSCOPE_API_KEY="fake"))
         api = self.enterContext(patch("videomind.video.vision.OpenAI")).return_value.chat.completions.create
         api.side_effect = [Mock(choices=[Mock(message=Mock(content=t))]) for t in ("键盘", "Enter")]
-        self.cli.register(str(FIXTURE))
-        row = self.cli.context().select()
+        self.chat.register(str(FIXTURE))
+        row = self.chat.context().select()
         VideoWorkflow().run(FIXTURE, video_id=row.id, task_id=row.task_id)
-        self.cli.vision = True
+        self.chat.vision = True
         for _ in range(2):
             model = Mock()
             invoke = model.bind_tools.return_value.invoke
@@ -289,7 +290,7 @@ class StorageIntegrationTests(unittest.TestCase):
                 AIMessage(content='{"answer":"键盘","sources":[{"id":"F1"}]}'),
             ]
             model.invoke.return_value = AIMessage(content='{"verdict":"supported"}')
-            agent = VideoAgent(model, self.cli.context())
+            agent = VideoAgent(model, self.chat.context())
             self.assertEqual(agent.ask("画面有什么？"), "键盘")
             self.assertEqual(agent.evidence[0]["start_ms"], 1000)
             messages = invoke.call_args.args[0]
@@ -299,15 +300,15 @@ class StorageIntegrationTests(unittest.TestCase):
         self.assertEqual(api.call_count, 2)
         self.assertIn("data:image/jpeg", str(api.call_args.kwargs["messages"]))
         for kind in ("OCR", "FRAME_DESCRIPTION"):
-            ctx = self.cli.context()
+            ctx = self.chat.context()
             ctx.read(row, segment_type=kind)
             self.assertEqual(len(ctx.refs), 1)
 
     def test_url_is_resolved_by_worker_only(self):
         with patch("videomind.video.online.OnlineVideo.metadata") as meta:
-            self.cli.register("https://www.bilibili.com/video/BV1xG4y1F7nC")
+            self.chat.register("https://www.bilibili.com/video/BV1xG4y1F7nC")
             meta.assert_not_called()
-            video = self.cli.context().select()
+            video = self.chat.context().select()
             meta.return_value = {"duration": 16, "title": "在线课"}
             from videomind.video.media import read_srt
 

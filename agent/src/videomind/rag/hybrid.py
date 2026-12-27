@@ -1,12 +1,12 @@
 """在同一批可见片段上执行 BM25、pgvector、RRF 和特征重排序。"""
 
 import re
-import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass
 from functools import lru_cache
 
+from videomind.core.telemetry import trace_sink
 from videomind.rag.e5 import MODEL, query_vector
 from videomind.rag.rerank import fuse, rerank
 from videomind.rag.retrieval import Retriever, excerpt
@@ -31,7 +31,7 @@ def _semantic(rows, query):
     return VectorRepository().nearest([r[0] for r in rows], MODEL, query_vector(query.strip()))
 
 
-def search(rows, query, *, trace=False, hybrid=True, expand=True):
+def search(rows, query, *, trace=None, hybrid=True, expand=True):
     # 生成摘要不作为原始证据。索引中的位置始终映射到原视频片段 UUID。
     rows = [
         r
@@ -85,7 +85,7 @@ def search(rows, query, *, trace=False, hybrid=True, expand=True):
     stages = {"BM25": lexical, "pgvector": semantic, "RRF": fused, "重排序": ranked}
     ranks = {name: [rows[i][0] for i in order[:5]] for name, order in stages.items()}
     if trace:
-        print(status, {k: [str(x)[:8] for x in v] for k, v in ranks.items()}, file=sys.stderr)
+        trace_sink(trace)(status, {k: [str(x)[:8] for x in v] for k, v in ranks.items()})
     # 直接命中优先，再补紧邻的同类型字幕。不跨时间筛选范围、场景或长停顿。
     candidates = list(ranked)
     if expand:

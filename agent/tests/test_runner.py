@@ -10,12 +10,12 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage
-from videomind.cli.app import VideoMindCLI
 from videomind.context.session import ToolContext
 from videomind.core.agent import VideoAgent
 from videomind.core.runtime import MeteredModel, Usage
 from videomind.core.telemetry import capture, measure, retrieval
 from videomind.rag.hybrid import SearchResult
+from videomind.service import ChatReply, ChatService
 from videomind.storage.database import initialize, use_database
 from videomind.storage.models import SessionVideo
 from videomind.storage.repositories import TaskRepository
@@ -116,17 +116,16 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(usage(events)["total_tokens"], 20)
 
     def test_multiturn_report_and_refusal(self):
-        cli = Mock()
+        chat = Mock()
 
         def run(q):
             with measure("model") as event:
                 event.update(input_tokens=10, output_tokens=3)
             answer = "当前证据不足，无法确认。"
-            cli.store.turns.return_value = [Mock(question=q, answer=answer, evidence=[])]
-            return answer
+            return ChatReply(uuid4(), answer, Usage())
 
-        cli.ask.side_effect = run
-        case = solve(dict(self.row, number=1), cli)
+        chat.ask.side_effect = run
+        case = solve(dict(self.row, number=1), chat)
         self.assertEqual([t["question"] for t in case["turns"]], self.row["questions"])
         self.assertEqual(case["usage"]["total_tokens"], 26)
         (self.root / "cases").mkdir()
@@ -164,17 +163,25 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(totals["vision_calls"], 2)
         self.assertEqual(totals["unmetered_calls"], 1)
 
+    def test_uses_evidence_from_this_reply_without_reading_latest_history(self):
+        chat = Mock(spec=["ask"])
+        refs = [{"video_id": str(uuid4()), "start_ms": 3000}]
+        chat.ask.return_value = ChatReply(uuid4(), "60 秒", Usage(), evidence=refs)
+        turn = ask(chat, "缓存多久？")
+        self.assertEqual(turn["status"], "returned")
+        self.assertEqual(turn["outcome"], "cited")
+        self.assertEqual(turn["evidence"], refs)
+
     def test_failed_turn_stops_followup(self):
-        cli = Mock()
-        cli.ask.side_effect = TimeoutError("sensitive")
-        case = solve(dict(self.row, number=1), cli)
-        cli.ask.assert_called_once()
+        chat = Mock()
+        chat.ask.side_effect = TimeoutError("sensitive")
+        case = solve(dict(self.row, number=1), chat)
+        chat.ask.assert_called_once()
         self.assertEqual(case["status"], "error")
         self.assertNotIn("sensitive", str(case))
-        cli.ask.side_effect = None
-        cli.ask.return_value = "waiting"
-        cli.store.turns.return_value = []
-        self.assertEqual(ask(cli, "test")["status"], "pending")
+        chat.ask.side_effect = None
+        chat.ask.return_value = ChatReply(uuid4(), "waiting", Usage(), wait_status="WAITING_FOR_VIDEO")
+        self.assertEqual(ask(chat, "test")["status"], "pending")
 
 
 @unittest.skipUnless(os.getenv("VIDEOMIND_TEST_DSN"), "需要独立测试库")
@@ -182,23 +189,23 @@ class SnapshotTests(unittest.TestCase):
     def test_task_and_memory_isolation(self):
         self.enterContext(use_database(os.environ["VIDEOMIND_TEST_DSN"]))
         initialize()
-        cli = VideoMindCLI("fixture-" + uuid4().hex)
+        chat = ChatService.open("evaluation", "fixture-" + uuid4().hex)
         path = Path(__file__).resolve().parent / "fixtures" / "demo.srt"
-        vid, tid, _ = TaskRepository().register(cli.conversation_id, str(path), "LOCAL", "demo", "exam")
+        vid, tid, _ = TaskRepository().register(chat.conversation_id, str(path), "LOCAL", "demo", "exam")
         VideoWorkflow(indexer=False).run(path, video_id=vid, task_id=tid)
-        row = cli.context().videos()[0]
+        row = chat.context().videos()[0]
         video = Video("01", path, 16000, {}, "SUBTITLE")
         from videomind.storage.repositories import SegmentRepository
 
         ids = []
         for _ in range(2):
-            test = VideoMindCLI("exam-" + uuid4().hex)
+            test = ChatService.open("evaluation", "exam-" + uuid4().hex)
             attach(test, video, row)
             task = test.context().select().task_id
             rows = SegmentRepository().transcript(test.conversation_id, task)
             self.assertEqual(len(rows), 4)
             self.assertNotEqual(task, tid)
-            self.assertFalse(SegmentRepository().transcript(cli.conversation_id, task))
+            self.assertFalse(SegmentRepository().transcript(chat.conversation_id, task))
             self.assertFalse(test.store.turns())
             ids.append(rows[0][0])
         self.assertNotEqual(*ids)

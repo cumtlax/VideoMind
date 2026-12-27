@@ -20,7 +20,11 @@ uv run main.py --reindex
 
 新视频由 Worker 自动建索引。已有视频用 `--reindex` 补建缺失或过期的向量。模型位于 `.videomind/models/multilingual-e5-small/`，缺少时仅用 BM25。可在根目录运行 `uv run python -c "from videomind.rag.embedding import ensure_model; ensure_model(download=True)"` 安装。加 --trace 查看工具名称、检索排名、上下文估算和本轮主模型 Token 用量。接口未返回用量时会明确标注统计不完整。详见[短视频系统评测](reports/short-video.md)。
 
-## 日常启动
+## Web 工作台
+
+按[根目录 README](../README.md) 构建前端后，运行 `uv run --locked python -m scripts.serve`。该命令同时启动 Web 服务与 Worker。多进程与恢复行为见[并发测试报告](reports/web-load.md)。
+
+## CLI 日常启动
 
 第一个终端启动队列和 Worker。已有同名容器时可在 Docker Desktop 中启动。
 

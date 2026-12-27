@@ -1,10 +1,18 @@
 """可选的单轮事件记录。各评测线程独立，日常问答不保存额外内容。"""
 
+import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from time import perf_counter
 
 _current = ContextVar("videomind_events", default=None)
+
+
+def trace_sink(trace):
+    """兼容旧的 trace=True 调用。新入口可传入自己的诊断回调。"""
+    if trace is True:
+        return lambda *parts: logging.getLogger(__name__).warning(" ".join(map(str, parts)))
+    return trace or None
 
 
 @contextmanager

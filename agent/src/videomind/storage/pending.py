@@ -1,6 +1,7 @@
 """待答请求和原始问答共用一条 USER 消息。只有持有 Worker 锁的进程执行恢复。"""
 
 import json
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from hashlib import sha256
@@ -12,7 +13,7 @@ from videomind.storage.conversation import MemoryStore
 from videomind.storage.database import connection
 
 
-@dataclass(frozen=True)
+@dataclass
 class Request:
     id: UUID
     session: UUID
@@ -22,9 +23,11 @@ class Request:
     spec: dict
     created: datetime
     usage: dict = field(default_factory=dict, compare=False)
+    claimed_at: datetime | None = field(default=None, compare=False)
 
 
-def enqueue(store, version, question, row, spec):
+def enqueue(store, version, question, row, spec) -> tuple[UUID, str, bool]:
+    """返回轮次 ID、当前状态和是否新建，重复请求沿用已有轮次。"""
     identity = [
         " ".join(question.split()),
         spec["tasks"],
@@ -36,16 +39,12 @@ def enqueue(store, version, question, row, spec):
     mid = uuid4()
     with store.locked(version) as db:
         existing = db.execute(
-            """SELECT status FROM messages WHERE conversation_id=%s
+            """SELECT turn_id,status FROM messages WHERE conversation_id=%s
           AND request_key=%s AND status<>'FAILED'""",
             (store.session, key),
         ).fetchone()
         if existing:
-            return (
-                "已自动回答，可在 /history 中查看。"
-                if existing[0] == "COMPLETED"
-                else "该问题已在等待或处理，无需重复提交。"
-            )
+            return existing[0], existing[1], False
         db.execute(
             """INSERT INTO messages(id,turn_id,conversation_id,video_id,task_id,role,content,
         status,requested_start_ms,requested_end_ms,required_coverage,request_key,scope)
@@ -65,13 +64,13 @@ def enqueue(store, version, question, row, spec):
             ),
         )
         store.touch(db)
-    label = f"「{row.title}」" if len(spec["tasks"]) == 1 else f"{len(spec['tasks'])} 个视频的"
-    return f"{label}资料尚未覆盖所需范围，问题已保存，资料就绪后会自动回答。"
+    return mid, "WAITING_FOR_VIDEO", True
 
 
-def recover():
-    with connection() as db:
-        db.execute("""UPDATE messages SET status='READY_TO_RUN',updated_at=now()
+def recover(leader=None):
+    # Worker 使用持有协调锁的连接。锁连接断开时，旧线程不能再重置新协调者的请求。
+    with nullcontext(leader) if leader is not None else connection() as db:
+        db.execute("""UPDATE messages SET status='READY_TO_RUN',updated_at=GREATEST(updated_at,clock_timestamp())
             WHERE request_key IS NOT NULL AND status='RUNNING'""")
 
 
@@ -85,21 +84,20 @@ def waiting():
         ]
 
 
-def claim(request):
-    with connection() as db:
-        db.execute(
-            """UPDATE messages SET status='READY_TO_RUN',updated_at=now()
-            WHERE id=%s AND status='WAITING_FOR_VIDEO'""",
+def claim(request, leader=None):
+    # 同一行的领取时间严格递增，允许无表结构变更地识别失效的旧领取。
+    with nullcontext(leader) if leader is not None else connection() as db:
+        row = db.execute(
+            """UPDATE messages SET status='RUNNING',
+               updated_at=GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
+               WHERE id=%s AND status IN ('WAITING_FOR_VIDEO','READY_TO_RUN')
+               RETURNING updated_at""",
             (request.id,),
-        )
-        return (
-            db.execute(
-                """UPDATE messages SET status='RUNNING',updated_at=now()
-            WHERE id=%s AND status='READY_TO_RUN' RETURNING id""",
-                (request.id,),
-            ).fetchone()
-            is not None
-        )
+        ).fetchone()
+    if not row:
+        return False
+    request.claimed_at = row[0]
+    return True
 
 
 def finish(req, answer=None, evidence=(), artifacts=(), *, error=None):
@@ -119,9 +117,16 @@ def finish(req, answer=None, evidence=(), artifacts=(), *, error=None):
         row = db.execute(
             """UPDATE messages SET status=%s,reply_error=%s,updated_at=clock_timestamp(),
             artifacts=artifacts || %s
-            WHERE id=%s AND conversation_id=%s AND task_id=%s AND status='RUNNING' RETURNING scope""",
-            ("FAILED" if error else "COMPLETED", error, Jsonb([{"usage":req.usage}] if req.usage else []),
-             req.id, req.session, req.task),
+            WHERE id=%s AND conversation_id=%s AND task_id=%s AND status='RUNNING' AND updated_at=%s RETURNING scope""",
+            (
+                "FAILED" if error else "COMPLETED",
+                error,
+                Jsonb([{"usage": req.usage}] if req.usage else []),
+                req.id,
+                req.session,
+                req.task,
+                req.claimed_at,
+            ),
         ).fetchone()
         if not row:
             return False

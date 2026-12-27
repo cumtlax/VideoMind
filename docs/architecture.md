@@ -5,19 +5,19 @@
 当前功能包括
 
 - 命令行入口和单 Agent
+- FastAPI 注册、登录、JWT 认证和按账户隔离的会话接口
 - 视频解析 Workflow
 - PostgreSQL + pgvector
 - RabbitMQ 与后台 Worker
 - 多模态 RAG
 - 会话记忆和上下文管理
 - 本地视频与在线视频来源
+- Web 本地视频上传、在线视频提交和解析进度查询
+- Web Agent 问答和 SSE 事件推送
+- Vue 3 工作台、本地视频播放、时间证据跳转、笔记与交互演示预览
 
 以下内容暂不实现：
 
-- FastAPI 后端
-- Vue 3 前端
-- 用户注册登录
-- 多用户权限系统
 - 独立的多 Agent 协作
 - MCP 服务
 - Redis、Elasticsearch、Milvus 等额外基础设施
@@ -25,6 +25,7 @@
 ## 进程边界
 
 ```text
+backend.main  FastAPI、Web 认证、视频来源、解析任务、进度、会话管理、问答和 SSE
 main.py       CLI、单 Agent、用户问答
 worker.py     视频解析、增量索引、任务恢复
 PostgreSQL    任务、视频、分段、会话和消息状态
@@ -32,11 +33,16 @@ pgvector      视频资料和记忆向量
 RabbitMQ      视频解析任务分发、重试和死信
 ```
 
+Web 视频接口把账户会话 ID 和来源一起提交给应用服务。上传文件先保存到配置的上传目录，再登记 PostgreSQL 任务。链接只保存规范化 URL，实际下载由 Worker 完成。任务登记成功后尝试投递 RabbitMQ，队列不可用时保留待投递状态，由 Worker 扫描补发。`GET /api/videos/{id}/progress` 读取最新任务的状态、阶段、总分段数、已完成分段数和错误信息。视频刚创建时总分段数尚未探测，进度为 0。
+
+`POST /api/conversations/{id}/messages` 复用 `ChatService` 和现有单 Agent。资料完整时同步返回回答，资料不足时返回待答状态。Worker 的续答结果写回同一个 `turn_id`。`GET /api/conversations/{id}/events` 通过 PostgreSQL 消息更新时间和 UUID 游标推送等待状态、完成回答、失败结果及视频进度。SSE 断开后使用 `Last-Event-ID` 重连，历史仍以 `/messages` 为准。
+
 ## 源码目录
 
 | 目录 | 主要职责 |
 | --- | --- |
-| [cli](../agent/src/videomind/cli/) | app.py 负责输入解析、会话和命令执行。commands.py 提供唯一命令列表，terminal.py 处理补全 |
+| [cli](../agent/src/videomind/cli/) | app.py 负责解析终端输入、确认清空及展示结果。commands.py 提供命令列表，terminal.py 处理补全 |
+| [service.py](../agent/src/videomind/service.py) | ChatService 负责会话恢复、视频登记、问答、待答、记忆管理和结果保存。CLI 与自动评测共用这一入口 |
 | [core](../agent/src/videomind/core/) | agent.py 负责决策循环、上下文组装和工具调度，tools.py 定义五个工具的接口。evidence.py 和 claims.py 校验证据，runtime.py 统计调用 |
 | [context](../agent/src/videomind/context/) | session.py 管理本轮视频范围、资料需求和证据。工具执行和等待登记共用同一套参数检查，coverage.py 统一判断资料是否齐备。builder.py、compressor.py、budget.py 和 tokens.py 管理历史与输入预算 |
 | [workflow](../agent/src/videomind/workflow/) | worker.py 消费解析任务，resume.py 负责续答，analyzer.py 负责整理转写和保存按需采集的视觉资料。pipeline.py 编排分段解析和增量索引 |
@@ -48,12 +54,27 @@ RabbitMQ      视频解析任务分发、重试和死信
 
 配置由 [config.py](../agent/src/videomind/config.py) 从根目录的 `.env` 加载。数据库继续使用 `videomind_v24` Schema，源码改名无需迁移数据。
 
+## Web 账户与数据隔离
+
+[FastAPI 后端](../backend/README.md) 在登录时签发短期 JWT。每次访问受保护接口时验证令牌并回查 Web 用户。路由从认证结果构造 [Workspace](../agent/src/videomind/storage/accounts.py)，会话的查询、重命名和删除都带上用户 ID。跨账户访问和不存在的会话统一返回 404。历史消息按会话隔离，接口仅返回用户和助手的可展示字段。
+
+仍保留八张业务表。`users.username` 和 `password_hash` 仅用于 Web 账户。原有 CLI 和评测身份没有登录凭据。视频按 `(owner_id, source)` 去重，PostgreSQL 15+ 的 `NULLS NOT DISTINCT` 让旧的空归属视频继续按来源复用。Web 账户使用各自的 UUID，同一链接在不同账户下有独立的视频、任务与索引记录。这里的隔离由服务和查询条件执行。内部 Worker 仍有跨任务处理权限，磁盘缓存没有作为 Web 资源开放。
+
+## 会话服务
+
+每个 `ChatService` 实例只处理一个会话，调用方按顺序提交问题。CLI 沿用原有 `cli:<会话名>` 身份，评测在临时库内使用独立身份和逐题会话。已知可信会话 ID 时可直接用 `ChatService(conversation_id)` 恢复。服务本身不验证登录身份，Web 接口通过已认证的 Workspace 验证会话与资源归属。同一会话一次只接收一个前台提问，并发冲突返回 409。进入待答状态即释放提问锁。
+
+- `register(source)` 接收调用方确认的本地文件或链接。`ask(question)` 只接收问题，避免将用户文本中的任意路径直接当成服务器文件打开。
+- `ask` 返回 `ChatReply`，包含轮次 ID、正文、本轮主模型用量、证据、工具与文件记录。若 `wait_status` 非空，正文是待答回执，后续结果与回执共用同一 `turn_id`。前台与 Worker 通过 `generate_answer` 共用取证和产物收集逻辑，Worker 另行核对任务版本再原子回写。
+- `notices()` 读取通知，展示成功后再调用 `acknowledge(message_id)`。清空会话前先取 `clear_snapshot()`，用户确认后用同一份快照调用 `clear(snapshot)`。
+- 终端通过回调输出 `--trace` 诊断。评测通过单轮事件记录采集工具、检索和模型用量，无需构造 CLI。
+
 ## 启动与执行
 
 `main.py`、`uv run videomind` 和 `python -m videomind` 使用 [cli/app.py](../agent/src/videomind/cli/app.py)。`worker.py` 与 `uv run videomind-worker` 使用 [workflow/worker.py](../agent/src/videomind/workflow/worker.py)。首次安装时执行 `uv run main.py --init-db`。旧索引由 Worker 在获得独占锁后升级。
 
-1. CLI 从用户原文提取来源，调用 `load_video(open)`。模型不能提供文件路径。视频、会话选择、任务与待投递标记先在同一事务中保存。[tasks.py](../agent/src/videomind/workflow/tasks.py) 在提交后通知 RabbitMQ，队列不可用时保留待投递状态。
-2. [Worker](../agent/src/videomind/workflow/worker.py) 独占 PostgreSQL 会话锁。主线程保持队列心跳，每次交给工作线程一个任务，完成后确认消息。当前一条消息对应整个任务，按 90 秒逐段提交，尚未拆为多条批次消息。长任务仍可能触及 RabbitMQ 消费确认超时。
+1. CLI 从用户原文提取来源，交给会话服务调用 `load_video(open)`。模型不能提供文件路径。视频、会话选择、任务与待投递标记先在同一事务中保存。[tasks.py](../agent/src/videomind/workflow/tasks.py) 在提交后通知 RabbitMQ，队列不可用时保留待投递状态。
+2. [Worker](../agent/src/videomind/workflow/worker.py) 支持同机多进程，每个进程由主线程维护 RabbitMQ 心跳与逐条确认，默认并行处理两个任务。只有获得 PostgreSQL 会话锁的协调进程执行补发、续答和缓存清理。续答领取和恢复通过同一持锁连接执行，回写需匹配该次领取的数据库时间戳，避免旧进程覆盖新结果。其他进程每次扫描时尝试接管。任务锁和来源锁在同一主机的共享缓存目录内生效。当前一条消息对应整个任务，按 90 秒逐段提交，尚未拆为多条批次消息。长任务仍可能触及 RabbitMQ 消费确认超时。
 3. [Workflow](../agent/src/videomind/workflow/pipeline.py) 处理本地媒体或在线链接，优先字幕，缺少字幕时分段转写。每条原文保留毫秒时间戳。临时故障按 30、120、600 秒退避，最多执行四次。字幕格式、鉴权、文件缺失和数据库硬限制等确定性错误直接失败。只有失败状态或下一代任务落库后才确认或拒收原消息。终态失败交由 RabbitMQ 死信路由。无法写入数据库时保持消息未确认，重连后重新投递。
 4. [单 Agent](../agent/src/videomind/core/agent.py) 使用[五个工具](../agent/src/videomind/core/tools.py)。除登记来源外，问答直接查库。视频列表按首次加入排序，每个视频只读取当前会话最新任务已就绪的分段。模型只能引用本轮工具成功返回、上下文裁剪后仍可见的字幕和视觉结果。程序逐条校验引文、数字、比例、时长及多视频来源，默认隐藏证据明细。
 
@@ -91,7 +112,7 @@ RabbitMQ      视频解析任务分发、重试和死信
 
 ## 待答请求
 
-CLI 根据单 Agent 选择的工具、时间参数或结构化等待请求判断所需资料。读取已有资料时正常回答，局部回答标明进度。指定区间按原片毫秒检查连续覆盖，不能跳过中间缺口。全片总结等待 READY 和全范围覆盖。只有资料尚未就绪时才排队，已处理范围检索不到匹配内容并不等于需要等待。
+会话服务根据单 Agent 选择的工具、时间参数或结构化等待请求判断所需资料。读取已有资料时正常回答，局部回答标明进度。指定区间按原片毫秒检查连续覆盖，不能跳过中间缺口。全片总结等待 READY 和全范围覆盖。只有资料尚未就绪时才排队，已处理范围检索不到匹配内容并不等于需要等待。
 
 [待答存储](../agent/src/videomind/storage/pending.py) 在 messages 中保留用户原问题、时间范围、任务版本、会话、视频范围和视觉权限。来源路径在 CLI 已替换为当前视频。同批工具调用或多视频检索在等待时按视频记录各自的任务与时间要求。所有目标均满足要求后才续答，任一来源失效时提示重新提问。每个关联视频的 /progress 均可查看该请求。相同会话、任务版本、当前目标、视觉授权、覆盖范围和问题的重复待答请求复用一条记录。RabbitMQ 仍只传视频任务。
 

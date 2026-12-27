@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from videomind.cli.app import VideoMindCLI
+from videomind.service import ChatService
 from videomind.storage import cache
 from videomind.storage.database import (
     DatabaseError,
@@ -36,7 +36,7 @@ class WorkerTests(unittest.TestCase):
         folder = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.object(cache, "ROOT", folder / "cache"))
         initialize()
-        self.session = VideoMindCLI(uuid4().hex).conversation_id
+        self.session = ChatService.open("worker-test", uuid4().hex).conversation_id
         self.queue = Mock()
         self.worker = VideoWorker(queue=self.queue)
         self.tasks = self.worker.tasks
@@ -141,3 +141,30 @@ class WorkerTests(unittest.TestCase):
         self.worker.workflow.run = cancel
         self.assertTrue(self.send())
         self.assertEqual(self.tasks.details(self.task).status, "CANCELLED")
+
+    def test_same_task_concurrent_delivery_runs_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        gate = Barrier(2)
+
+        def receive():
+            gate.wait(timeout=5)
+            return self.send()
+
+        def work(*args, **kwargs):
+            self.tasks.update(self.task, status="READY")
+
+        with (
+            patch.object(self.worker.workflow, "run", side_effect=work) as run,
+            ThreadPoolExecutor(2) as pool,
+        ):
+            futures = [pool.submit(receive) for _ in range(2)]
+            self.assertTrue(all(f.result(timeout=10) for f in futures))
+            run.assert_called_once()
+
+    def test_abandoned_processing_is_recovered(self):
+        self.path.write_text("1\n00:00:00,000 --> 00:00:03,000\n恢复\n", encoding="utf-8")
+        self.assertTrue(self.tasks.claim(self.task, 1))
+        self.assertTrue(self.send())
+        self.assertEqual(self.tasks.details(self.task).status, "READY")

@@ -2,14 +2,16 @@
 
 import itertools
 import json
+import logging
 import math
 import re
-import sys
 from functools import lru_cache
 
 import tiktoken
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
+
+from videomind.core.telemetry import trace_sink
 
 DEFAULT_LIMIT = 128000
 
@@ -23,7 +25,7 @@ def encoding():
     try:
         return tiktoken.get_encoding("o200k_base")
     except (OSError, ValueError):
-        print("分词表不可用，按 UTF-8 字节数保守估计输入。", file=sys.stderr)
+        logging.getLogger(__name__).warning("分词表不可用，按 UTF-8 字节数保守估计输入。")
         return None
 
 
@@ -56,9 +58,9 @@ def message_cost(message):
 class ContextBudget:
     """同一会话共享服务端用量反馈，留出消息封装和分词差异余量。"""
 
-    def __init__(self, limit=DEFAULT_LIMIT, trace=False):
+    def __init__(self, limit=DEFAULT_LIMIT, trace=None):
         self.limit = limit
-        self.trace = trace
+        self.trace = trace_sink(trace)
         self.scale = 1.35
 
     @property
@@ -68,10 +70,9 @@ class ContextBudget:
     def prepare(self, messages, schema):
         fitted, initial, total = fit(messages, self.available, schema)
         if self.trace:
-            print(
+            self.trace(
                 f"输入估算 {math.ceil(total * self.scale)}/{self.limit} tokens · "
                 f"工具定义 {schema} · 压缩节省 {initial - total} · 余量系数 {self.scale:.2f}",
-                file=sys.stderr,
             )
         return fitted, total
 

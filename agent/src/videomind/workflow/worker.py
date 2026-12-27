@@ -3,7 +3,8 @@
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import ExitStack, suppress
+from contextvars import copy_context
 from pathlib import Path
 
 import pika
@@ -15,13 +16,14 @@ from videomind.storage import cache
 from videomind.storage.database import (
     DatabaseError,
     upgrade_worker_index,
-    worker_lock,
+    worker_connection,
 )
 from videomind.storage.repositories import TaskRepository
 from videomind.video.media import InvalidMedia
 from videomind.video.online import OnlineVideo
+from videomind.workflow import queue as mq
 from videomind.workflow.pipeline import VideoWorkflow
-from videomind.workflow.queue import QUEUE, TaskMessage, TaskPublisher, TaskQueue
+from videomind.workflow.queue import TaskMessage, TaskPublisher, TaskQueue
 from videomind.workflow.resume import ReplyLoop
 
 LOGGER = logging.getLogger("videomind.workflow.worker")
@@ -53,6 +55,11 @@ class VideoWorker:
             message = TaskMessage.parse(body)
         except ValueError:
             return False
+        # 各进程共用磁盘目录。在锁内重新读取代次和状态，避免并发重投重复解析。
+        with cache.lock(f"task-{message.task_id}", timeout=-1):
+            return self._process(message)
+
+    def _process(self, message):
         task_id, generation = message.task_id, message.generation
         details = self.tasks.details(task_id)
         if not details or details.generation != generation:
@@ -72,11 +79,9 @@ class VideoWorker:
                 if isinstance(source, OnlineVideo)
                 else ("videos", cache.local_key(source))
             )
-            with cache.lock(f"{kind}-{key}"):
+            with cache.lock(f"{kind}-{key}", timeout=-1):
                 cache.record(key, video_id=details.video_id)
-                self.workflow.run(
-                    source, video_id=details.video_id, task_id=task_id, model_name=asr_model()
-                )
+                self.workflow.run(source, video_id=details.video_id, task_id=task_id, model_name=asr_model())
         except Exception as exc:  # noqa: BLE001 - 隔离单任务故障，落库后才允许确认消息
             LOGGER.warning("任务 %s 第 %s 次处理失败（%s）", task_id, generation, type(exc).__name__)
             error = str(exc)[:240] if isinstance(exc, ValueError) else type(exc).__name__
@@ -84,81 +89,95 @@ class VideoWorker:
             return status != "FAILED"
         return True
 
-    def consume(self, lock):
+    def consume(self, lock, stop=None):
         # 长视频处理放在独立线程。主线程继续驱动心跳、补发和确认。
         queue = self.queue.open()
         channel = queue.channel
-        channel.basic_qos(prefetch_count=1)
-        pending = None
+        capacity = min(8, setting("WORKER_CONCURRENCY", 2, 1))
+        channel.basic_qos(prefetch_count=capacity)
+        pending = {}
         next_scan = 0
-        with ThreadPoolExecutor(max_workers=1) as executor:
+        replies = None
+        self.workflow.on_commit = None
+        with ExitStack() as services, ThreadPoolExecutor(max_workers=capacity) as executor:
 
             def receive(ch, method, properties, body):
-                nonlocal pending
-                pending = (method.delivery_tag, executor.submit(self.process, body))
+                pending[method.delivery_tag] = executor.submit(copy_context().run, self.process, body)
 
-            channel.basic_consume(queue=QUEUE, on_message_callback=receive, auto_ack=False)
-            LOGGER.info("监听 %s", QUEUE)
+            consumer = channel.basic_consume(queue=mq.QUEUE, on_message_callback=receive, auto_ack=False)
+            LOGGER.info("监听 %s", mq.QUEUE)
             while True:
+                if stop is not None and stop.is_set():
+                    if consumer:
+                        channel.basic_cancel(consumer)
+                        consumer = None
+                    if not pending:
+                        return
                 if time.monotonic() >= next_scan:
                     lock.execute("SELECT 1")
-                    self.publisher.republish_pending()
-                    if time.monotonic() >= self.next_cleanup and setting("CACHE_AUTO_CLEAN", 0) == 1:
-                        self.next_cleanup = time.monotonic() + 86400
-                        try:
-                            LOGGER.info(
-                                "%s",
-                                cache.report(
-                                    clean=True,
-                                    expired=True,
-                                    apply=True,
-                                    protected=TaskRepository().active_cache_keys(),
-                                ).splitlines()[0],
-                            )
-                        except (ValueError, OSError) as exc:
-                            LOGGER.warning("本次缓存清理跳过（%s）", type(exc).__name__)
+                    if replies and not replies.thread.is_alive():
+                        raise OSError("续答线程已退出")
+                    if (
+                        consumer
+                        and not replies
+                        and lock.execute("SELECT pg_try_advisory_lock(240003)").fetchone()[0]
+                    ):
+                        upgrade_worker_index(lock)
+                        cache.migrate()
+                        replies = services.enter_context(ReplyLoop(self.scan_interval, lock))
+                        self.workflow.on_commit = replies.wake.set
+                        LOGGER.info("负责补发与自动续答")
+                    if consumer and replies:
+                        self.publisher.republish_pending()
+                        if time.monotonic() >= self.next_cleanup and setting("CACHE_AUTO_CLEAN", 0) == 1:
+                            self.next_cleanup = time.monotonic() + 86400
+                            try:
+                                LOGGER.info(
+                                    "%s",
+                                    cache.report(
+                                        clean=True,
+                                        expired=True,
+                                        apply=True,
+                                        protected=TaskRepository().active_cache_keys(),
+                                    ).splitlines()[0],
+                                )
+                            except (ValueError, OSError) as exc:
+                                LOGGER.warning("本次缓存清理跳过（%s）", type(exc).__name__)
                     next_scan = time.monotonic() + self.scan_interval
                 queue.connection.process_data_events(time_limit=0.25)
-                if pending and pending[1].done():
-                    self.workflow.on_commit()
-                    tag, future = pending
-                    pending = None
+                for tag, future in list(pending.items()):
+                    if not future.done():
+                        continue
+                    if self.workflow.on_commit:
+                        self.workflow.on_commit()
+                    del pending[tag]
                     if future.result():
                         channel.basic_ack(delivery_tag=tag)
                     else:
                         channel.basic_nack(delivery_tag=tag, requeue=False)
 
-    def run_forever(self):
-        while True:
+    def run_forever(self, stop=None):
+        while stop is None or not stop.is_set():
             try:
-                with worker_lock() as lock:
-                    upgrade_worker_index(lock)
-                    self.consume_locked(lock)
-            except (psycopg.OperationalError, psycopg.InterfaceError, PoolTimeout) as exc:
-                LOGGER.warning("数据库连接中断（%s），重新获取 Worker 锁", type(exc).__name__)
-                time.sleep(3)
-
-    def consume_locked(self, lock):
-        with ReplyLoop(self.scan_interval) as replies:
-            cache.migrate()
-            self.workflow.on_commit = replies.wake.set
-            while True:
-                try:
-                    self.consume(lock)
-                except (pika.exceptions.AMQPError, OSError, ValueError, PoolTimeout) as exc:
-                    LOGGER.warning("消费中断（%s），稍后重新连接", type(exc).__name__)
-                finally:
-                    with suppress(pika.exceptions.AMQPError, OSError):
-                        self.queue.close()
+                with worker_connection() as lock:
+                    self.consume(lock, stop)
+            except (pika.exceptions.AMQPError, psycopg.Error, OSError, ValueError, PoolTimeout) as exc:
+                LOGGER.warning("连接中断（%s），稍后重连", type(exc).__name__)
+            finally:
+                with suppress(pika.exceptions.AMQPError, OSError):
+                    self.queue.close()
+            if stop is not None:
+                stop.wait(3)
+            else:
                 time.sleep(3)
 
 
-def run():
+def run(stop=None):
     load_environment()
     logging.basicConfig(level=logging.INFO)
     logging.getLogger("pika").setLevel(logging.WARNING)
     try:
-        VideoWorker().run_forever()
+        VideoWorker().run_forever(stop)
     except KeyboardInterrupt:
         LOGGER.info("Worker 已停止")
     except (ValueError, psycopg.Error) as exc:

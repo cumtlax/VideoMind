@@ -54,6 +54,20 @@ def rabbit_url() -> str:
     return f"amqp://{quote(user, safe='')}:{quote(password, safe='')}@127.0.0.1:5672/%2F"
 
 
+def consumer_count():
+    """被动检查实际消费队列，不声明、不创建、不消费消息。"""
+    params = pika.URLParameters(rabbit_url())
+    params.socket_timeout = 2
+    params.stack_timeout = 4
+    params.blocked_connection_timeout = 3
+    broker = pika.BlockingConnection(params)
+    try:
+        return broker.channel().queue_declare(queue=QUEUE, passive=True).method.consumer_count
+    finally:
+        if broker.is_open:
+            broker.close()
+
+
 class TaskQueue:
     def __init__(self, url: str | None = None):
         self.url = url or rabbit_url()

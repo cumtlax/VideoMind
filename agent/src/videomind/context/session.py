@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import UUID
@@ -44,7 +45,7 @@ class ToolContext:
     current_video_id: UUID | None = None
     output_dir: Path = Path("outputs")
     vision: bool = False
-    trace: bool = False
+    trace: Callable[..., None] | None = None
     source: str | None = None
     question: str = ""
     model: object = None

@@ -21,7 +21,6 @@ class CliTests(unittest.TestCase):
 
     def test_completion_and_help_share_catalog(self):
         cli = VideoMindCLI.__new__(VideoMindCLI)
-        cli.conversation_id, cli.current_video_id, cli.vision = uuid4(), None, False
 
         def choices(text):
             return [c.text for c in SlashCompleter().get_completions(Document(text), None)]
