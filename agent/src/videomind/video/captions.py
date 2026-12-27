@@ -1,4 +1,5 @@
 """网页字幕发现和平台字幕轨道选择。"""
+
 import re
 import subprocess
 from html.parser import HTMLParser
@@ -6,8 +7,38 @@ from urllib.parse import urljoin, urlsplit
 from urllib.request import urlopen
 
 
+def language_tag(label):
+    """统一平台、字幕文件名及 FFmpeg 的中英文标签。空值为未标注。"""
+    code = (label or "").strip().lower().replace("_", "-").removeprefix("ai-").removesuffix("-orig")
+    if code in ("", "und", "unknown"):
+        return ""
+    if code in ("简体", "简体中文", "中文", "chs", "sc", "chinese"):
+        return "zh-hans"
+    if code in ("英文", "英语", "english"):
+        return "en"
+    base, *tags = code.split("-")
+    if base in ("en", "eng"):
+        return "en"
+    if base in ("zh", "zho", "chi", "cmn"):
+        if not tags:
+            return "zh"
+        if "hans" in tags or set(tags) <= {"cn", "sg", "chs", "sc"}:
+            return "zh-hans"
+    return None
+
+
+def track_rank(label, original=""):
+    tag = language_tag(label)
+    if tag is None:
+        return None
+    preferred = language_tag(original)
+    match = bool(tag and preferred and tag.split("-")[0] == preferred.split("-")[0])
+    return (not match, ("zh-hans", "zh", "en", "").index(tag))
+
+
 class CaptionLinks(HTMLParser):
     """仅选择和页面中视频文件同源、同名的独立字幕，避免串到其他讲座。"""
+
     def __init__(self, page):
         super().__init__()
         self.page = page
@@ -31,16 +62,19 @@ class CaptionLinks(HTMLParser):
         if len(self.videos) != 1:
             return None
         host, stem = next(iter(self.videos))
+        candidates = []
         for url in self.links:
             parts = urlsplit(url)
             base = parts.path.rsplit(".", 1)[0]
-            if parts.netloc != host:
+            if parts.netloc != host or (base != stem and not base.startswith(stem + ".")):
                 continue
-            if base == stem and language == "auto":
-                return url
-            if base.startswith(stem + ".") and base[len(stem)+1:] == language:
-                return url
-        return None
+            label = base[len(stem) + 1 :]
+            if language != "auto" and label != language:
+                continue
+            rank = track_rank(label)
+            if rank is not None:
+                candidates.append((rank, url))
+        return min(candidates)[1] if candidates else None
 
 
 def page_caption(page, language, work):
@@ -60,9 +94,13 @@ def page_caption(page, language, work):
     if urlsplit(link).path.lower().endswith(".srt"):
         path.write_bytes(data)
     else:
-        proc = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "webvtt",
-                               "-i", "pipe:0", "-f", "srt", str(path)],
-                              input=data, capture_output=True, check=False, timeout=30)
+        proc = subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-f", "webvtt", "-i", "pipe:0", "-f", "srt", str(path)],
+            input=data,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
         if proc.returncode:
             return None
     return path
@@ -71,29 +109,30 @@ def page_caption(page, language, work):
 def caption_tracks(info, language):
     manual = info.get("subtitles") or {}
     auto = info.get("automatic_captions") or {}
-    original = next((k[:-5] for k in auto if k.endswith("-orig")), None)
-    target = language if language != "auto" else original or info.get("language") or ""
+    original = next((k for k in auto if k.endswith("-orig") and language_tag(k)), info.get("language"))
+    target = original if language == "auto" else language
     choices = []
     for automatic, tracks in ((False, manual), (True, auto)):
         for key, formats in tracks.items():
-            if not formats or key == "live_chat" or not re.fullmatch(r"[\w.-]+", key):
+            if not formats or not re.fullmatch(r"[\w.-]+", key):
                 continue
-            base = key.removesuffix("-orig").lower()
-            matches = base == target.lower() or (
-                (language == "auto" or "-" not in target)
-                and base.split("-")[0] == target.lower().split("-")[0])
-            if language != "auto" and not matches:
+            rank = track_rank(key, target)
+            if rank is None or not language_tag(key):
                 continue
-            rank = (not matches, automatic, base != target.lower(),
-                    not key.endswith("-orig"), not base.startswith("zh"), base != "en", key)
-            choices.append((rank, key, automatic))
-    # 自动模式下只重试首选语言，避免逐条下载几十种机器翻译。
-    ranked = sorted(choices)
-    if not ranked:
-        return []
-    primary = ranked[0][1].lower().split("-")[0]
-    return [(key, automatic) for _, key, automatic in ranked
-            if key.lower().split("-")[0] == primary]
+            if language != "auto" and (
+                rank[0] or ("-" in language and language_tag(key) != language_tag(language))
+            ):
+                continue
+            choices.append((rank, automatic, not key.endswith("-orig"), key))
+    # 每个启用的语言仅保留一条人工轨和一条自动轨，避免大量翻译轨重试。
+    result = []
+    tried = set()
+    for _, automatic, _, key in sorted(choices):
+        group = (language_tag(key).split("-")[0], automatic)
+        if group not in tried:
+            result.append((key, automatic))
+            tried.add(group)
+    return result
 
 
 def choose_track(info, language):

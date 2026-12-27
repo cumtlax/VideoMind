@@ -7,7 +7,6 @@ from dataclasses import replace
 
 from videomind.rag.chunking import passages
 from videomind.rag.tokenization import HESITATION, normalize, terms, variants
-from videomind.utils import simplified
 from videomind.video.boundaries import divide
 
 
@@ -20,7 +19,7 @@ def excerpt(cue, keys, limit=1000):
 
     def overlap(pos):
         part = cue.text[pos : pos + limit]
-        return len(keys.intersection(terms(normalize(part))) | singles.intersection(simplified(part)))
+        return len(keys.intersection(terms(normalize(part))) | singles.intersection(part))
 
     offset = max(offsets, key=overlap)
     offset = min(offset, len(cue.text) - limit)

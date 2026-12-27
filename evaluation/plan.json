@@ -1,0 +1,9 @@
+{
+  "01": {"pair":3,"fact":2,"unanswerable":1,"memory":1,"range":2,"summary":1,"frames":[312],"compare":"07"},
+  "02": {"pair":2,"fact":1,"unanswerable":1,"memory":1,"range":1,"summary":1,"frames":[],"compare":"06"},
+  "03": {"pair":2,"fact":2,"unanswerable":2,"memory":2,"range":1,"summary":1,"frames":[106,481],"compare":"04"},
+  "04": {"pair":1,"fact":2,"unanswerable":1,"memory":1,"range":1,"summary":0,"frames":[60,144],"compare":"05"},
+  "05": {"pair":3,"fact":6,"unanswerable":2,"memory":2,"range":2,"summary":1,"frames":[],"compare":"04"},
+  "06": {"pair":1,"fact":1,"unanswerable":1,"memory":1,"range":1,"summary":0,"frames":[85,530,678],"compare":"02"},
+  "07": {"english_first":true,"pair":3,"fact":4,"unanswerable":2,"memory":2,"range":2,"summary":1,"frames":[60,12540],"compare":"01"}
+}

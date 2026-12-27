@@ -1,19 +1,12 @@
-"""通用文本转换、模型 JSON 解析与均匀采样。"""
+"""中英文标签、模型 JSON 解析与均匀采样。"""
 
 import json
-from functools import lru_cache
-
-from opencc import OpenCC
+import re
 
 
-@lru_cache(maxsize=1)
-def _converter():
-    # 先处理台湾常见异体与词组（如“接著”），保留“著作”等原有用法。
-    return OpenCC("tw2s")
-
-
-def simplified(text):
-    return _converter().convert(text) if not text.isascii() else text
+def english(text):
+    """仅为程序生成的标签选择语言，正文语言由模型结合用户要求决定。"""
+    return bool(re.search(r"[A-Za-z]", text)) and not re.search(r"[\u3400-\u9fff]", text)
 
 
 def parse(raw):

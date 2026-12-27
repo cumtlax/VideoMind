@@ -1,80 +1,55 @@
 # VideoMind
 
-VideoMind 是一个命令行视频分析助手。输入本地文件路径或在线视频链接，即可查询内容、按时间回看、对比多个视频、生成摘要、Markdown 笔记和交互式 HTML 演示。
+VideoMind 是一个面向简体中文和英文视频的命令行助手。输入本地视频路径或在线链接，就能按时间提问、总结全片、比较多段视频，也能生成 Markdown 笔记和交互式 HTML 演示。
 
-单 Agent 通过 LangChain 调用五个工具，后台 Worker 通过 RabbitMQ 接收任务，用 yt-dlp、FFmpeg 和百炼 Fun-ASR 获取资料。PostgreSQL 保存任务和证据。检索使用 BM25 和本地 multilingual-e5-small（384 维）+ pgvector，经过 RRF 融合和特征重排序返回可追溯片段。Agent 主模型继续使用 DeepSeek。开启视觉后，关键帧描述和 OCR 由阿里云百炼 Qwen3-VL 处理。
+视频在后台分段处理。已经解析的部分可以立即提问，需要等待的问题会自动续答。重新打开同名会话可继续对话。
 
-## 首次安装或升级
+## 快速开始
 
-在项目根目录使用 uv 和 Python 3.12。确保 FFmpeg 和 FFprobe 可用，PostgreSQL 已启动且启用 pgvector。项目的 Compose 文件只启动 RabbitMQ。
+准备 uv、Python 3.12、FFmpeg 和 FFprobe。先在 PostgreSQL 目标库中启用 pgvector（`CREATE EXTENSION IF NOT EXISTS vector;`）。仓库的 Docker Compose 只启动 RabbitMQ。
+
+在项目根目录用 PowerShell 执行以下命令。
 
 ~~~powershell
 uv sync --locked
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ~~~
 
-在 `.env` 配置模型和数据库。使用本地 Compose 时填写 `RABBITMQ_DEFAULT_USER` 和 `RABBITMQ_DEFAULT_PASS`，已有实例沿用其实际凭据。外部服务可直接设置 `RABBITMQ_URL`。没有可用字幕时，音频会发给百炼转写。设置 `DASHSCOPE_VISION_ENABLED=true` 后，`get_frames` 会调用 `DASHSCOPE_VLM_MODEL` 生成画面描述，并调用 `DASHSCOPE_OCR_MODEL` 识别画面文字。首次安装或升级后执行一次以下命令，保留已有 v24 数据。
+参照 [.env.example](.env.example) 填写 `.env`，配置主模型的 `API_KEY`、`BASE_URL`、`MODEL`，数据库连接 `VIDEOMIND_POSTGRES_DSN` 和 RabbitMQ 账号密码。语音转写和画面分析还需 `DASHSCOPE_API_KEY`。
 
-~~~powershell
-uv run main.py --init-db
-uv run main.py --reindex
-~~~
-
-从旧版升级时先退出旧 CLI 和 Worker。新版 Worker 首次启动时会在独占锁下将片段正文索引替换为 SHA-256 摘要索引，保留原文、片段编号和向量。也可在 Worker 停止时执行 `uv run main.py --init-db` 完成升级。
-
-新视频由 Worker 自动建索引。已有视频用 `--reindex` 补建缺失或过期的向量。模型位于 `.videomind/models/multilingual-e5-small/`，缺少时仅用 BM25。可在根目录运行 `uv run python -c "from videomind.rag.embedding import ensure_model; ensure_model(download=True)"` 安装。加 --trace 查看工具名称、检索排名、上下文估算和本轮主模型 Token 用量。接口未返回用量时会明确标注统计不完整。详见[短视频系统评测](docs/reports/short-video.md)。
-
-## 日常启动
-
-第一个终端启动队列和 Worker。已有同名容器时可在 Docker Desktop 中启动。
+首次运行或升级时，先停止旧 Worker，再初始化数据库并准备本地向量模型。
 
 ~~~powershell
 docker compose up -d rabbitmq
-uv run worker.py
+uv run main.py --init-db
+uv run python -c "from videomind.rag.embedding import ensure_model; ensure_model(download=True)"
+uv run main.py --reindex
 ~~~
 
-第二个终端启动对话。下次使用相同的会话名可以恢复视频列表和当前选择。
+日常使用时保持数据库和 RabbitMQ 运行，打开两个终端。
 
-~~~powershell
-uv run main.py --session demo
-~~~
+| 终端 | 启动命令 |
+| --- | --- |
+| 后台视频处理 | `uv run worker.py` |
+| 交互问答 | `uv run main.py --session demo` |
 
-依次输入以下内容。可以在解析期间请求全片总结。
+## 试一试
+
+在问答终端依次输入以下内容。仓库自带短视频和字幕，也可以替换为自己的视频路径或可访问链接。
 
 ~~~text
 帮我分析这个视频 "agent/tests/fixtures/demo.mp4"
 /progress
-视频里空值缓存多久？
-概括这个视频
-把刚才的内容整理成 Markdown 笔记
+视频中空值缓存多久？
+把刚才的内容整理成笔记
 /videos
 /exit
 ~~~
 
-长视频总结按可用 Token 预算读取字幕，超出窗口时分批汇总。中断后在同一会话重新提出相同问题，可复用已完成的摘要草稿。问答、摘要和笔记的复核也计入本轮调用预算。
+输入 `/` 查看命令。加 `--trace` 查看工具和 Token 用量。画面问答需要设置 `DASHSCOPE_VISION_ENABLED=true` 并加 `--vision`。模型服务会接收相关文本，缺少字幕时百炼会接收音频，按需分析画面时会发送截图，均可能产生费用。
 
-输入 `/` 查看命令。`/history` 按视频标注最近 10 轮，`/history 2` 回看上一页。`/compact` 按视频分组压缩早期对话，原文保留。加入摘要时会排除对应原始轮次。使用 `--trace` 可查看本轮组装的历史 Token 估算、摘要覆盖轮数和原文回查轮数。`/clear` 仅在交互终端输入“确认清空”后删除整个当前会话的记忆，保留视频、解析任务和文件。
+## 技术与文档
 
-`.env` 中的 `VIDEOMIND_COMPRESSION_MODE` 可选 `auto`、`manual`、`off`，自动阈值默认 0.8。项目预算上限为 1M tokens，请把 `VIDEOMIND_MODEL_CONTEXT_TOKENS` 设为所用模型实际总窗口，系统会扣除输出预留和估算余量。修改后重启 CLI。
+Python 和 LangChain 负责 Agent 决策。RabbitMQ 将视频任务交给 Worker，使用 yt-dlp、FFmpeg 和 Fun-ASR 处理媒体。PostgreSQL 与 pgvector 保存资料和记忆，BM25 与 E5 向量检索经 RRF 融合和重排序返回证据。主模型使用 DeepSeek，视觉与 OCR 使用阿里云 Qwen。
 
-加入其他视频后可以说“切回第一个视频”或“比较前两个视频”。笔记和演示保存在 `outputs/notes/` 和 `outputs/demos/`。设置 `DASHSCOPE_VISION_ENABLED=true` 并加 `--vision` 才会向阿里云发送截图，DeepSeek 只接收文字结果，查看工具名时加 `--trace`。
-
-退出对话不停止独立 Worker。已解析区间可直接提问。需要后续片段或全片资料时，看到“问题已保存”即可继续聊天或退出。Worker 会在资料就绪后执行续答，可能产生模型费用。重新进入同一会话可查看结果，`/progress` 可查看当前视频待答问题。详见[架构说明](docs/architecture.md)和[实施计划](建议.md)。
-
-## 管理本地缓存
-
-截图、画面描述和 OCR 结果保存在 `.videomind/frames/`。同一视频内按图片内容、接口、模型和提示词分别复用描述和 OCR，无文字结果也会缓存。清理磁盘缓存保留已入库的检索资料。
-
-在对话框输入 `/cache` 查看本机缓存文件数、大小和累计复用率。先用 `/videos` 确认本会话的视频编号。清理会影响共用同一来源缓存的其他会话，后续重新解析可能产生转写费用。
-
-| 命令 | 用途 |
-| --- | --- |
-| `/cache 1` | 查看第一个视频的磁盘用量和复用统计 |
-| `/cache clean 1` | 预览将清理的目录和大小 |
-| `/cache clean 1 --apply` | 清理第一个视频的可再生成缓存 |
-| `/cache expired` | 预览过期缓存 |
-| `/cache expired --apply` | 执行过期清理 |
-
-根目录 `.env` 中 `VIDEOMIND_CACHE_TTL_DAYS=30` 表示保留 30 天，按记录的最近使用和缓存文件修改时间中较新的时间计算。`VIDEOMIND_CACHE_AUTO_CLEAN=0` 默认仅手动清理。设为 `1` 并重启 Worker 后，其消费循环启动时执行一次，此后每天检查一次。跳过正在使用、等待处理、含链接或无法识别文件的目录。清理不删除原视频、模型、数据库资料、生成的笔记和演示。
-
-CLI 和 Worker 启动时会把旧哈希目录移入 `.videomind/videos/`。也可在项目根目录单独运行 `uv run main.py --cache migrate`，已有同名目录时保留双方。运行 `uv run main.py --cache stats` 可离线查看统计。
+[使用与维护](docs/usage.md) · [架构说明](docs/architecture.md) · [自动评测](evaluation/README.md) · [开发问题复盘](docs/问题复盘/README.md)

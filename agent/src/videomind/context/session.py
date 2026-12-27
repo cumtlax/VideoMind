@@ -8,12 +8,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import UUID
 
+from videomind.core.telemetry import retrieval
 from videomind.rag.hybrid import search
 from videomind.storage.repositories import (
     SegmentRepository,
     TaskRepository,
 )
-from videomind.utils import simplified
 from videomind.video.media import Cue, stamp
 from videomind.workflow.coverage import AwaitVideo, require, require_all
 
@@ -273,13 +273,14 @@ class ToolContext:
             limit=None if query else limit + 1,
         )
         lines = [f"视频 {row.id} | {progress(row)}"]
-        if query:
-            result = search(hits, query, trace=self.trace)
+        result = search(hits, query, trace=self.trace) if query else None
+        retrieval(row.id, query, start_ms, end_ms, segment_type, hits, result)
+        if result:
             hits = result.hits
             lines.append(result.status)
         for sid, kind, start, end, content in hits[:limit]:
             key = f"S{len(self.seen) + 1:04}"
-            self.seen[key] = Cue(key, start / 1000, end / 1000, simplified(content[:1200]))
+            self.seen[key] = Cue(key, start / 1000, end / 1000, content[:1200])
             self.record(row, key, kind, start, end, sid)
             lines.extend([f"{kind} segment_id={sid}", self.seen[key].render()])
         if not hits:

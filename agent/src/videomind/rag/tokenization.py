@@ -1,14 +1,12 @@
 """字幕与检索词的规范化和分词，原始字幕保留用于引用。"""
 import re
 
-from videomind.utils import simplified
-
 FILLER = {"a", "an", "and", "are", "as", "at", "be", "by", "do", "does", "for", "from", "how", "i", "in", "is", "it", "of", "on", "or", "that", "the", "this", "to", "was", "what", "when", "where", "which", "why", "with", "you"}
 HESITATION = re.compile(r"(?:uh+|um+|erm+|嗯+|呃+|啊+)[.,，。!?… ]*")
 
 
 def normalize(text):
-    return " ".join(simplified(text).lower().split())
+    return " ".join(text.lower().split())
 
 
 def keywords(text):

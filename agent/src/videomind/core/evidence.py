@@ -6,7 +6,7 @@ import re
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 
 from videomind.core.claims import check_bindings, check_durations, check_numbers
-from videomind.utils import parse, simplified
+from videomind.utils import english, parse
 
 
 def clean_answer(text):
@@ -18,7 +18,7 @@ def clean_answer(text):
         "",
         text,
     )
-    return simplified(text.strip())
+    return text.strip()
 
 
 def visible_sources(messages, seen, origins):
@@ -110,7 +110,7 @@ def check_answer(model, question, data, ctx, previous=""):
                 ref["quote"] = seen[key].text
     answer, checked = validate(data, seen, question=question)
     if not checked["sources"]:
-        return answer, []
+        return ("Insufficient evidence to confirm." if english(question) else answer), []
     evidence = [ctx.refs[r["id"]] for r in checked["sources"]]
     if len(ctx.touched) > 1 and {str(v) for v in ctx.touched} - {r["video_id"] for r in evidence}:
         raise ValueError("对比缺少部分视频的来源，请分别取证")

@@ -2,8 +2,6 @@ import re
 from decimal import Decimal
 from unicodedata import normalize
 
-from videomind.utils import simplified
-
 TIME = re.compile(
     r"(\d+(?:\.\d+)?)\s*(毫秒|秒|分钟|小时|(?:ms|s|sec|seconds?|min|minutes?|hours?)(?![a-z]))",
     re.IGNORECASE,
@@ -27,7 +25,7 @@ FACTORS = {
 
 
 def values(text):
-    return {Decimal(n) * FACTORS[u.lower()] for n, u in TIME.findall(simplified(text))}
+    return {Decimal(n) * FACTORS[u.lower()] for n, u in TIME.findall(text)}
 
 
 def check_bindings(claims):
@@ -40,13 +38,13 @@ def check_bindings(claims):
         if (
             not isinstance(subject, str)
             or not subject.strip()
-            or simplified(subject) not in simplified(claim["answer"])
+            or subject not in claim["answer"]
             or not re.search(r"[A-Za-z\u4e00-\u9fff]", subject)
-            or simplified(subject) in FACTORS
+            or subject in FACTORS
         ):
             raise ValueError("不同时长的每个 claim 都需要 subject，且对象名应出现在回答中")
         if not any(
-            simplified(subject) in simplified(s["quote"]) and values(s["quote"]) == values(claim["answer"])
+            subject in s["quote"] and values(s["quote"]) == values(claim["answer"])
             for s in claim["sources"]
         ):
             raise ValueError("对象和时长必须出现在同一条对应引文中")
@@ -54,7 +52,7 @@ def check_bindings(claims):
 
 def duration_object(text):
     """从常见中文时长问法和简短结论中提取对象。歧义句留给显式 subject 或审查器。"""
-    text = simplified(text).strip()
+    text = text.strip()
     match = re.search(
         r"(?:过期时间|有效时间|超时时间|存活时间|有效期|时长|多久|多少秒|多少分钟|TTL)", text, re.IGNORECASE
     )
@@ -92,11 +90,11 @@ def check_durations(data, question=""):
     if subject is not None:
         if not isinstance(subject, str) or not re.search(r"[A-Za-z\u4e00-\u9fff]", subject):
             raise ValueError("时长结论的 subject 必须是对象原名")
-        subject = simplified(subject.strip())
-        if subject in FACTORS or subject not in simplified(data["answer"]):
+        subject = subject.strip()
+        if subject in FACTORS or subject not in data["answer"]:
             raise ValueError("时长结论的 subject 必须出现在回答中")
     names = {s for s in (subject, duration_object(data["answer"]), duration_object(question)) if s}
-    timed = [simplified(q).casefold() for q in quotes if values(q) == durations]
+    timed = [q.casefold() for q in quotes if values(q) == durations]
     if names and not any(
         all(name.casefold().replace("的", "") in q.replace("的", "") for name in names) for q in timed
     ):
@@ -132,7 +130,7 @@ def _versions(text):
 
 
 def quantities(text):
-    text = TIME.sub(" ", LABEL.sub(" ", normalize("NFKC", simplified(text)).replace("−", "-")))
+    text = TIME.sub(" ", LABEL.sub(" ", normalize("NFKC", text).replace("−", "-")))
     units = {"": 1, "万": 10000, "亿": 100000000}
     return {
         (Decimal(n.replace(",", "")) * units[scale.strip()], bool(percent))

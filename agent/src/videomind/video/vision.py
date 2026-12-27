@@ -13,6 +13,7 @@ from pathlib import Path
 
 from openai import OpenAI
 
+from videomind.core.telemetry import measure
 from videomind.storage import cache
 from videomind.video.media import extract
 from videomind.video.online import OnlineVideo
@@ -36,20 +37,25 @@ class AliyunVisionClient:
         self.client = OpenAI(api_key=key, base_url=self.base_url, timeout=120, max_retries=1)
 
     def _call(self, model, prompt, image, *, allow_empty=False):
-        response = self.client.chat.completions.create(
-            model=model,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {"type": "image_url", "image_url": {"url": _data_url(image)}},
-                    ],
-                }
-            ],
-            temperature=0,
-            max_tokens=800,
-        )
+        with measure("vision", model=model, role="OCR" if allow_empty else "VLM") as event:
+            response = self.client.chat.completions.create(
+                model=model,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {"type": "image_url", "image_url": {"url": _data_url(image)}},
+                        ],
+                    }
+                ],
+                temperature=0,
+                max_tokens=800,
+            )
+            usage = getattr(response, "usage", None)
+            if event is not None and usage is not None:
+                event.update(input_tokens=getattr(usage, "prompt_tokens", None),
+                             output_tokens=getattr(usage, "completion_tokens", None))
         if not response.choices or response.choices[0].finish_reason in (
             "length",
             "content_filter",
@@ -113,7 +119,7 @@ class AliyunVisionClient:
             key,
             "OCR",
             self.ocr_model,
-            "请识别这张图片中可见的文字、数字、代码和界面标签。保持原文顺序。"
+            "请识别图片中可见的中文、英文、数字、代码和界面标签，保持原文顺序和字形，不翻译。"
             "看不清的内容不要猜测，没有文字时只返回空字符串。",
             image,
         )

@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from videomind.context.tokens import ContextBudget, schema_cost
+from videomind.core.telemetry import measure
 
 
 @dataclass
@@ -73,6 +74,10 @@ class MeteredModel:
         self.last_input = tuple(messages)
         model = self.model
         u.calls += 1
-        reply = model.invoke(messages)
-        self.context.observe(estimated, u.record(reply))
+        with measure("model", step=u.calls, tools_enabled=bool(self.schema)) as event:
+            reply = model.invoke(messages)
+            inputs, outputs, measured = u.inputs, u.outputs, u.measured
+            self.context.observe(estimated, u.record(reply))
+            if event is not None and u.measured > measured:
+                event.update(input_tokens=u.inputs - inputs, output_tokens=u.outputs - outputs)
         return reply

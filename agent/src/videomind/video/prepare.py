@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from videomind.storage import cache
+from videomind.video.captions import track_rank
 from videomind.video.media import read_srt
 from videomind.video.segments import Segments, duration_of
 from videomind.video.transcription import transcribe
@@ -18,7 +19,7 @@ def cache_dir(video):
 
 def streams(video):
     result = subprocess.run([
-        "ffprobe", "-v", "error", "-show_entries", "stream=index,codec_type:format=duration",
+        "ffprobe", "-v", "error", "-show_entries", "stream=index,codec_type:stream_tags=language:format=duration",
         "-of", "json", str(video.resolve())
     ], capture_output=True, check=False, timeout=30)
     if result.returncode:
@@ -55,9 +56,14 @@ def subtitles(video, explicit=None, model_name="fun-asr-realtime", refresh=False
     tracks = info["streams"]
     with (TemporaryDirectory(dir=folder) if workspace else cache.temporary()) as tmp:
         output = Path(tmp) / "result.srt"
-        for track in tracks:
-            if track["codec_type"] != "subtitle":
-                continue
+        language = next((s.get("tags",{}).get("language") for s in tracks if s["codec_type"]=="audio"),None)
+        candidates = []
+        for stream in tracks:
+            if stream["codec_type"] == "subtitle":
+                rank = track_rank(stream.get("tags",{}).get("language"), language)
+                if rank is not None:
+                    candidates.append((rank,stream["index"],stream))
+        for _, _, track in sorted(candidates):
             if convert(video, ["-map", f"0:{track['index']}", "-c:s", "srt"], output):
                 try:
                     cues = read_srt(output)

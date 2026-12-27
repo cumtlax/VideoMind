@@ -5,9 +5,8 @@ from functools import lru_cache
 import numpy as np
 
 from videomind.rag.embedding import E5_REVISION, Encoder
-from videomind.utils import simplified
 
-MODEL = f"multilingual-e5-small:{E5_REVISION}:mean-tw2s-v1"
+MODEL = f"multilingual-e5-small:{E5_REVISION}:mean-raw-v1"
 DIM = 384
 
 
@@ -19,7 +18,7 @@ def encoder():
 def encode(texts, *, query=False):
     prefix = "query: " if query else "passage: "
     try:
-        matrix = encoder().encode([prefix + simplified(text.strip()) for text in texts])
+        matrix = encoder().encode([prefix + text.strip() for text in texts])
     except Exception as exc:
         raise ValueError("本地 E5 模型不可用") from exc
     if (

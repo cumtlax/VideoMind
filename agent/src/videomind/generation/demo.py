@@ -9,7 +9,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from videomind.context.tokens import tokens
 from videomind.core.runtime import MeteredModel
-from videomind.utils import parse, simplified
+from videomind.utils import parse
 from videomind.video.media import stamp
 
 TOPICS = {
@@ -20,7 +20,7 @@ TOPICS = {
 
 
 def topic(question):
-    text = simplified(question).lower()
+    text = question.lower()
     return next((key for key, (_, pattern) in TOPICS.items() if re.search(pattern, text)), None)
 
 
@@ -65,7 +65,7 @@ def plan_demo(model, cues, question):
     else:
         selected = sample(cues, 90)
     by_id = {c.id: c for c in selected}
-    lines = {c.id: f"[{c.id}] {simplified(c.text[:140])}" for c in by_id.values()}
+    lines = {c.id: f"[{c.id}] {c.text[:140]}" for c in by_id.values()}
     if isinstance(model, MeteredModel):
         room = model.context.available - tokens(TEACH) - tokens(question) - 128
         costs = {k: tokens(line) + 1 for k, line in lines.items()}
@@ -89,7 +89,7 @@ def plan_demo(model, cues, question):
         def field(value, limit):
             if not isinstance(value, str) or not 0 < len(value.strip()) <= limit:
                 raise ValueError("教学文字为空或超长，请重试。")
-            return simplified(value.strip())
+            return value.strip()
         ids = []
         spec = {"kind": kind, "title": field(data.get("title"), 60), "steps": []}
         for row in steps:

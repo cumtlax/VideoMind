@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from videomind.video.captions import track_rank
 from videomind.video.media import read_srt
 from videomind.video.online import OnlineVideo
 from videomind.video.prepare import streams, subtitles
@@ -21,7 +22,7 @@ class MediaInfo:
 
 
 def sidecar(path: Path):
-    """同名 SRT 优先，兼容 video/ 与 subtitles/ 分开放置的唯一带语言后缀字幕。"""
+    """同名 SRT 优先，其余按中英文标签选择，兼容 video/ 与 subtitles/ 分开放置。"""
     folders = [path.parent]
     if path.parent.name.lower() == "video":
         folders.append(path.parent.parent / "subtitles")
@@ -36,13 +37,17 @@ def sidecar(path: Path):
         for f in d.iterdir()
         if f.is_file() and f.stem.startswith(path.stem + ".") and f.suffix.lower() in (".srt", ".txt")
     ]
-    if len(choices) == 1:
-        candidate = choices[0]
-        if candidate.suffix.lower() == ".txt":
+    ranked = []
+    for item in choices:
+        rank = track_rank(item.stem[len(path.stem) + 1 :])
+        if rank is not None:
+            ranked.append((rank, item.suffix.lower() != ".srt", item))
+    for _, is_text, candidate in sorted(ranked):
+        if is_text:
             try:
                 read_srt(candidate)
             except ValueError:
-                return None
+                continue
         return candidate
     return None
 
