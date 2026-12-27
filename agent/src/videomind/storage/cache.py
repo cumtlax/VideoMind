@@ -120,6 +120,31 @@ def record(key, category=None, hit=False, *, video_id=None):
         LOG.warning("缓存统计写入失败，继续处理")
 
 
+def summary_draft(video_id, signature, raw=None):
+    """只保存候选 JSON，读取后须重新绑定本次字幕并复核，不能直接返回缓存答案。"""
+    if video_id is None:
+        return None
+    key = digest(str(video_id))
+    try:
+        with lock("videos-" + key):
+            path = folder("videos", key) / f"summary-{digest(signature)}.json"
+            if not safe(path):
+                return None
+            if raw == "":
+                path.unlink(missing_ok=True)
+            elif raw is None:
+                if path.is_file() and path.stat().st_size <= 256_000:
+                    return path.read_text(encoding="utf8")
+            else:
+                with TemporaryDirectory(dir=path.parent) as tmp:
+                    staged = Path(tmp) / path.name
+                    staged.write_text(raw, encoding="utf8")
+                    staged.replace(path)
+    except (OSError, Timeout, ValueError):
+        LOG.warning("摘要缓存不可用，继续处理")
+    return None
+
+
 def jpeg(path):
     if path.is_file() and safe(path):
         data = path.read_bytes()
@@ -178,7 +203,7 @@ def managed(kind, relative):
         return bool(re.fullmatch(r"frame-\d+\.jpg|vision-[a-f0-9]{64}\.json", relative))
     return bool(
         re.fullmatch(
-            r"embedded\.srt|captions-[\w-]+\.srt|cloud-v1-[\w-]+\.srt|scenes\.json|frame-[\d.]+\.jpg"
+            r"summary-[a-f0-9]{24}\.json|embedded\.srt|captions-[\w-]+\.srt|cloud-v1-[\w-]+\.srt|scenes\.json|frame-[\d.]+\.jpg"
             r"|segments-[a-f0-9]{24}/(?:generation|[a-f0-9]{1,32}/(?:\d+\.json|complete\.srt))",
             relative,
         )

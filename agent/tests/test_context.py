@@ -75,13 +75,17 @@ class ContextTests(unittest.TestCase):
 
     def test_manual_compaction_usage(self):
         self.cli.trace = True
-        self.cli.model.invoke.return_value.usage_metadata = {"input_tokens":400,"output_tokens":11,"total_tokens":411}
+        self.cli.model.invoke.return_value.usage_metadata = {
+            "input_tokens": 400,
+            "output_tokens": 11,
+            "total_tokens": 411,
+        }
         with redirect_stderr(StringIO()) as log:
             self.cli.command("/compact")
             self.cli.command("/compact")
-        self.assertEqual(log.getvalue().count("[手动压缩]"),2)
-        self.assertEqual(log.getvalue().count("合计 411 tokens"),1)
-        self.assertIn("未调用主模型",log.getvalue())
+        self.assertEqual(log.getvalue().count("[手动压缩]"), 2)
+        self.assertEqual(log.getvalue().count("合计 411 tokens"), 1)
+        self.assertIn("未调用主模型", log.getvalue())
 
     def test_manual_off_and_correction(self):
         self.assertIn("tokens", self.cli.command("/compact"))
@@ -106,6 +110,54 @@ class ContextTests(unittest.TestCase):
         self.assertTrue(self.db.summary([self.a]))
         self.cli.policy = Policy("auto", 0.5, 0, 500, 991808)
         self.assertEqual(self.history(), [])
+
+    def test_summary_excludes_covered_turn_even_after_auto_compaction(self):
+        self.cli.policy = Policy("auto", 0.01, 32000, 30000, 991808)
+        self.cli.model.invoke.return_value = AIMessage(content="卡布奇诺使用牛奶和咖啡。")
+        h = History(self.db, self.cli.policy, self.cli.metered())
+        msgs, _ = h.build([self.a], "卡布奇诺")
+        self.assertIn("vm-summary", [m.id for m in msgs])
+        self.assertNotIn(str(self.first), h.visible)
+        self.assertNotIn(str(self.first), str(msgs))
+        self.assertEqual(len(self.db.turns([self.a])), 6)
+
+    def test_missing_fact_and_correction_can_use_original(self):
+        self.db.summarize([self.a], [self.first], "卡布奇诺的做法。", self.db.version())
+        for query in ("牛奶", "请更正卡布奇诺的原话"):
+            h = History(self.db, self.cli.policy, self.cli.metered())
+            msgs, _ = h.build([self.a], query)
+            self.assertNotIn("vm-summary", [m.id for m in msgs])
+            self.assertIn(str(self.first), h.visible)
+            self.assertIn("牛奶", str(msgs))
+
+    def test_oversized_summary_does_not_hide_original(self):
+        self.db.summarize([self.a], [self.first], "卡布奇诺" * 2000, self.db.version())
+        self.cli.policy = Policy("manual", 0.8, 32000, 2000, 991808)
+        msgs = self.history()
+        self.assertNotIn("vm-summary", [m.id for m in msgs])
+        self.assertIn(str(self.first), str(msgs))
+
+    def test_uncovered_recall_with_summary_and_keyword_fallback(self):
+        self.db.summarize([self.a], [self.first], "卡布奇诺的配方", self.db.version())
+        with patch("videomind.context.builder.encode", side_effect=ValueError("offline")):
+            msgs = self.history(query="卡布奇诺和数字0")
+        self.assertIn("vm-summary", [m.id for m in msgs])
+        self.assertIn("数字0", str(msgs))
+        self.assertNotIn(str(self.first), str(msgs))
+
+    def test_weak_matches_and_unrelated_summary(self):
+        self.db.summarize([self.a], [self.first], "卡布奇诺的配方", self.db.version())
+        with patch.object(self.db, "nearest", return_value=[(self.first, 0.86)]):
+            msgs = self.history(query="视频里哪个数据库支持事务？")
+        self.assertFalse(any(m.id.startswith(("vm-recap-", "vm-summary")) for m in msgs))
+
+    def test_semantic_only_high_confidence_and_repeat_filter(self):
+        duplicate = self.db.save(self.a, "卡布奇诺", "制作咖啡需要牛奶。" * 10, [])
+        for i in range(4):
+            self.db.save(self.a, f"最近一轮{i}", "近期讨论", [])
+        with patch.object(self.db, "nearest", return_value=[(self.first, 0.95), (duplicate, 0.94)]):
+            msgs = self.history(query="cappuccino recipe")
+        self.assertEqual(sum(m.id.startswith("vm-recap-") for m in msgs), 1)
 
     def test_no_late_writes(self):
         version = self.db.version()
@@ -141,7 +193,9 @@ class ContextTests(unittest.TestCase):
         bound.invoke.side_effect = [
             AIMessage(
                 content="",
-                tool_calls=[{"id": "a", "name": "load_video", "args": {"action": "switch", "video_id": "2"}}],
+                tool_calls=[
+                    {"id": "a", "name": "load_video", "args": {"action": "switch", "video_id": "2"}}
+                ],
             ),
             AIMessage(content='{"chat":"已切换"}'),
         ]

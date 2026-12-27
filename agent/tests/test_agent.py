@@ -12,7 +12,9 @@ import pika
 from langchain_core.messages import AIMessage
 from videomind.cli.app import VideoMindCLI, extract_source
 from videomind.context.session import ToolContext
+from videomind.context.tokens import ContextBudget
 from videomind.core.agent import VideoAgent
+from videomind.core.runtime import MeteredModel, Usage
 from videomind.core.tools import build_tools
 from videomind.storage.database import initialize
 from videomind.storage.models import SessionVideo
@@ -161,9 +163,12 @@ class AgentTests(unittest.TestCase):
 
     def test_batch_summary_and_demo(self):
         self.ctx.output_dir=Path(self.enterContext(TemporaryDirectory()))
-        self.ctx.model=Mock()
+        # 通过预算强制分两批，避免依赖旧的字符阈值。
+        self.enterContext(patch("videomind.storage.cache.ROOT", self.ctx.output_dir / "cache"))
+        fake = Mock()
+        self.ctx.model = MeteredModel(fake, Usage(), ContextBudget(5300))
         self.records.return_value=[(uuid4(),"SUBTITLE",i*1000,(i+1)*1000,"缓存"*400) for i in range(16)]
-        self.ctx.model.invoke.side_effect=[
+        fake.invoke.side_effect=[
             AIMessage(content='{"answer":"缓存","sources":[{"id":"S0001"}]}'),
             AIMessage(content='{"answer":"缓存","sources":[{"id":"S0009"}]}'),
             AIMessage(content='{"answer":"缓存","sources":[{"id":"S0001"},{"id":"S0009"}]}'),

@@ -1,0 +1,244 @@
+"""长视频摘要的分批、恢复和证据复核。"""
+
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from langchain_core.messages import AIMessage
+from videomind.context.session import ToolContext
+from videomind.context.tokens import ContextBudget
+from videomind.core.agent import VideoAgent
+from videomind.core.claims import check_numbers, quantities
+from videomind.core.runtime import MeteredModel, Usage
+from videomind.generation.overview import batches, reviewed_summary
+from videomind.storage import cache
+from videomind.storage.models import SessionVideo
+from videomind.video.media import Cue
+
+
+def draft(*ids, text="缓存。"):
+    return AIMessage(content=json.dumps({"answer": text, "sources": [{"id": i} for i in ids]}))
+
+
+def verdict(ok):
+    return AIMessage(content=json.dumps({"verdict": "supported" if ok else "unsupported"}))
+
+
+class OverviewTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())) / "cache"
+        self.enterContext(patch.object(cache, "ROOT", self.root))
+        self.video = uuid4()
+        self.rows = [Cue(f"S{n:04}", n, n + 1, "缓存" * 400) for n in range(1, 17)]
+
+    def test_models_are_not_quantities(self):
+        for spoken, version in [
+            ("GPT four", "GPT-4"),
+            ("gpt2", "GPT-2"),
+            ("GPT two", "GPT-2"),
+            ("Qwen 3", "Qwen-3"),
+        ]:
+            check_numbers(version, [spoken])
+            self.assertFalse(quantities(version))
+        check_numbers("价格5万元", ["50000元"])
+        for answer, quote in [
+            ("GPT-4", "GPT-2"),
+            ("GPT-4", "4种方法"),
+            ("GPT-4", "-4"),
+            ("GPT-4", "GPT-4o"),
+            ("-4", "4"),
+            ("5%", "5"),
+            ("5万元", "5元"),
+            ("2", "GPT-2"),
+        ]:
+            with self.subTest(answer=answer, quote=quote), self.assertRaises(ValueError):
+                check_numbers(answer, [quote])
+
+    def test_packets_by_tokens_preserve_long_cue(self):
+        self.assertEqual(len(list(batches(self.rows, 16000))), 1)
+        cue = Cue("S0001", 0, 200, "中英演示 video " * 1500)
+        parts = [item for batch in batches([cue], 200) for item in batch]
+        self.assertEqual(len({c.id for c in parts}), len(parts))
+        self.assertEqual("".join(c.text for c in parts), cue.text)
+
+    def test_restart_and_scope(self):
+        def run(fake, scope="a"):
+            model = MeteredModel(fake, Usage(), ContextBudget(5400))
+            return reviewed_summary(model, self.rows, "总结", video_id=self.video, scope=scope)
+
+        fake = Mock()
+        fake.invoke.side_effect = [draft("S0001"), OSError("network")]
+        with self.assertRaises(OSError):
+            run(fake)
+        fake = Mock()
+        fake.invoke.side_effect = [draft("S0009"), draft("S0001", "S0009"), verdict(True)]
+        self.assertIn("缓存", run(fake).brief)
+        self.assertIn("第 2/2", fake.invoke.call_args_list[0].args[0][1].content)
+        self.assertEqual(fake.invoke.call_count, 3)
+        fake = Mock()
+        fake.invoke.side_effect = [verdict(True)]
+        run(fake)
+        self.assertEqual(fake.invoke.call_count, 1)
+        fake.invoke.side_effect = OSError("cache miss")
+        with self.assertRaises(OSError):
+            run(fake, "another session")
+        self.assertIn("第 1/2", fake.invoke.call_args.args[0][1].content)
+        self.assertIn(cache.digest(str(self.video)), cache.keys_for(self.video, "missing", "LOCAL"))
+        self.assertEqual(len(cache.inventory(cache.folder("videos", cache.digest(str(self.video))))[0]), 3)
+
+    def test_review_repairs_only_near_citations(self):
+        model = Mock()
+        model.invoke.side_effect = [draft("S0001"), verdict(False), draft("S0001", "S0002"), verdict(True)]
+        result = reviewed_summary(model, self.rows, "总结")
+        self.assertEqual(len(result.claims[0]["sources"]), 2)
+        repair = model.invoke.call_args_list[2].args[0][-1].content
+        self.assertIn("[S0002]", repair)
+        self.assertNotIn("[S0016]", repair)
+        self.assertEqual(model.invoke.call_count, 4)
+
+    def test_corrected_draft_replaces_rejected_one_but_is_still_reviewed(self):
+        model = Mock()
+        model.invoke.side_effect = [
+            draft("S0001", text="初稿"),
+            verdict(False),
+            draft("S0002", text="修订"),
+            verdict(True),
+        ]
+        reviewed_summary(model, self.rows, "总结", video_id=self.video)
+        model.reset_mock()
+        model.invoke.side_effect = [verdict(True)]
+        output = reviewed_summary(model, self.rows, "总结", video_id=self.video)
+        self.assertIn("修订", output.brief)
+        self.assertIn("修订", model.invoke.call_args.args[0][1].content)
+        model.invoke.assert_called_once()
+
+    def test_request_budget_reserves_review(self):
+        fake = Mock()
+        with self.assertRaisesRegex(ValueError, "预算不足"):
+            reviewed_summary(MeteredModel(fake, Usage(1)), self.rows, "总结")
+        fake.invoke.assert_not_called()
+
+    def test_repair_cannot_invent_sources(self):
+        model = Mock()
+        model.invoke.side_effect = [draft("S0001"), verdict(False), draft("S0016")]
+        with self.assertRaisesRegex(ValueError, "未知证据"):
+            reviewed_summary(model, self.rows, "总结")
+
+    def test_numeric_retry_uses_only_small_window(self):
+        model = Mock()
+        model.invoke.side_effect = [draft("S0001", text="有5个"), draft("S0001"), verdict(True)]
+        reviewed_summary(model, self.rows, "总结")
+        self.assertNotIn("S0016", model.invoke.call_args_list[1].args[0][-1].content)
+
+    def test_explicit_verified_subset_preserves_coverage_and_references(self):
+        rows = [Cue(f"S{i:04}", t, t + 1, "缓存") for i, t in enumerate([0, 1, 5, 10], 1)]
+        raw = AIMessage(
+            content=json.dumps(
+                {
+                    "claims": [
+                        {"answer": answer, "sources": [{"id": cue.id}]}
+                        for cue, answer in zip(rows, ["开头。", "不支持。", "中间。", "结尾。"], strict=True)
+                    ]
+                }
+            )
+        )
+        fake = Mock()
+        fake.invoke.side_effect = [raw, AIMessage(content='{"verdict":"supported","keep":[1,3,4]}')]
+        result = reviewed_summary(fake, rows, "总结")
+        self.assertTrue(result.brief.startswith("开头。中间。结尾。"))
+        self.assertEqual([c["sources"][0]["id"] for c in result.claims], ["S0001", "S0003", "S0004"])
+        for state, ids in [
+            ("unsupported", [1, 3, 4]),
+            ("supported", [1, 2, 3]),
+            ("supported", [1, 3, 4, 5]),
+            ("supported", [1, 1, 4]),
+            ("supported", [True, 3, 4]),
+            ("chat", [1, 3, 4]),
+        ]:
+            fake.invoke.side_effect = [raw, AIMessage(content=json.dumps({"verdict": state, "keep": ids}))]
+            with self.subTest(state=state, ids=ids), self.assertRaisesRegex(ValueError, "复核未通过"):
+                reviewed_summary(MeteredModel(fake, Usage(2)), rows, "总结")
+
+    def test_no_reuse_after_content_or_question_change(self):
+        fake = Mock()
+        rows = self.rows[:2]
+        for question in ("全片总结", "概括主题", "概括主题"):
+            fake.invoke.side_effect = [draft("S0001"), verdict(True)]
+            reviewed_summary(fake, rows, question, video_id=self.video)
+            self.assertEqual(fake.invoke.call_count, 2)
+            fake.reset_mock()
+            if question == "概括主题":
+                rows = [Cue("S0001", 1, 2, "缓存更新")]
+
+    def test_bad_cache_and_changed_number_are_rechecked(self):
+        fake = Mock()
+        fake.invoke.side_effect = [draft("S0001"), verdict(True)]
+        reviewed_summary(fake, self.rows, "主题", video_id=self.video)
+        path = next(self.root.rglob("summary-*.json"))
+        for raw in ("{", draft("S0001", text="缓存有99个").content):
+            path.write_text(raw, encoding="utf8")
+            fake.reset_mock()
+            fake.invoke.side_effect = [draft("S0001"), verdict(True)]
+            reviewed_summary(fake, self.rows, "主题", video_id=self.video)
+            self.assertEqual(fake.invoke.call_count, 2)
+
+    def test_read_loop_is_bounded_and_can_switch_to_summary(self):
+        ctx = ToolContext(uuid4(), self.video)
+        row = SessionVideo(
+            self.video, "练习", 30000, uuid4(), "READY", "READY", 1, 1, None, [[0, 30000]], "LOCAL", True
+        )
+        ctx.videos = lambda: [row]
+        model = Mock()
+        agent = VideoAgent(model, ctx)
+        reads = [
+            AIMessage(
+                content="", tool_calls=[{"name": "get_video_content", "args": {"start_ms": i}, "id": str(i)}]
+            )
+            for i in range(3)
+        ]
+        summary = AIMessage(
+            content="", tool_calls=[{"name": "create_output", "args": {"type": "summary"}, "id": "new"}]
+        )
+        model.bind_tools.return_value.invoke.side_effect = [*reads, summary]
+        model.invoke.side_effect = [draft("S0001"), verdict(True)]
+        with patch(
+            "videomind.storage.repositories.SegmentRepository.evidence",
+            return_value=[(uuid4(), "ASR", 0, 3000, "缓存")],
+        ):
+            self.assertIn("缓存。", agent.ask("概括"))
+        self.assertEqual(
+            {t.name for t in model.bind_tools.call_args.args[0]},
+            {"load_video", "get_frames", "create_output"},
+        )
+        self.assertEqual(len(agent.evidence), 1)
+
+    def test_no_unchecked_text_or_agent_loop_after_rejection(self):
+        ctx = ToolContext(uuid4(), self.video)
+        row = SessionVideo(
+            self.video, "练习", 30000, uuid4(), "READY", "READY", 1, 1, None, [[0, 30000]], "LOCAL", True
+        )
+        ctx.videos = lambda: [row]
+        model = Mock()
+        call = {"id": "a", "name": "create_output", "args": {"type": "summary"}}
+        second = {
+            "id": "b",
+            "name": "create_output",
+            "args": {"type": "summary", "video_id": "1", "title": "其他标题"},
+        }
+        agent_calls = model.bind_tools.return_value.invoke
+        agent_calls.return_value = AIMessage(content="", tool_calls=[call, second])
+        records = [(uuid4(), "ASR", 0, 1000, "缓存")]
+        with patch("videomind.core.tools.SegmentRepository.transcript", return_value=records):
+            for ok in (False, True):
+                ctx.summaries.clear()
+                agent_calls.reset_mock()
+                model.invoke.side_effect = [draft("S0001"), verdict(ok), draft("S0001"), verdict(False)]
+                agent = VideoAgent(model, ctx)
+                answer = agent.ask("概括全片")
+                agent_calls.assert_called_once()
+                self.assertEqual(bool(agent.evidence), ok)
+                self.assertEqual("缓存。" in answer, ok)
+                self.assertEqual("复核未通过" in answer, not ok)

@@ -1645,7 +1645,7 @@ wheels = [
 
 [[package]]
 name = "videomind-agent"
-version = "0.24.0"
+version = "0.27.0"
 source = { editable = "." }
 dependencies = [
     { name = "filelock" },

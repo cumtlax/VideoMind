@@ -7,6 +7,7 @@ from typing import Literal
 from langchain_core.tools import tool
 
 from videomind.context.session import ToolContext, progress
+from videomind.core.runtime import MeteredModel
 from videomind.generation.demo import generate_demo
 from videomind.generation.overview import reviewed_summary, write_note
 from videomind.storage.repositories import (
@@ -69,7 +70,7 @@ def build_tools(ctx: ToolContext):
         end_ms: int | None = None,
         segment_type: str = "",
     ) -> str:
-        """读取指定区间已解析原文及时间。资料类型可选 SUBTITLE、ASR、OCR、FRAME_DESCRIPTION、VIDEO_METADATA。"""
+        """仅用于局部问答，读取指定区间原文和时间。全片概括直接调用 create_output。资料类型可选 SUBTITLE、ASR、OCR、FRAME_DESCRIPTION、VIDEO_METADATA。"""
         row = ctx.select(video_id)
         prefix = f"{row.source_type} | " if segment_type == "VIDEO_METADATA" else ""
         return prefix + ctx.read(row, "", start_ms, end_ms, segment_type)
@@ -97,7 +98,7 @@ def build_tools(ctx: ToolContext):
         content: str = "",
         partial: bool = False,
     ) -> str:
-        """summary 自动遍历全片并汇总，partial 仅用于明确要求总结已解析部分。note 写 Markdown 笔记，demo 生成交互 HTML。"""
+        """summary 自动读取全片原始字幕，按用户的范围、格式和引用要求汇总并复核。无需提前读取字幕。partial 仅用于明确要求总结已解析部分。note 写 Markdown 笔记，demo 生成交互 HTML。"""
         row = ctx.select(video_id)
         ctx.touched.add(row.id)
         ctx.prepare_output(row, type, partial)
@@ -121,10 +122,21 @@ def build_tools(ctx: ToolContext):
                 Cue(f"S{i:04}", a / 1000, b / 1000, text) for i, (_, _, a, b, text) in enumerate(records, 1)
             ]
             if type == "summary":
-                summary = reviewed_summary(ctx.model, cues, ctx.question)
+                summary = reviewed_summary(
+                    ctx.model,
+                    cues,
+                    ctx.question,
+                    video_id=row.id if isinstance(ctx.model, MeteredModel) else None,
+                    scope=(str(ctx.conversation_id), str(row.task_id), row.status),
+                )
+                if ctx.select(str(row.id)).task_id != row.task_id:
+                    raise ValueError("总结期间视频任务已变更，请重试")
                 return ctx.record_summary(row, summary, records)
             path = generate_demo(
-                ctx.question, model=ctx.model, cues=cues, output_dir=ctx.output_dir / "demos"
+                ctx.question,
+                model=ctx.model,
+                cues=cues,
+                output_dir=ctx.output_dir / "demos",
             )
         ctx.files.append(path.resolve())
         return f"已生成 {type} 文件，程序会显示实际路径。"

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "videomind-agent"
-version = "0.24.0"
+version = "0.27.0"
 description = "VideoMind long-video analysis agent"
 requires-python = ">=3.12"
 dependencies = [

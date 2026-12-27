@@ -88,6 +88,19 @@ class PendingTests(unittest.TestCase):
         self.assertIn("未收到 Token 用量",second)
         self.assertNotIn("1,286",second)
 
+    def test_review_receives_only_previous_question_in_scope(self):
+        self.cli.store.save(self.video, "先前的疑问", "更早的旧回答", [])
+        self.cli.store.save(self.video, "刚才问了哪个功能", "上轮推断", [])
+        other, _, _ = self.repo.register(self.session, str(uuid4()), "LOCAL", "另一个", "demo")
+        self.cli.store.save(other, "别的视频问题", "其他结论", [])
+        self.invoke.side_effect = [self.start, self.reply]
+        self.cli.ask("它持续多久")
+        payload = self.cli.model.invoke.call_args.args[0][-1].content
+        self.assertIn("刚才问了哪个功能", payload)
+        self.assertNotIn("别的视频问题", payload)
+        self.assertNotIn("先前的疑问", payload)
+        self.assertNotIn("上轮推断", payload)
+
     def test_no_trace_by_default(self):
         self.invoke.side_effect = [self.start,self.reply]
         with redirect_stderr(StringIO()) as log:

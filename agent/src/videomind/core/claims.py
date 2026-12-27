@@ -104,19 +104,45 @@ def check_durations(data, question=""):
 
 
 # 时长由 check_durations 按单位换算。视频编号、引用和时间坐标由证据元数据核对。
-NUMBER = re.compile(r"(?<!\d)([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(\s*%)?")
+NUMBER = re.compile(r"(?<!\d)([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(\s*%)?(\s*[万亿](?!分之))?")
 LABEL = re.compile(
     r"\[(?:S|F)\d+(?:-\d+)*\]|(?:视频|video)\s*#?\s*\d+(?![\d.])|\b\d+:\d\d(?::\d\d)?(?:\.\d+)?",
     re.IGNORECASE,
 )
 
 
+# 型号独立核对，不能让 GPT-4 被解释为负数，也不能用同值的普通数量作证。
+_DIGITS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"]
+_MODEL = re.compile(
+    r"(?<![a-z0-9])(chatgpt|gpt|llama|qwen|gemini|claude|gemma|deepseek-r)[\s-]*(\d+(?:\.\d+)?|"
+    + "|".join(_DIGITS)
+    + r")(o|turbo)?(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _versions(text):
+    def version(value):
+        return str(_DIGITS.index(value)) if value in _DIGITS else value
+
+    normalized = normalize("NFKC", text).lower()
+    return {
+        (family.removeprefix("chat"), version(n), suffix) for family, n, suffix in _MODEL.findall(normalized)
+    }
+
+
 def quantities(text):
     text = TIME.sub(" ", LABEL.sub(" ", normalize("NFKC", simplified(text)).replace("−", "-")))
-    return {(Decimal(n.replace(",", "")), bool(percent)) for n, percent in NUMBER.findall(text)}
+    units = {"": 1, "万": 10000, "亿": 100000000}
+    return {
+        (Decimal(n.replace(",", "")) * units[scale.strip()], bool(percent))
+        for n, percent, scale in NUMBER.findall(_MODEL.sub(" ", text))
+    }
 
 
 def check_numbers(answer, quotes):
+    if _versions(answer) - set().union(*(_versions(q) for q in quotes)):
+        raise ValueError("模型版本与引文不符，请核对型号")
     supported = set()
     for quote in quotes:
         supported.update(quantities(quote))

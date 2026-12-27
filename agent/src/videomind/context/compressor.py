@@ -40,5 +40,5 @@ def compact(store, scope, early, previous, model, version):
     return (
         (body, ids),
         version,
-        f"已压缩 {len(ids) - len(done)} 轮。该批估算 {old} → {new} tokens，减少 {(1 - new / old):.1%}。原文已保留。",
+        f"已压缩 {len(ids) - len(done)} 轮。摘要材料估算 {old} → {new} tokens，减少 {(1 - new / old):.1%}。原文已保留。",
     )
