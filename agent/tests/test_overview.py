@@ -112,6 +112,15 @@ class OverviewTests(unittest.TestCase):
         self.assertNotIn("[S0016]", repair)
         self.assertEqual(model.invoke.call_count, 4)
 
+    def test_short_cue_repair_recovers_nearby_context_but_stops_at_pause(self):
+        rows = [Cue(f"S{i:04}", t, t + 1, "缓存") for i, t in enumerate([0, 2, 4, 6, 16], 1)]
+        model = Mock()
+        model.invoke.side_effect = [draft("S0001"), verdict(False), draft("S0001", "S0004"), verdict(True)]
+        reviewed_summary(model, rows, "总结")
+        repair = model.invoke.call_args_list[2].args[0][-1].content
+        self.assertIn("[S0004]", repair)
+        self.assertNotIn("[S0005]", repair)
+
     def test_corrected_draft_replaces_rejected_one_but_is_still_reviewed(self):
         model = Mock()
         model.invoke.side_effect = [

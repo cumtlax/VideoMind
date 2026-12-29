@@ -20,7 +20,7 @@ from videomind.video.vad import no_speech
 
 STEP = 90
 REQUEST_SECONDS = 30
-ASR_VERSION = "v2"  # 转写切句策略同时参与任务、分段和整轨缓存版本。
+ASR_VERSION = "v3"  # 转写切句策略同时参与任务、分段和整轨缓存版本。
 TAIL_TOLERANCE_MS = 150
 PATH = "/api/v1/services/aigc/multimodal-generation/generation"
 
@@ -36,32 +36,34 @@ def timed_phrases(row, start, end, text):
     compact = "".join(text.split())
     aligned = []
     cursor = 0
-    last = start
-    for i, word in enumerate(words):
+    last = round(start * 1000)
+    limit = round(end * 1000)
+    for word in words:
         if not isinstance(word, dict):
             return fallback
         a, b = word.get("begin_time"), word.get("end_time")
         if type(a) is not int or type(b) is not int:
             return fallback
-        # 30 秒 MP3 实测末词可到 30096 ms。只裁剪与音轨末端相交的最后一个词。
-        if b / 1000 > end and (
-            i != len(words) - 1
-            or b > round(end * 1000) + TAIL_TOLERANCE_MS
-            or b > row.get("end_time", round(end * 1000))
-        ):
-            return fallback
-        a, b = a / 1000, min(b / 1000, end)
         if not last <= a < b or not isinstance(word.get("text"), str):
             return fallback
+        if b > min(limit + TAIL_TOLERANCE_MS, row.get("end_time", limit)):
+            return fallback
+        last = b
         punctuation = word.get("punctuation") or ""
         if not isinstance(punctuation, str):
             return fallback
         token = "".join((word["text"] + punctuation).split())
+        # 英文公式中可能有单独计时的空格。保留原文空格，不将它当作切句点。
+        if not token and word["text"].isspace():
+            continue
         if not token or not compact.startswith(token, cursor):
             return fallback
-        aligned.append((a, b, offsets[cursor]))
+        if a < limit:
+            aligned.append((a / 1000, min(b / 1000, end), offsets[cursor]))
+        elif not aligned or aligned[-1][1] != end:
+            return fallback
+        # 编码填充可能覆盖几个短词。仅并入已到达边界的末句，不为尾词虚构时间。
         cursor += len(token)
-        last = b
     if cursor != len(compact):
         return fallback
 

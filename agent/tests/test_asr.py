@@ -57,6 +57,30 @@ class SentenceTimingTests(unittest.TestCase):
         self.assertEqual(timed_phrases({"words": words}, 0, 3, text),
                          [(0, .7, "Use version 3.5."), (.8, 1.1, "Run it"), (2.2, 2.3, "now")])
 
+    def test_timed_space_does_not_collapse_sentence_boundaries(self):
+        words = [
+            {"text": text, "begin_time": i * 200, "end_time": (i + 1) * 200}
+            for i, text in enumerate(["O", " ", "log", " ", "n。", "继续。"])
+        ]
+        text = "O log n。继续。"
+        self.assertEqual(timed_phrases({"words": words}, 0, 1.2, text),
+                         [(0, 1, "O log n。"), (1, 1.2, "继续。")])
+
+    def test_multiple_padded_tokens_stay_in_the_final_caption(self):
+        text = "开始。还剩多少呢？"
+        words = [
+            {"text": t, "begin_time": a, "end_time": b}
+            for t, a, b in [("开始。", 200, 15000), ("还剩", 16000, 29976),
+                            ("多", 29976, 30016), ("少", 30016, 30056), ("呢？", 30056, 30096)]
+        ]
+        row = dict(self.row, text=text, words=words)
+        self.assertEqual(timed_phrases(row, .2, 30, text),
+                         [(.2, 15, "开始。"), (16, 30, "还剩多少呢？")])
+        for bad in [dict(words[-1], begin_time=30030), dict(words[-1], end_time=30160),
+                    dict(words[-1], text="啊？")]:
+            self.assertEqual(timed_phrases(dict(row, words=[*words[:-1], bad]), .2, 30, text),
+                             [(.2, 30, text)])
+
     def test_short_sentence_stays_together_long_clause_uses_word_boundary(self):
         text = "打开门，进入。"
         words = [

@@ -10,7 +10,7 @@ from uuid import uuid4
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from videomind.context.session import ToolContext
 from videomind.core.agent import VideoAgent
-from videomind.core.evidence import validate, visible_sources
+from videomind.core.evidence import check_answer, validate, visible_sources
 from videomind.core.runtime import MeteredModel, Usage
 from videomind.core.tools import build_tools
 from videomind.generation.overview import verify
@@ -112,6 +112,85 @@ class EvidenceTests(unittest.TestCase):
             "字幕范围 00:00:00–00:00:08。仅凭这段字幕无法精确到秒。",
         )
         self.assertEqual(self.agent.evidence[0]["end_ms"], 8000)
+
+    def test_location_search_disambiguates_preview_and_multiple_verified_topics(self):
+        self.records.return_value = [
+            (uuid4(), "ASR", 0, 2500, "今天讲下载和安装。"),
+            (uuid4(), "ASR", 5100, 7000, "先开始下载。"),
+            (uuid4(), "ASR", 7400, 8900, "点击获取。"),
+            (uuid4(), "ASR", 25890, 27000, "接着安装。"),
+        ]
+        call = {"id": "locate", "name": "search_video", "args": {"query": "下载 安装", "locate": True}}
+        data = {"locations": [{"label": "下载", "id": "S0002"}, {"label": "安装", "id": "S0004"}]}
+        self.calls.side_effect = [AIMessage(content="", tool_calls=[call]), AIMessage(content=json.dumps(data))]
+        with patch("videomind.context.session.search", return_value=Mock(hits=[], status="ok", ranks={})):
+            answer = self.agent.ask("下载和安装分别从哪开始？")
+        self.assertEqual(answer, "- 下载 · 约 00:05\n- 安装 · 约 00:25")
+        checks = json.loads(self.model.invoke.call_args.args[0][1].content)["claims"]
+        self.assertEqual(checks[0]["before"], {"S0001": "今天讲下载和安装。"})
+        self.assertEqual([r["excerpt"] for r in checks[0]["sources"]], ["先开始下载。", "点击获取。"])
+        self.assertEqual(checks[1]["interval"][0], "00:00:25.890")
+        self.model.invoke.return_value = AIMessage(content='{"positions":["S0002","S0004"]}')
+        late = {"locations": [{"label": "下载", "id": "S0003"}, data["locations"][1]]}
+        adjusted, refs = check_answer(self.model, "各自从哪开始？", late, self.ctx)
+        self.assertEqual(answer, adjusted)
+        self.assertEqual(refs[0]["start_ms"], 5100)
+        self.model.invoke.return_value = AIMessage(content='{"positions":[null,"S0004"]}')
+        answer, refs = check_answer(self.model, "各自从哪开始？", data, self.ctx)
+        self.assertNotIn("下载", answer)
+        self.assertIn("其余位置暂未核实", answer)
+        self.assertEqual([r["start_ms"] for r in refs], [25890])
+        self.model.invoke.return_value = AIMessage(content='{"positions":["S0099","S0004"]}')
+        with self.assertRaises(ValueError):
+            check_answer(self.model, "各自从哪开始？", data, self.ctx)
+        self.ctx.visible.remove("S0001")
+        self.model.invoke.return_value = AIMessage(content='{"positions":["S0001","S0004"]}')
+        with self.assertRaises(ValueError):
+            check_answer(self.model, "各自从哪开始？", data, self.ctx)
+        payload = json.loads(self.model.invoke.call_args.args[0][-1].content)
+        self.assertNotIn("S0001", payload["timeline"])
+
+    def test_location_rejects_hidden_stale_or_fabricated_timestamp(self):
+        self.ctx.read(self.rows[0])
+        self.ctx.visible = set()
+        item = {"label": "连接池", "id": "S0001"}
+        data = {"locations": [item]}
+        with self.assertRaises(ValueError):
+            check_answer(self.model, "什么时候？", data, self.ctx)
+        self.ctx.visible.add("S0001")
+        with self.assertRaises(ValueError):
+            check_answer(self.model, "什么时候？", {"locations": [dict(item, label="连接池 05:00")]}, self.ctx)
+        self.ctx.refs["S0001"]["task_id"] = str(uuid4())
+        with self.assertRaises(ValueError):
+            check_answer(self.model, "什么时候？", data, self.ctx)
+        self.model.invoke.assert_not_called()
+
+    def test_locate_long_timeline_stays_bounded(self):
+        rows = [(uuid4(), "ASR", i * 1000, i * 1000 + 900, str(i)) for i in range(200)]
+        self.records.return_value = rows
+        search = next(t for t in self.agent.tools if t.name == "search_video")
+        with patch("videomind.context.session.search", return_value=Mock(hits=[rows[90], rows[12]], status="ok", ranks={})):
+            result = search.invoke({"query": "主题", "locate": True})
+        self.assertIn("仅命中附近片段", result)
+        times = [c.start for c in self.ctx.seen.values()]
+        self.assertEqual(times, sorted(times))
+        self.assertIn(90, times)
+        self.assertIn(12, times)
+        self.assertLessEqual(len(times), 14)
+
+    def test_last_correction_preserves_only_independently_reviewed_facts(self):
+        result = AIMessage(content=json.dumps({"claims": [
+            {"answer": "最多20个连接", "sources": [{"id": "S0001"}]},
+            {"answer": "可以重试999次", "sources": [{"id": "S0001"}]},
+        ]}))
+        self.calls.side_effect = [read("1"), result, result, result]
+        self.assertEqual(self.agent.ask("连接数与重试次数？"), "（部分核实）最多20个连接")
+        self.assertEqual(len(self.agent.evidence), 1)
+        self.model.invoke.assert_called_once()
+        self.assertNotIn("999", self.model.invoke.call_args.args[0][-1].content)
+        self.model.invoke.return_value = verdict("unsupported")
+        with self.assertRaises(ValueError):
+            check_answer(self.model, "连接数？", json.loads(result.content), self.ctx, final=True)
 
     def test_recommendation_requires_real_title(self):
         self.calls.side_effect = [
@@ -898,9 +977,6 @@ class EvidenceTests(unittest.TestCase):
             self.assertTrue({"video_id", "video_ids"} & set(tool.args))
 
     def test_timestamps_stay_with_verified_claims(self):
-        from videomind.core.evidence import check_answer
-
-        self.ctx.subtask = True
         self.ctx.visible = {"F1", "F2"}
         for key, t, text in (("F1", 5, "屏幕为蓝色"), ("F2", 10, "屏幕为红色")):
             self.ctx.seen[key] = Cue(key, t, t, text)

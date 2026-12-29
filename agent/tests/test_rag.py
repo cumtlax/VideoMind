@@ -33,6 +33,19 @@ class RankingTests(unittest.TestCase):
     def test_rrf_rewards_shared_hit(self):
         self.assertEqual(fuse([1, 2], [3, 2])[0], 2)
 
+    def test_speech_question_includes_answer_after_condition(self):
+        rows = [(uuid4(), "ASR", i * 2000, i * 2000 + 1750, text)
+                for i, text in enumerate(["为什么要预热？", "刚开机时，", "需要等待温度稳定。"])]
+        self.assertEqual(search(rows, "为什么要预热", hybrid=False, expand=False).hits, rows[:1])
+        self.assertEqual(search(rows, "为什么要预热", hybrid=False).hits, rows)
+
+    def test_spoken_single_digits_rerank_existing_candidates_only(self):
+        rows = [(uuid4(), "ASR", i * 1000, i * 1000 + 900, text)
+                for i, text in enumerate(["计数规则", "计数规则是加1再减2", "完全无关"])]
+        result = search(rows, "计数规则是加一再减二", hybrid=False, expand=False)
+        self.assertEqual(result.hits[0], rows[1])
+        self.assertNotIn(rows[-1], result.hits)
+
     def test_keyword_fallback_and_repeat_filter(self):
         rows = [
             (uuid4(), kind, i * 1000, i * 1000 + 900, "空值缓存")
@@ -52,6 +65,16 @@ class RankingTests(unittest.TestCase):
         self.assertEqual(result.hits[0], rows[1])
         self.assertIn(rows[2], result.hits)
         self.assertNotIn(rows[-1], result.hits)
+
+    def test_context_includes_followup_after_filler_without_crossing_gaps(self):
+        from videomind.context.session import with_neighbors
+
+        rows = [(uuid4(), "ASR", start, start + 1000, text) for start, text in (
+            (0, "很早的内容。"), (20000, "怎么连接？"), (22000, "首先呢，"),
+            (24000, "打开配置。"), (26000, "填写地址。"), (40000, "其他内容。"),
+        )]
+        self.assertEqual(with_neighbors([rows[1]], rows), rows[1:5])
+        self.assertEqual(with_neighbors([rows[1]], rows[:3]), rows[1:3])
 
 
 @unittest.skipUnless(os.getenv("VIDEOMIND_TEST_DSN"), "需要独立 pgvector 测试库")

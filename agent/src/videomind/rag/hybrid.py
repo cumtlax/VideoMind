@@ -121,15 +121,20 @@ def search(rows, query, *, trace=None, hybrid=True, expand=True, scores=None, re
     # 直接命中优先，再补紧邻的同类型字幕。不跨时间筛选范围、场景或长停顿。
     candidates = list(ranked)
     if expand:
-        for i in ranked:
-            for j in (i - 1, i + 1):
-                if (
-                    0 <= j < len(rows)
-                    and rows[i][1] == rows[j][1]
-                    and rows[i][1] in ("ASR", "SUBTITLE")
-                    and index.parents[i] == index.parents[j]
-                ):
-                    candidates.append(j)
+        neighbors = {}
+        for rank, i in enumerate(ranked):
+            if rows[i][1] not in ("ASR", "SUBTITLE"):
+                continue
+            missing = keys - index.vocab[i]
+            question = rows[i][4].rstrip().endswith(("?", "？"))
+            for j in index.parents[i]:
+                if j in ranked or rows[i][1] != rows[j][1] or abs(i - j) > 2:
+                    continue
+                # 问句后往往先补充条件，再给出答案。优先保留回答及补足查询词的相邻句。
+                overlap = len(missing & index.vocab[j])
+                priority = rank + abs(i - j) - 2 * min(3, overlap) - 2 * (question and j > i)
+                neighbors[j] = min(priority, neighbors.get(j, priority))
+        candidates.extend(sorted(neighbors, key=neighbors.get))
     selected = []
     seen = set()
     for i in candidates:

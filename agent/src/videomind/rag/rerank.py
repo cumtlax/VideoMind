@@ -3,6 +3,15 @@ from collections import defaultdict
 
 from videomind.rag.tokenization import keywords, normalize
 
+_DIGITS = str.maketrans("零一二三四五六七八九", "0123456789")
+
+
+def _digit_phrases(text):
+    """只为重排提取含数字的短语，原文与事实校验不做数字替换。"""
+    folded = text.translate(_DIGITS)
+    return {folded[i:i+3] for i in range(len(folded)-2)
+            if any(ch.isdigit() for ch in folded[i:i+3])}
+
 
 def fuse(*rankings, weights=None):
     scores = defaultdict(float)
@@ -27,6 +36,7 @@ def rerank(index, candidates, lexical, dense, keys, query, *, lexical_weight=1.0
         ch: math.log((len(index.cues) + 1) / (index.han_df[ch] + 0.5)) ** 2 for ch in han
     } if len(han) >= 4 and not index.english else {}
     char_total = sum(char_weights.values()) or 1
+    phrases = _digit_phrases(query) if query.translate(_DIGITS) != query else set()
 
     def score(i):
         text = index.normalized[i]
@@ -39,7 +49,10 @@ def rerank(index, candidates, lexical, dense, keys, query, *, lexical_weight=1.0
         base = (0.32 / (1 + positions[i] / 5) + 0.26 * semantic
                 + lexical_weight * (0.20 * lexical.get(i, 0) / bm_max + 0.16 * coverage
                 + 0.06 * support) + 0.15 * (query in text))
-        return 0.65 * base + 0.35 * chars if char_weights else base
+        score = 0.65 * base + 0.35 * chars if char_weights else base
+        if phrases and any(ch.isdigit() for ch in text):
+            score += 0.16 * min(2, len(phrases & _digit_phrases(text)))
+        return score
     ranked = sorted(candidates, key=score, reverse=True)
     # 完全相同的字幕优先只留一处，但不丢失只剩重复行的结果。
     selected, duplicates, texts = [], [], set()

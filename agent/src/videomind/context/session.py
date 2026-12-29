@@ -105,29 +105,41 @@ def duration_answer(row, seconds=None, *, en=False):
 
 
 def with_neighbors(ranked, candidates):
-    """每个命中取最近的前后各一句，按命中顺序补充，最多额外六句。"""
+    """保留命中顺序，优先补齐问句后的回答和断句，最多返回 14 条。"""
     known = {item[0] for item in ranked}
-    captions = [item for item in candidates if item[1] in ("ASR", "SUBTITLE")]
-    pairs = []
-    for _, _, start, end, _ in ranked:
-        before = max(
-            (r for r in captions if 0 <= start - r[3] <= 15000),
-            key=lambda r: r[3],
-            default=None,
-        )
-        after = min(
-            (r for r in captions if 0 <= r[2] - end <= 15000),
-            key=lambda r: r[2],
-            default=None,
-        )
-        pairs.append((before, after))
-    extra = []
-    for pair in pairs:
-        for item in pair:
-            if item and item[0] not in known:
-                extra.append(item)
-                known.add(item[0])
-    return [*ranked, *extra[:6]]
+    speech = [r for r in candidates if r[1] in ("ASR", "SUBTITLE")]
+    positions = {r[0]: i for i, r in enumerate(speech)}
+    extra = {}
+    for rank, (sid, kind, start, end, text) in enumerate(ranked):
+        if kind == "VIDEO_METADATA":
+            continue
+        if sid not in positions:
+            # 图片附近可能恰好有跨过画面时刻的口述。
+            for r in speech:
+                gap = max(0, start - r[3], r[2] - end)
+                if gap <= 3000 and r[0] not in known:
+                    extra.setdefault(r[0], (rank + gap / 1000, r))
+            continue
+        i = positions[sid]
+        question = text.rstrip().endswith(("？", "?"))
+        for direction in (1, -1):
+            prev = speech[i]
+            for step in range(1, 4):
+                j = i + step * direction
+                if not 0 <= j < len(speech):
+                    break
+                row = speech[j]
+                left, right = (prev, row) if direction == 1 else (row, prev)
+                if row[1] != kind or right[2] - left[3] > 3000 or max(start - row[3], row[2] - end) > 15000:
+                    break
+                prev = row
+                if row[0] in known:
+                    continue
+                priority = rank + (step - 1) * (1 if question and direction == 1 else 4)
+                if row[0] not in extra or priority < extra[row[0]][0]:
+                    extra[row[0]] = (priority, row)
+    extras = sorted(extra.values(), key=lambda pair: pair[0])
+    return [*ranked, *(row for _, row in extras[:max(0, 14 - len(ranked))])]
 
 
 def balance_sources(hits, candidates, query):
@@ -196,6 +208,7 @@ class ToolContext:
     notice: str = ""
     touched: set = field(default_factory=set)
     expand_context: bool = False
+    timelines: dict = field(default_factory=dict)
     subtask: bool = False
     pinned: dict | None = None
     resume_hint: str = ""
@@ -479,14 +492,14 @@ class ToolContext:
     def read(self, row, query="", start_ms=0, end_ms=None, segment_type=""):
         return self.read_many([row], query, start_ms, end_ms, segment_type)
 
-    def read_many(self, rows, query, start_ms, end_ms, segment_type):
+    def read_many(self, rows, query, start_ms, end_ms, segment_type, *, locate=False):
         targets = self.prepare_read(rows, start_ms, end_ms, segment_type)
         self.touched.update(row.id for row, _, _ in targets)
         if self.subtask and len(targets) == 1:
             self.current_video_id = targets[0][0].id
-        return "\n".join(self._read(row, query, a, b, segment_type) for row, a, b in targets)
+        return "\n".join(self._read(row, query, a, b, segment_type, locate=locate) for row, a, b in targets)
 
-    def _read(self, row, query, start_ms, end_ms, segment_type):
+    def _read(self, row, query, start_ms, end_ms, segment_type, *, locate=False):
         limit = 8 if query else 40
         if query and self.cached_search and row.status == "READY":
             hits, result = self.cached_search(
@@ -507,7 +520,7 @@ class ToolContext:
                 and key in self.origins
                 and key in (self.visible or ())
             }
-            if compact
+            if compact or (self.expand_context and query)
             else {}
         )
         repeated = []
@@ -516,23 +529,39 @@ class ToolContext:
             candidates = hits
             hits = list(result.hits)
             lines.append(result.status)
-            if self.expand_context and hits:
+            if locate and segment_type in ("", "ASR", "SUBTITLE"):
+                self.timelines.setdefault(str(row.task_id), set())
+                # 短片用完整时间线区分预告、首次讲解与重复。长片只给命中附近的窗口。
+                speech = [r for r in candidates if r[1] in ("ASR", "SUBTITLE")]
+                if (speech and len(speech) <= 180 and sum(len(r[4]) for r in speech) <= 6000
+                        and all(len(r[4]) <= 1200 for r in speech)):
+                    hits = speech
+                    self.timelines[str(row.task_id)] = {str(r[0]) for r in speech}
+                    lines.append("请求范围内的字幕时间线已完整提供，按主题选择实际起点，直接返回 locations。")
+                else:
+                    hits = sorted(with_neighbors(hits, candidates), key=lambda r: r[2])
+                    lines.append("仅命中附近片段，必要时补查指定区间，不要将最早命中当作起点。")
+                limit = len(hits)
+            elif self.expand_context and hits:
                 # 候选已按会话、任务和请求区间过滤。原始排名优先，额外额度只补附近字幕。
                 hits = with_neighbors(hits[:limit], candidates)
-                limit += 6
+                limit = 14
                 if compact and not self.seen:
                     hits = balance_sources(hits, candidates, query)
                     limit = len(hits)
         for sid, kind, start, end, content in hits[:limit]:
-            if str(sid) in previous:
-                repeated.append(previous[str(sid)])
+            prior = previous.get(str(sid))
+            width = 180 if compact and kind == "FRAME_DESCRIPTION" else 1200
+            if prior and self.seen[prior].text == content[:width]:
+                repeated.append(prior)
                 continue
             key = f"S{len(self.seen) + 1:04}"
             # 检索的生成描述只能作定位，真正的画面证据仍完整保留。
-            width = 180 if compact and kind == "FRAME_DESCRIPTION" else 1200
             self.seen[key] = Cue(key, start / 1000, end / 1000, content[:width])
             self.record(row, key, kind, start, end, sid)
-            lines.extend([kind if compact else f"{kind} segment_id={sid}", self.seen[key].render()])
+            if not locate or kind not in ("ASR", "SUBTITLE"):
+                lines.append(kind if compact else f"{kind} segment_id={sid}")
+            lines.append(self.seen[key].render())
         if repeated:
             lines.append("重复命中，原文见上文 " + ",".join(repeated))
         if not hits:

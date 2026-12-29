@@ -132,12 +132,13 @@ def build_tools(ctx: ToolContext):
         start_ms: int = 0,
         end_ms: int | None = None,
         segment_type: str = "",
+        locate: bool = False,
     ) -> str:
-        """按自然语言或关键词逐视频混合检索，可选毫秒区间和资料类型。video_ids 用会话编号字符串，省略为当前视频。"""
+        """逐视频混合检索，可选毫秒区间和资料类型。video_ids 用会话编号字符串，省略为当前视频。查起点用 locate=true，query 合并同片各主题，按时间返回字幕。"""
         if not query.strip():
             raise ValueError("需要非空关键词")
         targets = [ctx.select(key) for key in dict.fromkeys(video_ids or [""])]
-        return ctx.read_many(targets, query.strip(), start_ms, end_ms, segment_type)
+        return ctx.read_many(targets, query.strip(), start_ms, end_ms, segment_type, locate=locate)
 
     @tool
     def get_video_content(
