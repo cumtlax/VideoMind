@@ -14,6 +14,7 @@ import { api, type StoredMessage, type Video, type Step, type Usage } from './ap
 import { ask, listen } from './events'
 import { submission } from './composer'
 import Activity from './Activity.vue'
+import MarkdownText from './MarkdownText.vue'
 import { conversationRows, progressText } from './turns'
 import VideoProgress from './VideoProgress.vue'
 
@@ -281,7 +282,12 @@ onBeforeUnmount(() => controller.abort())
               new Date(m.created_at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
             }}</small
           >
-          <div class="bubble">{{ m.content }}</div>
+          <MarkdownText
+            v-if="m.role === 'ASSISTANT' && m.status === 'COMPLETED'"
+            :source="m.content"
+            :summary="m.tools?.some((t) => t.action === 'summary')"
+          />
+          <div v-else class="bubble">{{ m.content }}</div>
           <Activity
             v-if="m.role === 'ASSISTANT' && (m.steps?.length || m.tools?.length || m.usage)"
             :key="m.status"
@@ -401,6 +407,6 @@ onBeforeUnmount(() => controller.abort())
       <strong>Markdown 笔记</strong><button @click="download"><Download />下载</button
       ><button aria-label="关闭预览" @click="preview?.close()"><X /></button>
     </footer>
-    <pre>{{ output.text }}</pre>
+    <div class="note-body"><MarkdownText :source="output.text" /></div>
   </dialog>
 </template>

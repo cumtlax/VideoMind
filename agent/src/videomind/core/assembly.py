@@ -133,7 +133,9 @@ def render_outputs(ctx, question):
                 continue
             body = ctx.summary_slots[row.id] or ("Summary unavailable." if en else "暂时无法概括。")
             label = f"Video {i}" if en else f"视频 {i}"
-            lines.append(f"{label} · {row.title[:36]}{'…' if len(row.title) > 36 else ''}\n{body}")
+            title = " ".join(row.title.split())
+            heading = f"{label} · {title[:36]}{'…' if len(title) > 36 else ''}"
+            lines.append(f"## {heading}\n\n{body}" if "\n\n" in body else f"{heading}\n{body}")
         if lines:
             return "\n\n".join([*lines, *(f"已生成 {p}" for p in ctx.files)])
     return (

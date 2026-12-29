@@ -638,13 +638,16 @@ dialog footer {
 .preview footer button:last-child {
   margin-left: 0;
 }
-.preview pre {
+.preview .note-body {
   flex: 1;
   min-height: 0;
   border: 0;
   margin: 0;
   padding: 24px;
   overflow: auto;
+}
+.note-body .prose {
+  margin-inline: auto;
 }
 @media (max-width: 1050px) {
   aside {

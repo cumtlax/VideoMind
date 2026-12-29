@@ -416,12 +416,13 @@ class ToolContext:
         }
 
     def record_summary(self, row, summary, records, *, compact=False):
-        body = summary.brief.splitlines()[0] if compact else summary.brief
+        body = summary.brief.splitlines()[0] if compact else summary.markdown or summary.brief
         if row.status != "READY":
             body = f"仅概括已解析部分。{progress(row)}\n{body}"
         if self.summary_slots:
             self.summary_slots[row.id] = body
-        self.summaries.append(body if compact else f"{row.title}\n{body}")
+        title = " ".join(row.title.split())
+        self.summaries.append(body if compact or not title else f"## {title}\n\n{body}")
         for claim in summary.claims:
             for ref in claim["sources"]:
                 sid, kind, a, b, _ = records[int(ref["id"].split("-")[0][1:]) - 1]

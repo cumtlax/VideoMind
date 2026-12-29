@@ -285,7 +285,10 @@ class AgentTests(unittest.TestCase):
         ]
         generate = self.tools["create_output"]
         self.assertEqual(set(generate.args["type"]["enum"]), {"summary", "note"})
-        self.assertIn("关键时间点", generate.invoke({"type": "summary"}))
+        self.assertEqual(
+            generate.invoke({"type": "summary"}),
+            "## 缓存\n\n缓存\n\n> **关键时间点**  `00:00:00`",
+        )
         self.assertEqual({ref["start_ms"] for ref in self.ctx.refs.values()}, {0, 8000})
         self.assertFalse(self.ctx.files)
 

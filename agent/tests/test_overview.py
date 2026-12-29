@@ -149,6 +149,10 @@ class OverviewTests(unittest.TestCase):
         fake.invoke.side_effect = [raw, AIMessage(content='{"verdict":"supported","keep":[1,3,4]}')]
         result = reviewed_summary(fake, rows, "总结")
         self.assertTrue(result.brief.startswith("开头。中间。结尾。"))
+        self.assertEqual(
+            result.markdown,
+            "开头。\n\n- 中间。\n- 结尾。\n\n> **关键时间点**  `00:00:00`",
+        )
         self.assertEqual([c["sources"][0]["id"] for c in result.claims], ["S0001", "S0003", "S0004"])
         for state, ids in [
             ("unsupported", [1, 3, 4]),
