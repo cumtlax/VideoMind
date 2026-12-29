@@ -5,19 +5,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from videomind.video.prepare import scene_times, subtitles
+from videomind.video.prepare import subtitles
 
 ROOT = Path(__file__).resolve().parent / "fixtures"
 
 
 class PrepareTests(unittest.TestCase):
-    def test_scene_text_and_cache(self):
-        with TemporaryDirectory() as tmp, chdir(tmp):
-            video = ROOT / "demo.mp4"
-            self.assertEqual(scene_times(video), [0, 12])
-            with patch("videomind.video.prepare.scan", side_effect=AssertionError):
-                self.assertEqual(scene_times(video), [0, 12])
-
     def test_embedded_and_external_priority(self):
         with TemporaryDirectory() as tmp, chdir(tmp):
             video = Path("clip.mkv")

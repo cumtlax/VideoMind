@@ -78,6 +78,61 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("旧记录", [row[5] for row in rows])
         self.assertEqual(sum(row[5] == text for row in rows), 4)
 
+    def test_fair_dispatch_and_concurrent_publish(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        from videomind.storage.accounts import Workspace, register
+
+        self.tasks.update(self.task, status="CANCELLED")
+        self.enterContext(patch.dict(os.environ, VIDEOMIND_USER_ACTIVE_TASKS="1"))
+        a, b = [Workspace(register(uuid4().hex, "test")["id"]) for _ in range(2)]
+
+        def task(owner):
+            cid = owner.create("测试")["id"]
+            return self.tasks.register(cid, str(uuid4()), "LOCAL", "测试", "v1")[1]
+
+        first, second, other = task(a), task(a), task(b)
+        self.assertEqual(self.tasks.pending_delivery(), [(first,1),(other,1)])
+        self.assertFalse(self.worker.publisher.submit(second))
+        with ThreadPoolExecutor(5) as pool:
+            self.assertEqual(sum(pool.map(self.worker.publisher.submit, [first]*5)),1)
+        self.queue.publish.assert_called_once()
+        self.assertEqual(self.tasks.pending_delivery(), [(other,1)])
+        self.assertTrue(self.worker.publisher.submit(other))
+        self.assertTrue(self.tasks.claim(first, 1))
+        self.assertFalse(self.worker.publisher.submit(second))
+        self.tasks.update(first, status="READY")
+        self.assertTrue(self.worker.publisher.submit(second))
+
+    def test_republish_inherits_stored_trace_id(self):
+        from videomind.core.observability import trace, trace_id
+
+        self.tasks.update(self.task,status="CANCELLED")
+        with trace() as origin:
+            _, task, _=self.tasks.register(self.session,str(uuid4()),"LOCAL","test","trace")
+        observed=[]
+        self.queue.publish.side_effect=lambda _: observed.append(trace_id()) or True
+        with trace() as other:
+            self.assertEqual(self.worker.publisher.republish_pending(),1)
+            self.assertEqual(trace_id(),other)
+        self.assertEqual(observed,[origin])
+        self.assertEqual(self.tasks.details(task).trace_id.hex,origin)
+
+    def test_publish_failure_and_expired_reservation(self):
+        from videomind.storage import dispatch
+
+        self.queue.publish.side_effect = OSError
+        with self.assertRaises(OSError):
+            self.worker.publisher.submit(self.task)
+        self.assertEqual(self.tasks.details(self.task).delivery_state,"PENDING")
+        self.assertTrue(dispatch.reserve(self.task,1))
+        self.assertFalse(dispatch.reserve(self.task,1))
+        with connection() as db:
+            db.execute("UPDATE video_tasks SET updated_at=now()-interval '61 seconds' WHERE id=%s",(self.task,))
+        self.queue.publish.side_effect = None
+        self.assertEqual(self.worker.publisher.republish_pending(),1)
+        self.assertEqual(self.tasks.details(self.task).delivery_state,"CONFIRMED")
+
     def test_transient_exhaustion_and_stale_delivery(self):
         def transient(*args, **kwargs):
             with connection() as db:

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import nullcontext
 from dataclasses import dataclass
 from urllib.parse import quote
 from uuid import UUID
 
 import pika
 
+from videomind.core.observability import span, span_id, trace, trace_id
+from videomind.storage import dispatch
 from videomind.storage.repositories import TaskRepository
 
 EXCHANGE = "videomind.workflow"
@@ -54,7 +57,7 @@ def rabbit_url() -> str:
     return f"amqp://{quote(user, safe='')}:{quote(password, safe='')}@127.0.0.1:5672/%2F"
 
 
-def consumer_count():
+def queue_status():
     """被动检查实际消费队列，不声明、不创建、不消费消息。"""
     params = pika.URLParameters(rabbit_url())
     params.socket_timeout = 2
@@ -62,10 +65,15 @@ def consumer_count():
     params.blocked_connection_timeout = 3
     broker = pika.BlockingConnection(params)
     try:
-        return broker.channel().queue_declare(queue=QUEUE, passive=True).method.consumer_count
+        state = broker.channel().queue_declare(queue=QUEUE, passive=True).method
+        return {"consumers":state.consumer_count, "ready_messages":state.message_count}
     finally:
         if broker.is_open:
             broker.close()
+
+
+def consumer_count():
+    return queue_status()["consumers"]
 
 
 class TaskQueue:
@@ -112,6 +120,8 @@ class TaskQueue:
                 body=message.body(),
                 mandatory=mandatory,
                 properties=pika.BasicProperties(
+                    correlation_id=trace_id(),
+                    headers={"vm-parent": span_id()} if span_id() else None,
                     delivery_mode=pika.DeliveryMode.Persistent,
                     content_type="application/json",
                 ),
@@ -132,17 +142,27 @@ class TaskPublisher:
     def submit(self, task_id: UUID, generation: int | None = None) -> bool:
         details = self.tasks.details(task_id)
         if not details:
+            if generation is not None:
+                return False
             raise ValueError(f"找不到视频任务：{task_id}")
-        generation = generation or details.generation
-        published = self.queue.publish(TaskMessage(task_id, generation))
-        if published:
-            self.tasks.mark_published(task_id, generation)
-        return published
+        generation = generation if generation is not None else details.generation
+        origin = (details.trace_id or task_id).hex
+        with (
+            nullcontext() if trace_id()==origin else trace(origin),
+            span("queue.publish", task_id=task_id, generation=generation) as meta,
+        ):
+            if not dispatch.reserve(task_id, generation):
+                meta["outcome"]="DEFERRED"
+                return False
+            published = False
+            try:
+                published = bool(self.queue.publish(TaskMessage(task_id, generation)))
+                meta["outcome"]="CONFIRMED" if published else "UNCONFIRMED"
+                if not published:
+                    meta["status"]="error"
+                return published
+            finally:
+                dispatch.finish(task_id, generation, published)
 
     def republish_pending(self, limit: int = 50) -> int:
-        count = 0
-        for task_id, generation in self.tasks.pending_delivery(limit):
-            if self.queue.publish(TaskMessage(task_id, generation)):
-                self.tasks.mark_published(task_id, generation)
-                count += 1
-        return count
+        return sum(self.submit(t, gen) for t, gen in self.tasks.pending_delivery(limit))

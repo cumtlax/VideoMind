@@ -77,6 +77,26 @@ def usage(events):
     }
 
 
+def stage_costs(events):
+    """按用途累计服务耗时。并行调用可重叠，不代表用户端的等待时间。"""
+    buckets = {}
+    for event in events:
+        if event["kind"] != "model":
+            continue
+        buckets.setdefault(event.get("stage") or "unknown", []).append(event)
+    return {
+        stage: {
+            **usage(group),
+            "elapsed_ms": round(sum(e.get("elapsed_ms", 0) for e in group), 2),
+            "errors": sum(e.get("status") == "error" for e in group),
+            "fast_calls": sum(bool(e.get("fast")) for e in group),
+            "reasoning_tokens": sum(e.get("reasoning_tokens") or 0 for e in group),
+            "cached_tokens": sum(e.get("cached_tokens") or 0 for e in group),
+        }
+        for stage, group in buckets.items()
+    }
+
+
 def ask(chat, question):
     reply = None
     error = None
@@ -148,9 +168,9 @@ def run_batch(rows, assets, root, folder, workers, vision):
     videos = {}
     for key in sorted({k for r in rows for k in r["video_ids"]}):
         v = load_video(root, key)
-        signature = sha256(json.dumps(v.evidence, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[
-            :16
-        ]
+        signature = sha256(
+            json.dumps(v.evidence, ensure_ascii=False, sort_keys=True).encode()
+        ).hexdigest()[:16]
         if (
             signature != assets[key]["evidence_hash"]
             or v.duration_ms != assets[key]["duration_ms"]
@@ -210,6 +230,7 @@ def write_reports(folder):
         "tool_calls": dict(Counter(e["name"] for t in turns for e in t["tools"])),
         "retrievals": sum(len(t["retrievals"]) for t in turns),
         "usage": usage([e for t in turns for e in t["model_calls"]]),
+        "by_model_stage": stage_costs(e for t in turns for e in t["model_calls"]),
         "latency_per_turn": latency(turns),
         "latency_per_case": latency(cases),
         "sum_elapsed_ms": round(sum(c["elapsed_ms"] for c in cases), 2),
@@ -243,6 +264,24 @@ def write_reports(folder):
             "",
         ]
     )
+    if summary["by_model_stage"]:
+        lines.extend(
+            [
+                "## 主模型调用审计",
+                "",
+                "耗时为各次调用的累计时间，并行部分有重叠。推理和缓存命中只统计服务已上报的数据，已包含在总用量中。",
+                "",
+                "|阶段|调用|失败|快速模式|输入|输出|推理|命中缓存|累计秒|",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for stage, costs in summary["by_model_stage"].items():
+            lines.append(
+                f"|{stage}|{costs['model_calls']}|{costs['errors']}|{costs['fast_calls']}|"
+                f"{costs['input_tokens']}|{costs['output_tokens']}|{costs['reasoning_tokens']}|"
+                f"{costs['cached_tokens']}|{costs['elapsed_ms'] / 1000:.2f}|"
+            )
+        lines.append("")
     if summary["latency_per_turn"]:
         latency_stats = summary["latency_per_turn"]
         lines.extend(
@@ -253,7 +292,9 @@ def write_reports(folder):
         )
     for c in cases:
         file = f"cases/{c['number']:04}-{c['id']}.json"
-        lines.extend([f"## {c['number']:03} · 视频 {' + '.join(c['video_ids'])} · [执行明细]({file})", ""])
+        lines.extend(
+            [f"## {c['number']:03} · 视频 {' + '.join(c['video_ids'])} · [执行明细]({file})", ""]
+        )
         if c.get("error"):
             lines.extend(["准备失败　" + c["error"], ""])
         for t in c["turns"]:
@@ -309,7 +350,9 @@ def unfinished(folder, rows):
 def main():
     load_environment()
     p = argparse.ArgumentParser()
-    p.add_argument("--root", type=Path, default=Path(os.getenv("VIDEOMIND_DATA_DIR") or "E:/VIDEOMIND_DATA"))
+    p.add_argument(
+        "--root", type=Path, default=Path(os.getenv("VIDEOMIND_DATA_DIR") or "E:/VIDEOMIND_DATA")
+    )
     p.add_argument("--dataset", required=True)
     p.add_argument("--vision", action="store_true")
     p.add_argument("--workers", type=int, choices=range(1, 9), default=2)

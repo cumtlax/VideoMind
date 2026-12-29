@@ -1,6 +1,5 @@
-"""本地字幕提取、语音转写和场景采样。"""
+"""本地字幕提取、媒体转换和语音转写。"""
 import json
-import math
 import subprocess
 import sys
 from pathlib import Path
@@ -90,56 +89,3 @@ def subtitles(video, explicit=None, model_name="fun-asr-realtime", refresh=False
         output.replace(speech)
         cache.record(folder.name,"字幕")
         return cues, speech
-
-
-def scan(video, duration):
-    # 每秒两张低分辨率 RGB 缩略图，逐段处理，按近期保留画面计算差异。
-    size = 64 * 36 * 3
-    last = None
-    times = []
-    for offset in range(0, math.ceil(duration), 120):
-        result = subprocess.run([
-            "ffmpeg", "-nostdin", "-v", "error", "-ss", str(offset), "-i", str(video.resolve()),
-            "-t", "120", "-map", "0:v:0", "-vf", "fps=2:round=up,scale=64:36",
-            "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"
-        ], capture_output=True, check=False, timeout=180)
-        if result.returncode:
-            raise ValueError("场景扫描失败，请检查视频流")
-        for i in range(0, len(result.stdout), size):
-            thumb = result.stdout[i:i+size]
-            t = offset + i // size / 2
-            if len(thumb) != size or t >= duration:
-                continue
-            if last is not None:
-                delta = sum(abs(a-b) for a, b in zip(last, thumb)) / size
-                if delta < 0.6 or (delta < 1.8 and t - times[-1] < 30):
-                    continue
-            times.append(t)
-            last = thumb
-    if not times:
-        raise ValueError("未检测到可用画面")
-    return times
-
-
-def scene_times(video, refresh=False, *, cached_only=False):
-    path = cache_dir(video) / "scenes.json"
-    if path.exists() and not refresh:
-        try:
-            times = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(times, list) and times and all(
-                isinstance(t, (float, int)) and 0 <= t < 360000 for t in times
-            ):
-                return times
-        except ValueError:
-            pass
-    if cached_only:
-        return []
-    duration = float(streams(video)["format"].get("duration", "0"))
-    if not 0 < duration < 360000:
-        raise ValueError("无法确定有效视频时长")
-    times = scan(video, duration)
-    with TemporaryDirectory(dir=path.parent) as tmp:
-        staged = Path(tmp) / "scenes.json"
-        staged.write_text(json.dumps(times), encoding="utf-8")
-        staged.replace(path)
-    return times

@@ -54,3 +54,4 @@ class TaskDetails:
     source_type: str
     media_path: str | None
     config_fingerprint: str
+    trace_id: UUID | None = None

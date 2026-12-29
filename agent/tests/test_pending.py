@@ -72,6 +72,39 @@ class PendingTests(unittest.TestCase):
         self.invoke.side_effect = [self.end]
         return self.cli.ask("90 到 100 秒讲了什么")
 
+    def test_resume_restores_trace_after_new_request(self):
+        from videomind.core.observability import trace, trace_id
+
+        with trace() as identifier:
+            self.queue()
+        req, = pending.waiting()
+        self.assertEqual(req.spec["trace_id"], identifier)
+        self.part(1)
+        observed=[]
+        def responder(_):
+            observed.append(trace_id())
+            return ("done", [], [])
+        with trace() as unrelated:
+            resume.scan(responder)
+            self.assertEqual(trace_id(),unrelated)
+        self.assertEqual(observed,[identifier])
+
+    def test_split_questions_resume_in_one_turn(self):
+        self.invoke.side_effect = [self.start, self.reply, self.end]
+        question = "1. 开头讲什么？2. 90 到 100 秒讲什么？"
+        waiting = self.chat.ask(question)
+        self.assertEqual(waiting.wait_status, "WAITING_FOR_VIDEO")
+        request, = pending.waiting()
+        self.assertEqual(len(request.spec["needs"][str(self.video)]), 2)
+        self.part(1)
+        self.invoke.side_effect = [self.start, self.reply, self.end, self.reply]
+        resume.scan(lambda req: resume.answer(req, lambda: self.chat.model))
+        turn, = self.chat.store.turns()
+        self.assertEqual(turn.question, question)
+        self.assertIn("1. 空值缓存", turn.answer)
+        self.assertIn("2. 空值缓存", turn.answer)
+        self.assertEqual([ref["item"] for ref in turn.evidence], [1, 2])
+
     def test_usage_includes_tools_review_and_resets(self):
         self.chat.trace = write_trace
         self.start.usage_metadata = {"input_tokens":1000,"output_tokens":12,"total_tokens":1012}

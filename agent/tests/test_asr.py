@@ -38,7 +38,9 @@ def event(i, start, end, text, final=True):
 
 def stream(*events):
     return httpx.Response(
-        200, headers={"Content-Type": "text/event-stream;charset=utf-8"}, content="".join(events).encode()
+        200,
+        headers={"Content-Type": "text/event-stream;charset=utf-8"},
+        content="".join(events).encode(),
     )
 
 
@@ -53,7 +55,9 @@ class CloudTests(unittest.TestCase):
             )
         )
         self.post = self.enterContext(patch("videomind.video.transcription.httpx.post"))
-        self.sleep = self.enterContext(patch("videomind.video.transcription.time.sleep"))
+        self.sleep = self.enterContext(
+            patch("videomind.video.transcription.time.sleep")
+        )
         self.pcm = b"\x01\x00" * 16000
 
     def run_block(self):
@@ -66,9 +70,13 @@ class CloudTests(unittest.TestCase):
             event(1, 40, 430, "第一句"),
             event(2, 520, 1020, "第二句"),
         )
-        self.assertEqual(self.run_block(), [(0.04, 0.43, "第一句"), (0.52, 1, "第二句")])
+        self.assertEqual(
+            self.run_block(), [(0.04, 0.43, "第一句"), (0.52, 1, "第二句")]
+        )
         call = self.post.call_args
-        self.assertTrue(call.args[0].startswith("https://dashscope.aliyuncs.com/api/v1/"))
+        self.assertTrue(
+            call.args[0].startswith("https://dashscope.aliyuncs.com/api/v1/")
+        )
         self.assertEqual(call.kwargs["headers"]["X-DashScope-SSE"], "enable")
         data = call.kwargs["json"]
         self.assertEqual(data["model"], "fun-asr-realtime")
@@ -78,10 +86,17 @@ class CloudTests(unittest.TestCase):
             self.assertEqual(wav.readframes(16000), self.pcm)
 
     def test_short_wav_retries_as_mp3_once(self):
-        self.post.side_effect = [httpx.Response(400), stream(event(1, 20, 1400, "尾段"))]
+        self.post.side_effect = [
+            httpx.Response(400),
+            stream(event(1, 20, 1400, "尾段")),
+        ]
         self.assertEqual(self.run_block(), [(0.02, 1, "尾段")])
         self.assertEqual(
-            [c.kwargs["json"]["parameters"]["format"] for c in self.post.call_args_list], ["wav", "mp3"]
+            [
+                c.kwargs["json"]["parameters"]["format"]
+                for c in self.post.call_args_list
+            ],
+            ["wav", "mp3"],
         )
         self.post.side_effect = [httpx.Response(400), httpx.Response(400)]
         with self.assertRaisesRegex(ValueError, "400"):
@@ -94,7 +109,9 @@ class CloudTests(unittest.TestCase):
             self.run_block()
         self.assertNotIn("fake-test-key", str(error.exception))
         self.assertTrue(
-            self.post.call_args.args[0].startswith("https://ws-test.cn-beijing.maas.aliyuncs.com/")
+            self.post.call_args.args[0].startswith(
+                "https://ws-test.cn-beijing.maas.aliyuncs.com/"
+            )
         )
         self.post.assert_called_once()
 
@@ -123,6 +140,104 @@ class CloudTests(unittest.TestCase):
                     segments.transcribe(0)
                 self.assertIsNone(segments.cached(0))
 
+    def test_vad_fails_closed_without_model_or_on_uncertain_audio(self):
+        from unittest.mock import Mock
+
+        import numpy as np
+        from videomind.video.vad import no_speech
+
+        with patch("videomind.video.vad._session", side_effect=OSError):
+            self.assertFalse(no_speech(self.pcm, 16000))
+        detector = Mock()
+        with patch("videomind.video.vad._session", return_value=detector):
+            detector.run.return_value = (np.array([0.01]), None)
+            self.assertTrue(no_speech(self.pcm, 16000))
+            detector.run.return_value = (np.array([0.3]), None)
+            self.assertFalse(no_speech(self.pcm, 16000))
+
+    def test_vad_skips_only_blocks_without_speech(self):
+        with (
+            TemporaryDirectory() as tmp,
+            patch("videomind.video.segments.no_speech", side_effect=[True, False]),
+            patch(
+                "videomind.video.segments.request_block", return_value=[(0, 1, "讲话")]
+            ) as request,
+        ):
+            stream = Segments(Path("video.mp4"), Path(tmp), 60, asr_model())
+            stream.detect_speech = True
+            self.assertEqual(stream._block(0, 0, self.pcm * 30, 16000), [])
+            self.assertEqual(
+                stream._block(0, 480000, self.pcm * 30, 16000), [(0, 1, "讲话")]
+            )
+            request.assert_called_once()
+
+    def test_empty_400_requires_independent_vad(self):
+        from videomind.video.transcription import AudioRejected
+
+        self.post.return_value = httpx.Response(
+            400, json={}, headers={"x-request-id": "empty-1"}
+        )
+        with patch("videomind.video.transcription.no_speech", return_value=True):
+            self.assertEqual(self.run_block(), [])
+        with (
+            patch("videomind.video.transcription.no_speech", return_value=False),
+            self.assertRaisesRegex(AudioRejected, "empty-1"),
+        ):
+            self.run_block()
+
+    def test_diagnostics_are_redacted_and_config_errors_stop(self):
+        from videomind.video.media import InvalidMedia
+
+        self.post.return_value = httpx.Response(
+            400,
+            json={
+                "code": "InvalidModel",
+                "request_id": "rid-test",
+                "message": "unknown model fake-test-key data:audio/mp3;base64,secret",
+            },
+        )
+        with self.assertRaises(InvalidMedia) as caught:
+            self.run_block()
+        message = str(caught.exception)
+        self.assertIn("InvalidModel", message)
+        self.assertIn("rid-test", message)
+        self.assertNotIn("fake-test-key", message)
+        self.assertNotIn("secret", message)
+        self.post.assert_called_once()
+
+    def test_checkpoint_resume_recovers_only_rejected_interval(self):
+        from videomind.video.transcription import AudioRejected, BlockError
+
+        calls = []
+
+        def request(pcm, rate, model):
+            seconds = len(pcm) // (2 * rate)
+            calls.append(seconds)
+            if len(calls) in (2, 4):
+                raise AudioRejected("HTTP 400 request_id=sample")
+            return [(0.1, 0.9, "测试")]
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch("videomind.video.segments.request_block", side_effect=request),
+        ):
+            source = Path(tmp) / "input.wav"
+            with wave.open(str(source), "wb") as wav:
+                wav.setparams((1, 2, 16000, 0, "NONE", ""))
+                wav.writeframes(self.pcm * 90)
+            segments = Segments(source, Path(tmp), 90, asr_model())
+            with self.assertRaisesRegex(BlockError, "00:00:40.000"):
+                segments.transcribe(0)
+            self.assertIsNone(segments.cached(0))
+            self.assertEqual(calls, [30, 30, 10, 10, 10, 30])
+            rows = segments.transcribe(0, compensate=True)
+            self.assertEqual(calls[6:], [5, 5])
+            self.assertEqual(
+                [r.start for r in rows], [0.1, 30.1, 40.1, 45.1, 50.1, 60.1]
+            )
+            self.assertEqual(rows, segments.cached(0))
+            self.assertFalse(list(segments.folder.glob("block-*.json")))
+
     def test_network_retry_and_word_timing(self):
         row = {
             "sentence_id": 1,
@@ -131,15 +246,27 @@ class CloudTests(unittest.TestCase):
             "end_time": 980,
             "sentence_end": True,
             "words": [
-                {"text": "你好", "punctuation": "。", "begin_time": 20, "end_time": 400},
-                {"text": "再见", "punctuation": "。", "begin_time": 500, "end_time": 980},
+                {
+                    "text": "你好",
+                    "punctuation": "。",
+                    "begin_time": 20,
+                    "end_time": 400,
+                },
+                {
+                    "text": "再见",
+                    "punctuation": "。",
+                    "begin_time": 500,
+                    "end_time": 980,
+                },
             ],
         }
         self.post.side_effect = [
             httpx.RemoteProtocolError("closed"),
             httpx.Response(200, json={"output": {"sentence": row}}),
         ]
-        self.assertEqual(self.run_block(), [(0.02, 0.4, "你好。"), (0.5, 0.98, "再见。")])
+        self.assertEqual(
+            self.run_block(), [(0.02, 0.4, "你好。"), (0.5, 0.98, "再见。")]
+        )
 
     def test_full_audio_offsets_and_retry(self):
         self.post.side_effect = [
@@ -157,7 +284,8 @@ class CloudTests(unittest.TestCase):
             out = path.with_suffix(".srt")
             transcribe(path, out, asr_model())
             self.assertEqual(
-                [(c.start, c.end) for c in read_srt(out)], [(0.1, 0.9), (30.2, 30.8), (60.3, 60.9)]
+                [(c.start, c.end) for c in read_srt(out)],
+                [(0.1, 0.9), (30.2, 30.8), (60.3, 60.9)],
             )
             self.assertEqual(self.post.call_count, 5)
             self.assertEqual(self.sleep.call_count, 2)

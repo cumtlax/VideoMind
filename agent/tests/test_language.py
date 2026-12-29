@@ -15,7 +15,6 @@ from videomind.cli.app import VideoMindCLI
 from videomind.context.session import ToolContext
 from videomind.core.evidence import clean_answer
 from videomind.core.tools import build_tools
-from videomind.generation.demo import generate_demo
 from videomind.generation.overview import reviewed_summary, write_note
 from videomind.storage.models import SessionVideo
 from videomind.video.captions import CaptionLinks, caption_tracks, choose_track
@@ -106,7 +105,7 @@ class LanguageTests(unittest.TestCase):
         self.assertIn("笔记", text)
         self.assertIn("怎么做", text)
 
-    def test_titles_ocr_and_demo(self):
+    def test_titles_and_ocr(self):
         row = SessionVideo(
             uuid4(), "视频标题", 30000, uuid4(), "READY", "READY", 1, 1, None, [[0, 30000]], "LOCAL", True
         )
@@ -120,13 +119,6 @@ class LanguageTests(unittest.TestCase):
             patch.object(ctx, "prepare_frames", return_value=[0]),
         ):
             self.assertIn("画面文字：为什么", frames.invoke({"timestamps": [0]}))
-        demo = generate_demo(
-            "二分查找",
-            model=None,
-            cues=[Cue("S0001", 0, 1, "二分查找为什么有效")],
-            output_dir=Path(self.enterContext(TemporaryDirectory())),
-        )
-        self.assertIn("二分查找为什么有效", demo.read_text("utf8"))
 
     def test_notifications_and_history(self):
         cli = VideoMindCLI.__new__(VideoMindCLI)

@@ -21,13 +21,23 @@ from videomind.storage.models import SessionVideo
 from videomind.storage.repositories import TaskRepository
 from videomind.workflow.pipeline import VideoWorkflow
 
-from evaluation.runner import ask, paper, solve, unfinished, usage, write_reports
+from evaluation.runner import (
+    ask,
+    paper,
+    solve,
+    stage_costs,
+    unfinished,
+    usage,
+    write_reports,
+)
 from evaluation.sources import Video
 from evaluation.workspace import attach
 
 
 def reply(text):
-    return AIMessage(content=text, usage_metadata={"input_tokens": 8, "output_tokens": 2, "total_tokens": 10})
+    return AIMessage(
+        content=text, usage_metadata={"input_tokens": 8, "output_tokens": 2, "total_tokens": 10}
+    )
 
 
 class RunnerTests(unittest.TestCase):
@@ -68,6 +78,55 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(usage(events)["total_tokens"], 10)
         self.assertNotIn("secret", str(events))
 
+    def test_stage_costs_preserve_unmetered_calls_and_exclude_vision(self):
+        result = stage_costs(
+            [
+                {
+                    "kind": "model",
+                    "stage": "plan",
+                    "elapsed_ms": 5,
+                    "fast": True,
+                    "input_tokens": 7,
+                    "output_tokens": 3,
+                    "reasoning_tokens": 2,
+                    "cached_tokens": 3,
+                },
+                {"kind": "model", "stage": "plan", "status": "error", "elapsed_ms": 8},
+                {"kind": "model", "input_tokens": 11, "output_tokens": 2},
+                {"kind": "vision", "input_tokens": 100, "output_tokens": 22},
+            ]
+        )
+        self.assertEqual(set(result), {"plan", "unknown"})
+        phase = result["plan"]
+        self.assertEqual((phase["elapsed_ms"], phase["total_tokens"], phase["errors"]), (13, 10, 1))
+        self.assertEqual(
+            (phase["unmetered_calls"], phase["fast_calls"], phase["cached_tokens"]), (1, 1, 3)
+        )
+
+    def test_audit_fast_mode_is_scoped_and_no_prompt_is_logged(self):
+        from langchain_core.messages import HumanMessage
+        from videomind.core.runtime import invoke_at
+
+        client = Mock(
+            model_name="deepseek-flash", openai_api_base="https://api.deepseek.com", extra_body=None
+        )
+        client.invoke.return_value = reply("private response")
+        traced = []
+        model = MeteredModel(client, Usage())
+        model.context.trace = lambda *args: traced.append(str(args))
+        with capture() as events:
+            for key in ("plan", "evidence_review", "synthesis"):
+                invoke_at(model, key, [HumanMessage(content="private request")])
+            client.openai_api_base = "https://api.deepseek.com.example.invalid"
+            invoke_at(model, "plan", [])
+        self.assertEqual([e["fast"] for e in events], [True, False, False, False])
+        self.assertEqual([e["stage"] for e in events], ["plan", "evidence_review", "synthesis", "plan"])
+        self.assertNotIn("private", str(events) + str(traced))
+        self.assertEqual(
+            client.invoke.call_args_list[0].kwargs["extra_body"]["thinking"]["type"], "disabled"
+        )
+        self.assertEqual(client.invoke.call_args_list[-1].kwargs, {})
+
     def test_concurrent_trace_isolation(self):
         def call(q):
             with capture() as events, measure("tool", call_id=q, name="search_video"):
@@ -101,7 +160,8 @@ class RunnerTests(unittest.TestCase):
         with (
             patch("videomind.context.session.SegmentRepository.evidence", return_value=rows),
             patch(
-                "videomind.context.session.search", return_value=SearchResult(rows, "hybrid", {"BM25": [sid]})
+                "videomind.context.session.search",
+                return_value=SearchResult(rows, "hybrid", {"BM25": [sid]}),
             ),
             capture() as events,
         ):

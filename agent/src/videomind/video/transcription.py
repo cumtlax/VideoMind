@@ -3,6 +3,8 @@
 import base64
 import io
 import json
+import logging
+import re
 import subprocess
 import sys
 import time
@@ -11,7 +13,10 @@ import wave
 import httpx
 
 from videomind.config import asr_settings
+from videomind.core.resources import slot
+from videomind.core.telemetry import measure
 from videomind.video.media import InvalidMedia, stamp
+from videomind.video.vad import no_speech
 
 STEP = 90
 REQUEST_SECONDS = 30
@@ -31,12 +36,18 @@ def timed_phrases(row, start, end, text):
         if not isinstance(word, dict):
             return fallback
         a, b = word.get("begin_time"), word.get("end_time")
-        if type(a) is not int or type(b) is not int or not start <= a / 1000 < b / 1000 <= end:
+        if (
+            type(a) is not int
+            or type(b) is not int
+            or not start <= a / 1000 < b / 1000 <= end
+        ):
             return fallback
         a, b = a / 1000, b / 1000
         if a < last or not isinstance(word.get("text"), str):
             return fallback
-        if phrase and (a - last >= 1 or phrase.rstrip().endswith(("。", "！", "？", ".", "!", "?"))):
+        if phrase and (
+            a - last >= 1 or phrase.rstrip().endswith(("。", "！", "？", ".", "!", "?"))
+        ):
             groups.append((first, last, phrase.strip()))
             phrase = ""
         if not phrase:
@@ -55,7 +66,11 @@ def timed_phrases(row, start, end, text):
 
 def parse_response(response, duration):
     if "text/event-stream" in response.headers.get("content-type", ""):
-        records = (line[5:].strip() for line in response.iter_lines() if line.startswith("data:"))
+        records = (
+            line[5:].strip()
+            for line in response.iter_lines()
+            if line.startswith("data:")
+        )
     else:
         records = [response.text]
     sentences = {}
@@ -99,6 +114,62 @@ def parse_response(response, duration):
     return sorted(part for group in sentences.values() for part in group)
 
 
+LOG = logging.getLogger(__name__)
+
+
+class BlockError(ValueError):
+    """仅当前音频块失败，其他分段可以继续处理。"""
+
+
+class AudioRejected(BlockError):
+    """400 且可能与音频长度或编码有关。"""
+
+
+def error_info(response, key):
+    # 只保留服务端诊断字段，不打印请求、原始响应或音频。
+    try:
+        data = response.json()
+        if not isinstance(data, dict):
+            data = {}
+    except ValueError:
+        data = {}
+    if not data and "text/event-stream" in response.headers.get("content-type", ""):
+        for line in response.iter_lines():
+            if line.startswith("data:"):
+                try:
+                    event = json.loads(line[5:])
+                except ValueError:
+                    continue
+                if isinstance(event, dict):
+                    data = event
+                    if data.get("code") or data.get("error"):
+                        break
+    error = data.get("error")
+    if not isinstance(error, dict):
+        error = {}
+
+    def safe(value, limit):
+        if not isinstance(value, str):
+            return ""
+        value = value.replace(key, "***")
+        value = re.sub(
+            r"(?i)bearer\s+\S+|sk-[\w-]+|data:audio/\S+|https?://\S+|[A-Za-z0-9+/=]{64,}",
+            "***",
+            value,
+        )
+        return " ".join(value.split())[:limit]
+
+    code = safe(data.get("code") or error.get("code"), 48)
+    rid = safe(
+        data.get("request_id")
+        or error.get("request_id")
+        or response.headers.get("x-request-id"),
+        56,
+    )
+    message = safe(data.get("message") or error.get("message"), 120)
+    return f"百炼 ASR HTTP {response.status_code} code={code or '-'} request_id={rid or '-'} {message}".strip()
+
+
 def request_block(pcm, rate, model, *, force_mp3=False):
     if not any(pcm):
         return []
@@ -128,7 +199,8 @@ def request_block(pcm, rate, model, *, force_mp3=False):
                 "pipe:1",
             ],
             input=pcm,
-            capture_output=True, check=False,
+            capture_output=True,
+            check=False,
             timeout=60,
         )
         if encoded.returncode or not encoded.stdout:
@@ -144,7 +216,12 @@ def request_block(pcm, rate, model, *, force_mp3=False):
     payload = {
         "model": model,
         "input": {
-            "messages": [{"role": "user", "content": [{"audio": f"data:audio/{fmt};base64," + audio}]}]
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [{"audio": f"data:audio/{fmt};base64," + audio}],
+                }
+            ]
         },
         "parameters": {"format": fmt, "vad_enabled": True},
         "resources": [],
@@ -152,9 +229,16 @@ def request_block(pcm, rate, model, *, force_mp3=False):
     headers = {"Authorization": "Bearer " + key, "X-DashScope-SSE": "enable"}
     for attempt in range(3):
         try:
-            response = httpx.post(
-                host + PATH, headers=headers, json=payload, timeout=120, follow_redirects=False
-            )
+            with measure("asr", model=model) as event, slot("ASR", event):
+                response = httpx.post(
+                    host + PATH,
+                    headers=headers,
+                    json=payload,
+                    timeout=120,
+                    follow_redirects=False,
+                )
+                if event is not None:
+                    event["http_status"] = response.status_code
         except httpx.HTTPError:
             if attempt == 0:
                 time.sleep(1)
@@ -163,26 +247,79 @@ def request_block(pcm, rate, model, *, force_mp3=False):
         status = response.status_code
         if status == 200:
             return parse_response(response, duration)
+        detail = error_info(response, key)
+        if status == 400:
+            LOG.warning("%s (%s, %.3fs)", detail, fmt, duration)
+        if status == 400 and any(
+            token in detail.lower()
+            for token in (
+                "invalidmodel",
+                "modelnotfound",
+                "invalidapikey",
+                "accessdenied",
+                "permission",
+                "unsupportedmodel",
+                "inappropriate",
+                "datasafe",
+                "quota",
+            )
+        ):
+            raise InvalidMedia(detail)
+        if status == 400 and response.content.strip() == b"{}" and no_speech(pcm, rate):
+            LOG.info("本地 VAD 未检测到人声，保留空字幕区间")
+            return []
         if status == 400 and fmt == "wav":
             # 短尾段 WAV 可能被拒绝。只重编码本块，保留原始时长，不重复提交整段。
-            return request_block(pcm,rate,model,force_mp3=True)
+            return request_block(pcm, rate, model, force_mp3=True)
+        if status == 400:
+            raise AudioRejected(detail)
         if status in (401, 403):
-            raise InvalidMedia(f"百炼 ASR 鉴权失败（{status}），请检查北京地域 DASHSCOPE_API_KEY 和模型权限。")
+            raise InvalidMedia(
+                f"百炼 ASR 鉴权失败（{status}），请检查北京地域 DASHSCOPE_API_KEY 和模型权限。"
+            )
         if attempt == 2 or (status != 429 and status < 500):
-            raise ValueError(f"百炼 ASR 请求失败（HTTP {status}），请检查模型、音频及服务额度。")
+            if 400 <= status < 500 and status != 429:
+                raise InvalidMedia(detail)
+            raise ValueError(detail)
         time.sleep(2**attempt)
 
 
-def recognize(model, wav, *, trace=False, origin=0):
+def recognize(model, wav, *, trace=False, origin=0, process=None, max_frames=None):
     rate = wav.getframerate()
     if (rate, wav.getnchannels(), wav.getsampwidth()) != (16000, 1, 2):
         raise ValueError("需要 16 kHz 单声道 16 位 WAV")
-    for offset in range(0, wav.getnframes(), REQUEST_SECONDS * rate):
+    failed = None
+    # FFmpeg 重采样可能越过分段右边界几个采样点。仅截去范围外数据。
+    total = wav.getnframes()
+    if max_frames is not None:
+        total = min(total, max_frames)
+    block = REQUEST_SECONDS * rate
+    offset = 0
+    while offset < total:
+        remaining = total - offset
+        count = min(block, remaining)
+        # 真正的末尾不足半秒时，从上一块借样本，不丢音频且不超过接口上限。
+        if block < remaining < block + rate // 2:
+            count = remaining - rate // 2
         if trace:
             print(f"百炼 {model} · {stamp(origin + offset / rate)}", file=sys.stderr)
-        pcm = wav.readframes(REQUEST_SECONDS * rate)
-        for start, end, text in request_block(pcm, rate, model):
+        pcm = wav.readframes(count)
+        try:
+            rows = (
+                process(offset, pcm, rate)
+                if process
+                else request_block(pcm, rate, model)
+            )
+        except BlockError as exc:
+            if not process:
+                raise
+            failed = failed or exc
+            rows = ()
+        for start, end, text in rows:
             yield offset / rate + start, offset / rate + end, text
+        offset += count
+    if failed:
+        raise failed
 
 
 def transcribe(audio, output, model_name):

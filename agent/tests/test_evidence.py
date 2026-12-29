@@ -37,7 +37,18 @@ class EvidenceTests(unittest.TestCase):
     def setUp(self):
         self.rows = [
             SessionVideo(
-                uuid4(), title, 30000, uuid4(), "READY", "READY", 1, 1, None, [[0, 30000]], "LOCAL", False
+                uuid4(),
+                title,
+                30000,
+                uuid4(),
+                "READY",
+                "READY",
+                1,
+                1,
+                None,
+                [[0, 30000]],
+                "LOCAL",
+                False,
             )
             for title in ["连接池", "超时"]
         ]
@@ -61,6 +72,730 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(len(self.agent.evidence), 1)
         self.assertEqual(self.model.invoke.call_count, 2)
 
+    def test_introduction_after_accidental_read(self):
+        self.calls.side_effect = [
+            read("1"),
+            AIMessage(content='{"chat":"我是 VideoMind。"}'),
+        ]
+        self.model.invoke.return_value = verdict("chat")
+        self.assertEqual(self.agent.ask("你好，介绍你自己"), "我是 VideoMind。")
+        self.assertFalse(self.agent.evidence)
+        self.assertNotIn("20个连接", str(self.model.invoke.call_args))
+
+    def test_visual_evidence_after_caption_reads(self):
+        import os
+
+        self.ctx.vision = True
+        self.calls.side_effect = [
+            read("1"),
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "b", "name": "get_video_content", "args": {"start_ms": 1}}],
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "f", "name": "get_frames", "args": {"timestamps": [2]}}],
+            ),
+            reply("白板", "F3"),
+        ]
+        with (
+            patch.dict(os.environ, DASHSCOPE_VISION_ENABLED="true"),
+            patch("videomind.core.tools.frame_evidence", return_value=[(2, "白板")]),
+        ):
+            self.assertEqual(self.agent.ask("画面里有什么"), "白板")
+        self.assertEqual(self.agent.evidence[0]["type"], "FRAME")
+
+    def test_location_is_derived_from_verified_cue(self):
+        self.calls.side_effect = [read("1"), AIMessage(content='{"location":"S0001"}')]
+        self.assertEqual(
+            self.agent.ask("什么时候提到连接池？"),
+            "字幕范围 00:00:00–00:00:08。仅凭这段字幕无法精确到秒。",
+        )
+        self.assertEqual(self.agent.evidence[0]["end_ms"], 8000)
+
+    def test_recommendation_requires_real_title(self):
+        self.calls.side_effect = [
+            AIMessage(content='{"recommend":"2","topic":"虚构话题"}'),
+            AIMessage(content='{"recommend":"1","topic":"连接池"}'),
+        ]
+        self.assertIn("《连接池》", self.agent.ask("想学连接池，推荐哪一个？"))
+        self.records.assert_not_called()
+
+    def test_exercise_context_only_for_standalone_reasoning(self):
+        from videomind.core.evidence import review
+
+        previous = {"question": "出一道练习题", "answer": "从六个元素中任选三个"}
+        self.model.invoke.return_value = AIMessage(content='{"facts":true,"analysis":true}')
+        review(self.model, "答案呢", [], previous=previous, analysis={"knowledge": "20 种"})
+        payload = json.loads(self.model.invoke.call_args.args[0][-1].content)
+        self.assertEqual(payload["exercise_context"], previous["answer"])
+        self.assertEqual(payload["previous_question"], previous["question"])
+
+    def test_compare_duration_keeps_milliseconds_and_orders_by_length(self):
+        from dataclasses import replace
+
+        self.rows[:] = [
+            replace(self.rows[0], duration_ms=271680),
+            replace(self.rows[1], duration_ms=466581),
+        ]
+        tool = self.agent.by_name["load_video"]
+        for args in ({"video_id": "all"}, {"video_id": "2", "compare_to": "1"}):
+            text = tool.invoke({"action": "duration", **args})
+            self.assertIn("03:14.901", text)
+            self.assertIn("3 分 15 秒", text)
+            self.assertIn("《超时》更长", text)
+        self.rows[0] = replace(self.rows[0], duration_ms=None)
+        self.assertIn("暂时无法计算", tool.invoke({"action": "duration", "video_id": "all"}))
+        self.records.assert_not_called()
+
+    def test_frame_binding_requires_matching_visible_task_time_and_observation(self):
+        from videomind.core.evidence import bind_frame
+
+        seen = {
+            "S0001": Cue("S0001", 9, 9.001, "白板"),
+            "F2": Cue("F2", 9, 9, "画面描述：白板"),
+        }
+        meta = {"video_id": "v", "task_id": "t", "start_ms": 9000}
+        for change in (
+            {"task_id": "other"},
+            {"video_id": "other"},
+            {"start_ms": 9100},
+            {},
+        ):
+            refs = {
+                "S0001": dict(meta, type="FRAME_DESCRIPTION"),
+                "F2": dict(meta, type="FRAME", **change),
+            }
+            ref = {"id": "S0001"}
+            bind_frame(ref, seen, refs)
+            self.assertEqual(ref["id"], "S0001" if change else "F2")
+        for invalid in (
+            {"S0001": seen["S0001"]},
+            dict(seen, F2=Cue("F2", 9, 9, "黑板")),
+        ):
+            ref = {"id": "S0001"}
+            bind_frame(ref, invalid, refs)
+            self.assertEqual(ref["id"], "S0001")
+
+    def test_frame_retry_must_be_verified_and_visible(self):
+        row = self.rows[0]
+        self.ctx.seen["F1"] = Cue("F1", 5, 5, "画面描述：桌子")
+        self.ctx.record(row, "F1", "FRAME", 5000, 5000)
+        self.ctx.touched.add(row.id)
+        self.ctx.visible = set()
+        self.assertIsNone(self.agent._recover_frame("看到了什么？"))
+        self.model.invoke.assert_not_called()
+        self.ctx.visible = {"F1"}
+        draft = AIMessage(content='{"id":"F1","answer":"桌子"}')
+        self.model.invoke.side_effect = [
+            draft,
+            verdict("unsupported"),
+            draft,
+            verdict("supported"),
+        ]
+        self.assertIsNone(self.agent._recover_frame("看到了什么？"))
+        self.assertFalse(self.agent.evidence)
+        self.assertEqual(self.agent._recover_frame("看到了什么？"), "桌子")
+        self.assertEqual(self.agent.evidence[0]["start_ms"], 5000)
+
+    def test_scoped_summary_keeps_session_order_and_distinct_sources(self):
+        from videomind.generation.overview import Overview
+
+        self.calls.return_value = AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "id": n,
+                    "name": "create_output",
+                    "args": {"type": "summary", "video_id": n, "compact": True},
+                }
+                for n in ("2", "1")
+            ],
+        )
+
+        def overview(model, cues, question, **kwargs):
+            self.assertNotIn("两个视频", question)
+            body = cues[0].text
+            return Overview(
+                body + "\n关键时间点 00:00",
+                claims=({"answer": body, "sources": [{"id": "S0001", "quote": body}]},),
+            )
+
+        with (
+            patch(
+                "videomind.core.tools.SegmentRepository.transcript",
+                side_effect=[[(uuid4(), "ASR", 0, 1000, t)] for t in ("超时处理", "复用连接")],
+            ),
+            patch("videomind.core.tools.reviewed_summary", side_effect=overview),
+        ):
+            result = self.agent.ask("这两个视频分别讲了什么？各用一句话。")
+        self.assertEqual(result, "视频 1 · 连接池\n复用连接\n\n视频 2 · 超时\n超时处理")
+        self.assertEqual({e["video_id"] for e in self.agent.evidence}, {str(r.id) for r in self.rows})
+
+    def test_original_numbers_and_batched_review(self):
+        self.calls.return_value = AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "id": "time",
+                    "name": "load_video",
+                    "args": {"action": "duration", "video_id": "1"},
+                }
+            ],
+        )
+        self.model.invoke.side_effect = [
+            AIMessage(content='{"issues":[9]}'),
+            AIMessage(content='{"issues":[]}'),
+        ]
+        output = self.agent.ask("逐项回答：" + " ".join(f"{i}. 视频多长？" for i in range(7, 21)))
+        lines = output.splitlines()
+        self.assertEqual([int(line.split(".")[0]) for line in lines], list(range(7, 21)))
+        self.assertIn("一致性检查", lines[2])
+        self.assertIn("00:00:30", lines[3])
+        self.assertEqual(self.model.invoke.call_count, 2)
+
+    def test_assembly_handles_missing_duplicates_and_conflicts(self):
+        from videomind.core.assembly import integrate_answers
+        from videomind.core.planner import split_questions
+
+        self.assertEqual(split_questions("他找到食材了吗？为什么没买？"), ("", []))
+        result = integrate_answers([(7, "甲"), (7, "甲"), (9, "乙"), (9, "丙")], 7, 3)
+        self.assertEqual(result.count("甲"), 1)
+        self.assertIn("8. 这一项暂无", result)
+        self.assertIn("9. 这一项的结果不一致", result)
+
+    def test_frame_position_must_match_and_duration_needs_evidence(self):
+        frame = Cue("F1", 20, 20, "一把刀")
+        for text in ("约20秒时手里有刀", "1分20秒时手里有刀", "用刀切20秒"):
+            with self.subTest(text=text):
+                data = {"answer": text, "sources": [{"id": "F1"}]}
+                if text.startswith("约"):
+                    self.assertEqual(validate(data, {"F1": frame})[0], text)
+                else:
+                    with self.assertRaises(ValueError):
+                        validate(data, {"F1": frame})
+
+    def test_position_and_conditional_duration_in_same_cue(self):
+        quote = "快洗需40分钟。标准洗需要2个小时。"
+        sources = {"S1": Cue("S1", 96.76, 120, quote)}
+        for text in (
+            "1分50秒附近，标准洗需要2小时",
+            "标准洗需要40分钟",
+            "标准洗需要3小时",
+        ):
+            claim = {"answer": text, "sources": [{"id": "S1", "quote": quote}]}
+            if text.startswith("1分"):
+                self.assertEqual(validate(claim, sources, question="标准洗多久？")[0], text)
+            else:
+                with self.assertRaises(ValueError):
+                    validate(claim, sources, question="标准洗多久？")
+
+    def test_summary_failure_does_not_discard_other_video(self):
+        from videomind.generation.overview import Overview, SummaryValidationError
+
+        self.calls.return_value = AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "id": k,
+                    "name": "create_output",
+                    "args": {"type": "summary", "video_id": k},
+                }
+                for k in ("1", "2")
+            ],
+        )
+        records = [(uuid4(), "ASR", 0, 1000, "介绍超时")]
+        overview = Overview(
+            "介绍超时",
+            claims=(
+                {
+                    "answer": "介绍超时",
+                    "sources": [{"id": "S0001", "quote": "介绍超时"}],
+                },
+            ),
+        )
+        with (
+            patch(
+                "videomind.core.tools.SegmentRepository.transcript",
+                return_value=records,
+            ),
+            patch(
+                "videomind.core.tools.reviewed_summary",
+                side_effect=[SummaryValidationError("internal claims"), overview],
+            ),
+        ):
+            result = self.agent.ask("分别概括两段视频")
+        self.assertIn("介绍超时", result)
+        self.assertIn("复核未通过", result)
+        self.assertNotIn("internal", result)
+        self.assertEqual(self.agent.evidence[0]["video_id"], str(self.rows[1].id))
+
+    def test_batch_verifies_each_answer_and_keeps_good_siblings(self):
+        self.ctx.current_video_id = self.rows[1].id
+        self.calls.side_effect = [
+            read(""),
+            reply("最多20个连接", "S0001"),
+            read(""),
+            *[reply("允许重试", "S0001")] * 3,
+            read(""),
+            reply("不允许重试", "S0001"),
+        ]
+        self.model.invoke.side_effect = [
+            verdict("supported"),
+            verdict("unsupported"),  # 同一份被拒绝的草稿不重复计费
+            AIMessage(content="{}"),  # 仅使用可见资料补证仍无解
+            verdict("supported"),
+            AIMessage(content='{"issues":[]}'),
+        ]
+        result = self.agent.ask("关于连接池：1. 上限？2. 是否重试？3. 限制？")
+        self.assertTrue(result.startswith("1. 最多20个连接\n2. 现有资料未能核实"))
+        self.assertIn("\n3. 不允许重试", result)
+        self.assertEqual([ref["item"] for ref in self.agent.evidence], [1, 3])
+        self.assertEqual(self.model.invoke.call_count, 5)
+        self.assertEqual(
+            [call.args[1] for call in self.records.call_args_list],
+            [self.rows[0].task_id] * 3,
+        )
+
+    def test_conflict_repair_verifies_against_visible_sources(self):
+        self.calls.side_effect = [
+            read("1"),
+            reply("上限20", "S0001"),
+            read("1"),
+            reply("不允许重试", "S0001"),
+        ]
+        self.model.invoke.side_effect = [
+            verdict("supported"),
+            verdict("supported"),
+            AIMessage(content='{"issues":[1]}'),
+            AIMessage(content='{"claims":[{"answer":"最多20个连接","sources":[{"id":"S0001"}]}]}'),
+            verdict("supported"),
+            AIMessage(content='{"issues":[]}'),
+        ]
+        result = self.agent.ask("1. 上限？2. 能重试吗？")
+        self.assertIn("1. 最多20个连接", result)
+        self.assertEqual([r["item"] for r in self.agent.evidence], [1, 2])
+
+    def test_repeated_conflict_only_publishes_verified_subset(self):
+        self.calls.side_effect = [
+            read("1"),
+            reply("最多20个连接", "S0001"),
+            read("1"),
+            reply("不允许重试", "S0001"),
+        ]
+        conflict = AIMessage(content='{"issues":[1]}')
+        subset = AIMessage(content='{"claims":[{"answer":"上限20","sources":[{"id":"S0001"}]}]}')
+        self.model.invoke.side_effect = [
+            verdict("supported"),
+            verdict("supported"),
+            conflict,
+            subset,
+            verdict("supported"),
+            conflict,
+            subset,  # 相同事实已核实，局部标记后的批次仍须核对
+            AIMessage(content='{"issues":[]}'),
+        ]
+        result = self.agent.ask("1. 连接数和超时？2. 能重试吗？")
+        self.assertIn("（部分核实）上限20", result)
+        self.assertIn("2. 不允许重试", result)
+        self.assertEqual([r["item"] for r in self.agent.evidence], [1, 2])
+
+    def test_comparison_gaps_are_limited_to_one_per_planned_video(self):
+        from videomind.core.planner import missing_facts
+
+        self.model.invoke.return_value = AIMessage(
+            content=json.dumps(
+                {
+                    "missing": [
+                        {"video": 2, "question": "补查另一主题"},
+                        {"video": 2, "question": "重复"},
+                        {"video": 5, "question": "其他会话"},
+                    ]
+                }
+            )
+        )
+        result = missing_facts(self.model, "比较", {2: "甲", 3: "乙", 4: "丙"}, {2: "部分答案"})
+        self.assertEqual(result, {2: "补查另一主题"})
+
+    def test_comparison_uses_real_numbers_and_never_relabels_missing_sources(self):
+        self.rows.insert(
+            0,
+            self.rows[0].__class__(
+                uuid4(),
+                "其他",
+                30000,
+                uuid4(),
+                "READY",
+                "READY",
+                1,
+                1,
+                None,
+                [[0, 30000]],
+                "LOCAL",
+                False,
+            ),
+        )
+        self.calls.return_value = AIMessage(
+            content='{"comparison":[{"video":2,"question":"上限？"},{"video":3,"question":"多久？"}]}'
+        )
+        ask = VideoAgent.ask
+
+        def scoped(agent, question, *args, **kw):
+            agent.tool_log = []
+            row = agent.context.select()
+            self.assertEqual(set(agent.by_name), {"get_video_content", "get_frames", "search_video"})
+            with self.assertRaises(ValueError):
+                agent.context.select("1")
+            if question == "上限？":
+                agent.evidence = [{"video_id": str(row.id), "task_id": str(row.task_id)}]
+                return "上限20"
+            return "暂时无法概括。"
+
+        with patch.object(VideoAgent, "ask", scoped):
+            result = ask(self.agent, "比较会话视频2和3")
+        self.assertIn("视频 2 · 连接池\n上限20", result)
+        self.assertIn("视频 3 · 超时\n本片所问内容暂未核实", result)
+        self.assertEqual(self.agent.evidence[0]["item"], 2)
+        self.model.invoke.assert_called_once()
+
+    def test_independent_batch_has_bounded_parallelism_and_frame_allowance(self):
+        from threading import Barrier
+
+        from videomind.core.telemetry import record_steps
+
+        ask = VideoAgent.ask
+        barrier = Barrier(3, timeout=4)
+
+        def scoped(agent, question, *args, **kwargs):
+            agent.tool_log = []
+            if int(question) < 4:
+                barrier.wait()
+            self.assertGreaterEqual(agent.context.frames_left, 1)
+            agent.context.frames_left -= 1
+            return question
+
+        plan = {i: {"video": 1, "independent": True} for i in range(5)}
+        with (
+            patch("videomind.core.planner.plan_batch", return_value=plan),
+            patch.object(VideoAgent, "ask", scoped),
+            record_steps(self.ctx.steps),
+        ):
+            result = ask(self.agent, "1. 1 2. 2 3. 3 4. 4 5. 5")
+        self.assertEqual(result.splitlines(), [f"{i}. {i}" for i in range(1, 6)])
+        self.assertEqual(self.ctx.batch_frames, 11)
+        self.assertEqual({s["item"] for s in self.ctx.steps if s["stage"] == "subtask"}, set(range(1, 6)))
+
+    def test_synthesis_requires_verified_comparison(self):
+        from videomind.core.assembly import synthesize
+
+        self.model.invoke.side_effect = [
+            AIMessage(content='{"analysis":"未核实的扩展"}'),
+            AIMessage(content='{"supported":false}'),
+            AIMessage(content='{"analysis":"有依据的区别"}'),
+            AIMessage(content='{"supported":true}'),
+        ]
+        facts = {3: "连接池", 4: "超时"}
+        self.assertNotIn("未核实的扩展", synthesize(self.model, "比较", facts))
+        self.assertIn("有依据的区别", synthesize(self.model, "比较", facts))
+
+    def test_review_includes_actual_visual_sampling_points(self):
+        from videomind.core.evidence import review
+
+        review(
+            self.model,
+            "图上有什么",
+            [
+                {
+                    "answer": "蓝色",
+                    "sources": [
+                        {"type": "FRAME", "start_ms": 28000, "excerpt": "蓝色"},
+                        {"type": "ASR", "start_ms": 1000, "excerpt": "声音"},
+                    ],
+                }
+            ],
+        )
+        messages = self.model.invoke.call_args.args[0]
+        self.assertEqual(json.loads(messages[-1].content)["sampled_ms"], [28000])
+        self.assertIn("采样没有找到目标", messages[0].content)
+
+    def test_repair_excludes_locators_and_never_accepts_unseen_refs(self):
+        row = self.rows[0]
+        for i, kind in enumerate(("ASR", "FRAME_DESCRIPTION", "OCR"), 1):
+            key = f"S{i:04}"
+            self.ctx.record(row, key, kind, 0, 500)
+            self.ctx.seen[key] = Cue(key, 0, 0.5, "描述")
+        self.ctx.visible = {"S0001", "S0002"}
+        self.model.invoke.return_value = AIMessage(
+            content='{"claims":[{"answer":"描述","sources":[{"id":"S0003"}]}]}'
+        )
+        self.assertIsNone(self.agent._repair("问题"))
+        data = json.loads(self.model.invoke.call_args.args[0][-1].content)
+        self.assertEqual(set(data["sources"]), {"S0001"})
+        self.assertEqual(self.model.invoke.call_count, 1)
+
+    def test_single_frame_without_neighbors_remains_a_single_request(self):
+        import os
+
+        self.ctx.question = "请分别列出所有文字"
+        self.ctx.vision = True
+        with patch.dict(os.environ, DASHSCOPE_VISION_ENABLED="true"):
+            self.assertEqual(self.ctx.prepare_frames(self.rows[0], [3]), [3])
+
+    def test_metadata_does_not_end_batch(self):
+        def operation(action, **args):
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "a",
+                        "name": "load_video",
+                        "args": {"action": action, "finish": True, **args},
+                    }
+                ],
+            )
+
+        self.calls.side_effect = [
+            operation("list"),
+            AIMessage(content='{"recommend":"1","topic":"连接池"}'),
+            AIMessage(content='{"recommend":"2","topic":"超时"}'),
+            operation("duration", video_id="1", compare_to="2"),
+        ]
+        answer = self.agent.ask("想学连接池看哪一段？了解超时呢？两段相差多久？")
+        self.assertIn("1. 建议先看《连接池》", answer)
+        self.assertIn("2. 建议先看《超时》", answer)
+        self.assertIn("3. 两个视频时长相同", answer)
+        self.assertEqual(self.ctx.current_video_id, self.rows[0].id)
+
+    def test_model_plan_preserves_input_and_cannot_inject_extra_tasks(self):
+        from videomind.core.planner import same_request, split_questions
+
+        self.assertEqual(split_questions("价格1.5元，版本2.3"), ("", []))
+        self.assertFalse(same_request(["介绍产品", "生成文件"], "介绍产品，说明用途"))
+        self.calls.side_effect = [
+            AIMessage(content='{"tasks":["查上限","查重试"]}'),
+            read("2"),
+            reply("最多20个连接", "S0001"),
+            read(""),
+            reply("不允许重试", "S0001"),
+        ]
+        self.assertEqual(self.agent.ask("查上限，查重试"), "1. 最多20个连接\n2. 不允许重试")
+        self.assertEqual(
+            [call.args[1] for call in self.records.call_args_list],
+            [self.rows[1].task_id] * 2,
+        )
+
+    def test_retrieval_preserves_rank_and_expands_only_matching_windows(self):
+        rows = [(uuid4(), "ASR", i * 1000, i * 1000 + 900, str(i)) for i in range(100)]
+        ranked = [
+            rows[85],
+            rows[16],
+            rows[17],
+            rows[18],
+            rows[19],
+            rows[20],
+            rows[21],
+            rows[22],
+        ]
+        self.records.return_value = rows
+        with patch(
+            "videomind.context.session.search",
+            return_value=Mock(hits=ranked, status="ok", ranks={}),
+        ):
+            self.ctx.expand_context = True
+            self.ctx.read(self.rows[0], "关键片段")
+        returned = [c.text for c in self.ctx.seen.values()]
+        self.assertEqual(returned[:8], [r[-1] for r in ranked])
+        self.assertIn("84", returned)
+        self.assertIn("86", returned)
+        self.assertNotIn("50", returned)
+        self.assertEqual(len(set(returned)), len(returned))
+        self.assertLessEqual(len(returned), 14)
+        self.records.assert_called_once()
+
+    def test_duration_metadata_needs_no_captions(self):
+        self.calls.return_value = AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "id": "time",
+                    "name": "load_video",
+                    "args": {"action": "duration", "video_id": "all"},
+                }
+            ],
+        )
+        answer = self.agent.ask("两个视频分别有多长？")
+        self.assertEqual(answer.count("00:00:30"), 2)
+        self.records.assert_not_called()
+        self.model.invoke.assert_not_called()
+
+    def test_outside_video_never_waits(self):
+        self.calls.return_value = AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "id": "time",
+                    "name": "get_video_content",
+                    "args": {"start_ms": 600000, "end_ms": 601000},
+                }
+            ],
+        )
+        result = self.agent.ask("第十分钟在讲什么？")
+        self.assertIn("不在可播放范围", result)
+        self.assertIn("00:00:30", result)
+        self.records.assert_not_called()
+
+    def test_visual_permission_notice_after_switch(self):
+        from videomind.core.telemetry import record_steps
+
+        self.calls.side_effect = [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "s",
+                        "name": "load_video",
+                        "args": {"action": "switch", "video_id": "2"},
+                    }
+                ],
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "f", "name": "get_frames", "args": {"timestamps": [8]}}],
+            ),
+        ]
+        with (
+            patch("videomind.core.tools.TaskRepository.select_video"),
+            record_steps(self.ctx.steps),
+        ):
+            answer = self.agent.ask("第二段视频8秒画面是什么？")
+        self.assertIn("画面分析", answer)
+        self.assertEqual(self.ctx.steps[-1]["reason"], answer)
+        self.assertFalse(self.agent.evidence)
+
+    def test_video_inventory_finishes_without_subtitle_search(self):
+        self.calls.return_value = AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "id": "list",
+                    "name": "load_video",
+                    "args": {"action": "list", "finish": True},
+                }
+            ],
+        )
+        result = self.agent.ask("目前一共解析了哪些视频了")
+        self.assertIn("已解析完成 2 个", result)
+        self.assertIn("连接池 · 00:00:30 · 当前视频", result)
+        self.assertIn("2. 超时", result)
+        self.assertNotIn("video_id", result)
+        self.calls.assert_called_once()
+        self.records.assert_not_called()
+        self.model.invoke.assert_not_called()
+
+    def test_inventory_uses_real_status_instead_of_chat_guess(self):
+        from dataclasses import replace
+
+        self.rows[1] = replace(self.rows[1], status="PARTIAL")
+        self.calls.return_value = AIMessage(content='{"chat":"有八个视频"}')
+        self.model.invoke.return_value = verdict("video_list")
+        result = self.agent.ask("目前一共解析了哪些视频了")
+        self.assertIn("已解析完成 1 个", result)
+        self.assertIn("部分已解析", result)
+        self.assertNotIn("八个", result)
+        self.records.assert_not_called()
+        self.rows.clear()
+        self.assertEqual(self.agent.ask("有多少视频"), "当前会话还没有视频。")
+
+    def test_listing_before_content_still_requires_evidence(self):
+        self.calls.side_effect = [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "list",
+                        "name": "load_video",
+                        "args": {"action": "list", "finish": False},
+                    }
+                ],
+            ),
+            read("1"),
+            reply("最多20个连接", "S0001"),
+        ]
+        self.assertEqual(self.agent.ask("先查清单，再说第一段视频里有几个连接"), "最多20个连接")
+        self.assertEqual(len(self.agent.evidence), 1)
+
+    def test_introduction_after_listing(self):
+        self.calls.side_effect = [
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "list", "name": "load_video", "args": {"action": "list"}}],
+            ),
+            AIMessage(content='{"chat":"我是 VideoMind。"}'),
+        ]
+        self.model.invoke.return_value = verdict("chat")
+        self.assertEqual(self.agent.ask("介绍一下自己"), "我是 VideoMind。")
+
+    def test_chat_after_read_cannot_claim_video_facts(self):
+        self.calls.side_effect = [
+            read("1"),
+            AIMessage(content='{"chat":"允许重试"}'),
+            reply("不允许重试", "S0001"),
+        ]
+        self.model.invoke.side_effect = [verdict("unsupported"), verdict("supported")]
+        self.assertEqual(self.agent.ask("允许重试吗"), "不允许重试")
+
+    def test_opinion_separated_from_verified_claims(self):
+        self.records.return_value = [(uuid4(), "SUBTITLE", 0, 8000, "有警察穿制服直播带货。")]
+        data = {
+            "claims": [{"answer": "警察穿制服直播带货。", "sources": [{"id": "S0001"}]}],
+            "opinion": "我担心公众会把制服当成商品背书。",
+        }
+        self.calls.side_effect = [read("1"), AIMessage(content=json.dumps(data))]
+        self.model.invoke.return_value = AIMessage(content='{"facts":true,"analysis":true}')
+        answer = self.agent.ask("请你评价这种现象")
+        self.assertEqual(answer, data["opinion"])
+        self.assertEqual(len(self.agent.evidence), 1)
+        payload = json.loads(self.model.invoke.call_args.args[0][-1].content)
+        self.assertEqual(payload["opinion"], data["opinion"])
+        self.assertNotIn(data["opinion"], payload["claims"][0]["answer"])
+        self.model.invoke.assert_called_once()
+
+    def test_opinion_cannot_bypass_numeric_checks_or_failed_review(self):
+        claim = {"answer": "最多20个连接", "sources": [{"id": "S0001"}]}
+
+        def mixed(fact):
+            return AIMessage(content=json.dumps({"claims": [fact], "opinion": "实际有999个连接"}))
+
+        self.calls.side_effect = [
+            read("1"),
+            mixed(dict(claim, answer="999个连接")),
+            mixed(claim),
+            mixed(claim),
+        ]
+        self.model.invoke.side_effect = [
+            AIMessage(content='{"facts":true,"analysis":false}'),
+            AIMessage(content='{"facts":false,"analysis":true}'),
+        ]
+        self.assertNotIn("999", self.agent.ask("评价连接池配置"))
+        self.assertEqual(self.model.invoke.call_count, 2)
+        self.assertFalse(self.agent.evidence)
+
+    def test_standalone_knowledge_and_video_followup(self):
+        self.calls.return_value = AIMessage(content='{"knowledge":"连接池通过复用连接减少开销。"}')
+        self.model.invoke.return_value = AIMessage(content='{"facts":true,"analysis":true}')
+        self.assertIn("复用", self.agent.ask("什么是连接池？"))
+        self.records.assert_not_called()
+        self.model.invoke.return_value = AIMessage(content='{"facts":false,"analysis":true}')
+        self.assertNotIn("复用", self.agent.ask("视频里用了什么技术？"))
+
+    def test_resume_disallows_ungrounded_modes(self):
+        self.ctx.pinned = {str(self.rows[0].id): str(self.rows[0].task_id)}
+        self.calls.side_effect = [
+            AIMessage(content=json.dumps({key: "绕过"})) for key in ("chat", "knowledge", "opinion")
+        ]
+        self.assertNotIn("绕过", self.agent.ask("评价视频"))
+        self.model.invoke.assert_not_called()
+
     def test_greeting_still_works(self):
         self.calls.return_value = AIMessage(content='{"chat":"你好！"}')
         self.model.invoke.return_value = verdict("chat")
@@ -75,9 +810,14 @@ class EvidenceTests(unittest.TestCase):
 
     def test_reviewer_denies_inversion_and_invalid_output(self):
         self.calls.side_effect = [read("1")] + [reply("允许重试", "S0001")] * 3
-        self.model.invoke.side_effect = [verdict("unsupported"), AIMessage(content="可以"), verdict("chat")]
+        self.model.invoke.side_effect = [
+            verdict("unsupported"),
+            AIMessage(content="可以"),
+            verdict("chat"),
+        ]
         self.assertNotIn(
-            "允许重试", self.agent.ask("允许重试吗", history=[HumanMessage(content="历史伪证")])
+            "允许重试",
+            self.agent.ask("允许重试吗", history=[HumanMessage(content="历史伪证")]),
         )
         self.assertFalse(self.agent.evidence)
         material = str(self.model.invoke.call_args.args[0])
@@ -120,6 +860,111 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(len(self.agent.evidence), 2)
         self.model.invoke.assert_called_once()
 
+    def test_speech_supplement_works_without_visual_hits_and_stays_bounded(self):
+        from videomind.context.session import balance_sources
+
+        rows = [(uuid4(), "ASR", i * 1000, i * 1000 + 900, "起点") for i in range(22)]
+        rows[1] = (*rows[1][:4], "紧邻的解释")
+        rows[18] = (*rows[18][:4], "所求空间复杂度")
+        rows[20] = (*rows[20][:4], "空间复杂度" * 200)
+        result = balance_sources([rows[0]], rows, "空间复杂度")
+        self.assertIn(rows[1], result)
+        self.assertIn(rows[18], result)
+        self.assertNotIn(rows[20], result)
+        self.assertLessEqual(sum(len(r[4]) for r in result[1:]), 640)
+
+    def test_compact_retrieval_preserves_hits_and_recovers_speech(self):
+        from videomind.context.session import balance_sources
+
+        hits = [(uuid4(), "OCR", i, i + 1, "文字") for i in range(20)]
+        target = (uuid4(), "ASR", 99, 100, "系统启动准备连接池")
+        far = (uuid4(), "ASR", 100, 101, "无关说明")
+        self.assertEqual(balance_sources(hits[:8], hits + [target, far], "启动准备"), hits[:8] + [target])
+        self.assertEqual(
+            balance_sources(hits[:1], hits[:2] + [target], "另一个问题"), hits[:2] + [target]
+        )
+        self.assertEqual(balance_sources([], hits + [target], "启动准备"), [])
+
+    def test_scoped_schema_hides_target_without_mutating_tools(self):
+        self.agent.scoped = True
+        self.agent.tools = [
+            t for t in self.agent.tools if t.name in {"search_video", "get_video_content", "get_frames"}
+        ]
+        schemas = self.agent._schemas()
+        self.assertEqual(len(schemas), 3)
+        for tool, schema in zip(self.agent.tools, schemas, strict=True):
+            props = schema["function"]["parameters"]["properties"]
+            self.assertFalse({"video_id", "video_ids"} & set(props))
+            self.assertTrue({"video_id", "video_ids"} & set(tool.args))
+
+    def test_timestamps_stay_with_verified_claims(self):
+        from videomind.core.evidence import check_answer
+
+        self.ctx.subtask = True
+        self.ctx.visible = {"F1", "F2"}
+        for key, t, text in (("F1", 5, "屏幕为蓝色"), ("F2", 10, "屏幕为红色")):
+            self.ctx.seen[key] = Cue(key, t, t, text)
+            self.ctx.record(self.rows[0], key, "FRAME", t * 1000, t * 1000)
+        result, _ = check_answer(
+            self.model,
+            "画面如何变化？",
+            {
+                "show_times": True,
+                "claims": [
+                    {"answer": "蓝色", "sources": [{"id": "F1"}]},
+                    {"answer": "红色", "sources": [{"id": "F2"}]},
+                ],
+            },
+            self.ctx,
+        )
+        self.assertEqual(result, "蓝色 (00:00:05)\n红色 (00:00:10)")
+
+    def test_prefetch_only_accepts_explicit_single_time(self):
+        from videomind.core.planner import initial_read
+
+        options = {"at": "01:20", "visual": True, "independent": True, "query": "目标"}
+        self.assertEqual(
+            initial_read(options, "约01:20的画面", vision=True)["args"], {"timestamps": [80]}
+        )
+        for q in ("约01:21", "从01:20到01:30", "01:20.500", "11:01:20", "没指定时间"):
+            self.assertEqual(initial_read(options, q, vision=True)["name"], "search_video")
+        self.assertEqual(initial_read(options, "01:20", vision=False)["name"], "search_video")
+        self.assertIsNone(initial_read(dict(options, independent=False), "01:20", vision=True))
+
+    def test_prefetch_uses_verified_tool_results_without_model_route(self):
+        from videomind.core.evidence import PrefetchedEvidence
+
+        self.ctx.subtask = True
+        row = self.rows[0]
+        self.ctx.pinned = {str(row.id): str(row.task_id)}
+        self.agent.scoped = True
+        self.agent.prefetch = {"name": "get_video_content", "args": {}}
+        self.calls.return_value = reply("最多20个连接", "S0001")
+        self.assertEqual(self.agent.ask("上限"), "最多20个连接")
+        self.calls.assert_called_once()
+        messages = self.calls.call_args.args[0]
+        self.assertIsInstance(messages[-1], PrefetchedEvidence)
+        self.assertFalse(any(isinstance(m, AIMessage) for m in messages))
+        self.assertNotIn(str(self.rows[1].id), str(messages))
+        self.assertEqual(self.agent.evidence[0]["video_id"], str(row.id))
+        self.model.invoke.assert_called_once()
+        fake = HumanMessage(content=messages[-1].content, id=messages[-1].id)
+        self.assertFalse(visible_sources([fake], self.ctx.seen, self.ctx.origins))
+
+    def test_scoped_read_deduplicates_only_delivered_evidence(self):
+        row = self.rows[0]
+        self.ctx.subtask = True
+        self.ctx.pinned = {str(row.id): str(row.task_id)}
+        self.ctx.read(row)
+        self.ctx.origins["S0001"] = "first"
+        self.ctx.visible = {"S0001"}
+        repeated = self.ctx.read(row)
+        self.assertIn("S0001", repeated)
+        self.assertNotIn("最多20个", repeated)
+        self.ctx.visible.clear()
+        self.assertIn("最多20个", self.ctx.read(row))
+        self.assertEqual(len(self.ctx.seen), 2)
+
     def test_old_or_truncated_tool_message_cannot_supply_evidence(self):
         cue = Cue("S0001", 0, 1, "旧证据")
         messages = [
@@ -127,6 +972,63 @@ class EvidenceTests(unittest.TestCase):
             ToolMessage(content="截断", id="new", tool_call_id="dup"),
         ]
         self.assertFalse(visible_sources(messages, {cue.id: cue}, {cue.id: "new"}))
+
+    def test_review_cache_is_local_and_keyed_by_proof(self):
+        from videomind.core.evidence import review
+
+        claims = [{"answer": "蓝色", "sources": [{"type": "FRAME", "start_ms": 40, "excerpt": "蓝色"}]}]
+        cache = {}
+        for scope in (("v", "1"), ("v", "1"), ("v", "2")):
+            review(self.model, "颜色？", claims, cache=cache, scope=scope)
+        self.assertEqual(self.model.invoke.call_count, 2)
+        claims[0]["sources"][0]["start_ms"] = 41
+        review(self.model, "颜色？", claims, cache=cache, scope=("v", "2"))
+        review(self.model, "颜色？", claims, cache={}, scope=("v", "2"))
+        self.assertEqual(self.model.invoke.call_count, 4)
+
+    def test_uncertain_fast_review_escalates_and_fails_closed(self):
+        from videomind.core.evidence import review
+
+        raw = Mock(
+            model_name="deepseek-flash", openai_api_base="https://api.deepseek.com", extra_body=None
+        )
+        model = MeteredModel(raw, Usage(3))
+        raw.invoke.side_effect = [
+            verdict("uncertain"),
+            verdict("unsupported"),
+            AIMessage(content="invalid"),
+        ]
+        cache = {}
+        with self.assertRaisesRegex(ValueError, "缺乏"):
+            review(model, "提问", [], cache=cache)
+        self.assertIn("extra_body", raw.invoke.call_args_list[0].kwargs)
+        self.assertEqual(raw.invoke.call_args_list[1].kwargs, {})
+        with self.assertRaisesRegex(ValueError, "缺乏"):
+            review(model, "提问", [], cache=cache)
+        self.assertEqual(model.usage.calls, 2)
+        with self.assertRaisesRegex(ValueError, "上限"):
+            review(model, "另一题", [], cache=cache)
+        self.assertEqual(len(cache), 1)
+
+    def test_repair_deduplicates_only_same_item_and_attempt(self):
+        self.ctx.visible = {"S0001"}
+        with patch("videomind.core.agent.repair_answer", return_value=None) as repair:
+            self.agent._repair("问题")
+            self.agent._repair("问题")
+            repair.assert_called_once()
+            self.agent._repair("问题", partial=True)
+            self.ctx.visible.add("F2")
+            self.agent._repair("问题")
+            self.assertEqual(repair.call_count, 3)
+
+    def test_unchanged_batch_review_reuses_flags(self):
+        from videomind.core.assembly import review_items
+
+        cache = {}
+        self.model.invoke.return_value = AIMessage(content='{"issues":[7]}')
+        for answer in ("甲", "甲", "乙"):
+            self.assertEqual(review_items(self.model, "题干", ["问题"], [(7, answer)], cache), {7})
+        self.assertEqual(self.model.invoke.call_count, 2)
 
     def test_review_shares_budget(self):
         usage = Usage(3)
@@ -158,7 +1060,11 @@ class EvidenceTests(unittest.TestCase):
 
     def test_mixed_description_not_grounding(self):
         self.records.return_value += [(uuid4(), "FRAME_DESCRIPTION", 0, 1, "看似20个连接")]
-        self.calls.side_effect = [read("1"), reply("20个连接", "S0001", "S0002"), reply("")]
+        self.calls.side_effect = [
+            read("1"),
+            reply("20个连接", "S0001", "S0002"),
+            reply(""),
+        ]
         self.assertIn("证据不足", self.agent.ask("几个连接"))
         self.assertFalse(self.agent.evidence)
         self.model.invoke.assert_not_called()

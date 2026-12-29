@@ -19,5 +19,4 @@ dialogs.sqlite3*
 build/
 dist/
 frontend/node_modules/
-/outputs/demos/
-/outputs/notes/
+/outputs/

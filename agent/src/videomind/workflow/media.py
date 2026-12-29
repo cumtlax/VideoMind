@@ -61,8 +61,13 @@ class MediaProcessor:
         if isinstance(source, OnlineVideo):
             info = source.metadata()
             duration = info.get("duration")
+            formats = info.get("formats") or [info]
+            # 未声明编码时仍交给下载器探测；明确只有音频的链接不请求截图。
             return MediaInfo(
-                source, round(duration * 1000) if duration else None, True, True, {"title": info.get("title")}
+                source, round(duration * 1000) if duration else None,
+                any(fmt.get("acodec") != "none" for fmt in formats),
+                any(fmt.get("vcodec") != "none" for fmt in formats),
+                {"title": info.get("title")},
             )
         path = Path(source).expanduser().resolve()
         if not path.is_file():

@@ -59,6 +59,15 @@ class ContextTests(unittest.TestCase):
         model = self.chat.metered()
         return History(self.db, self.chat.policy, model).build(scope or [self.a], query)[0]
 
+    def test_follow_evidence_respects_concurrent_selection(self):
+        self.db.save(self.b,"分析第一个","回答",[],scope=[self.a],follow_video=self.a)
+        self.assertEqual(VideoMindCLI(self.cli.session).chat.current_video_id,self.a)
+        # 另一轮开始时选中第二段，在生成期间用户已切到第一段。
+        third=TaskRepository().register(self.chat.conversation_id,str(uuid4()),"LOCAL","三","abc")[0]
+        TaskRepository().select_video(self.chat.conversation_id,self.a)
+        self.db.save(self.b,"分析第三个","回答",[],scope=[third],follow_video=third)
+        self.assertEqual(VideoMindCLI(self.cli.session).chat.current_video_id,self.a)
+
     def test_recall_restart_and_scope(self):
         self.assertEqual(VideoMindCLI(self.cli.session).chat.current_video_id, self.b)
         text = str(self.history())

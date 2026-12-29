@@ -26,7 +26,7 @@ class Request:
     claimed_at: datetime | None = field(default=None, compare=False)
 
 
-def enqueue(store, version, question, row, spec) -> tuple[UUID, str, bool]:
+def enqueue(store, version, question, row, spec, *, steps=()) -> tuple[UUID, str, bool]:
     """返回轮次 ID、当前状态和是否新建，重复请求沿用已有轮次。"""
     identity = [
         " ".join(question.split()),
@@ -47,8 +47,8 @@ def enqueue(store, version, question, row, spec) -> tuple[UUID, str, bool]:
             return existing[0], existing[1], False
         db.execute(
             """INSERT INTO messages(id,turn_id,conversation_id,video_id,task_id,role,content,
-        status,requested_start_ms,requested_end_ms,required_coverage,request_key,scope)
-        VALUES(%s,%s,%s,%s,%s,'USER',%s,'WAITING_FOR_VIDEO',%s,%s,%s,%s,%s)""",
+        status,requested_start_ms,requested_end_ms,required_coverage,request_key,scope,artifacts)
+        VALUES(%s,%s,%s,%s,%s,'USER',%s,'WAITING_FOR_VIDEO',%s,%s,%s,%s,%s,%s)""",
             (
                 mid,
                 mid,
@@ -61,6 +61,7 @@ def enqueue(store, version, question, row, spec) -> tuple[UUID, str, bool]:
                 Jsonb(spec),
                 key,
                 sorted(UUID(k) for k in spec["tasks"]),
+                Jsonb([{"steps": steps}]),
             ),
         )
         store.touch(db)
@@ -88,7 +89,7 @@ def claim(request, leader=None):
     # 同一行的领取时间严格递增，允许无表结构变更地识别失效的旧领取。
     with nullcontext(leader) if leader is not None else connection() as db:
         row = db.execute(
-            """UPDATE messages SET status='RUNNING',
+            """UPDATE messages SET status='RUNNING',artifacts='[]'::jsonb,
                updated_at=GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
                WHERE id=%s AND status IN ('WAITING_FOR_VIDEO','READY_TO_RUN')
                RETURNING updated_at""",
@@ -98,6 +99,21 @@ def claim(request, leader=None):
         return False
     request.claimed_at = row[0]
     return True
+
+
+def progress(req, steps):
+    """只允许当前领取者推进续答进度。更新时间同时用作 SSE 游标和领取凭据。"""
+    with connection() as db:
+        row = db.execute(
+            """UPDATE messages SET artifacts=%s,
+                   updated_at=GREATEST(clock_timestamp(),updated_at+interval '1 microsecond')
+               WHERE id=%s AND conversation_id=%s AND status='RUNNING' AND updated_at=%s
+               RETURNING updated_at""",
+            (Jsonb([{"steps": steps}]), req.id, req.session, req.claimed_at),
+        ).fetchone()
+    if not row:
+        raise ValueError("本轮续答已失效")
+    req.claimed_at = row[0]
 
 
 def finish(req, answer=None, evidence=(), artifacts=(), *, error=None):
@@ -116,11 +132,12 @@ def finish(req, answer=None, evidence=(), artifacts=(), *, error=None):
         # /clear 已删除请求时不允许重新插入回答。回写与完成标记原子提交。
         row = db.execute(
             """UPDATE messages SET status=%s,reply_error=%s,updated_at=clock_timestamp(),
-            artifacts=artifacts || %s
+            artifacts=CASE WHEN %s THEN artifacts ELSE '[]'::jsonb END || %s
             WHERE id=%s AND conversation_id=%s AND task_id=%s AND status='RUNNING' AND updated_at=%s RETURNING scope""",
             (
                 "FAILED" if error else "COMPLETED",
                 error,
+                bool(error),
                 Jsonb([{"usage": req.usage}] if req.usage else []),
                 req.id,
                 req.session,

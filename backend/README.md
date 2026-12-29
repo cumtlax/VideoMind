@@ -2,6 +2,21 @@
 
 本阶段提供账户认证、会话管理、视频上传、在线视频链接提交、解析进度查询、Agent 问答和 SSE 事件推送。现有 CLI 与 Worker 可继续使用。
 
+## 后端分层
+
+入口为 [main.py](main.py)，负责应用装配、启动检查、健康探针和前端静态文件。
+
+| 目录 | 职责 |
+|---|---|
+| [api](api/) | FastAPI 路由、HTTP 参数、响应头、Cookie 和流式响应 |
+| [services](services/) | 认证、会话、视频任务、问答及文件访问的业务逻辑 |
+| [schemas](schemas/) | Pydantic 请求和响应模型，校验输入并限定输出字段 |
+| [core](core/) | JWT、依赖注入、异常映射、SSE 编解码和上传文件落盘 |
+
+数据访问复用 [videomind.storage](../agent/src/videomind/storage/)。依赖函数从登录身份构造 Workspace，服务通过它访问当前用户的数据。视频提交复用 Workflow，问答复用 Agent 的 ChatService。
+
+以发送消息为例，[聊天路由](api/chat.py) 校验会话归属后，普通 HTTP 和 SSE 共用 [问答服务](services/chat.py) 的 `run_answer`。服务负责会话互斥和调用 Agent，[SSE 模块](core/sse.py) 负责把进度、结果和错误编码成前端事件。
+
 ## 本地启动
 
 在项目根目录执行。使用 PostgreSQL 15 或更高版本，目标库需已启用 pgvector。配置沿用根目录的 `.env`。升级时先停止旧版 CLI 和 Worker，完成初始化后再启动新版本。
@@ -23,7 +38,7 @@ uv run uvicorn backend.main:app --host 127.0.0.1 --port 8000
 
 ## 在浏览器验证
 
-1. 打开 [Swagger UI](http://127.0.0.1:8000/docs)，在 `POST /api/auth/register` 点击 Try it out，填写 JSON 字段 `username` 和 `password`。用户名限 3 至 32 个汉字、英文字母、数字、下划线或短横线，英文统一转小写。密码为 10 至 128 个字符，不能全为空白。
+1. 打开 [Swagger UI](http://127.0.0.1:8000/docs)，在 `POST /api/auth/register` 点击 Try it out，填写 JSON 字段 `username` 和 `password`。用户名限 3 至 32 个汉字、英文字母、数字、下划线或短横线，英文统一转小写。本地测试时密码只需非空且不能全为空白。
 2. 用同样的内容调用 `POST /api/auth/login`。复制响应的 `access_token`，点击页面上方 Authorize，仅粘贴令牌。其他 HTTP 客户端需自行发送 `Authorization: Bearer <access_token>`。
 3. 调用 `GET /api/auth/me` 核对身份。通过 `POST /api/conversations` 提交 `{"title":"Redis 讨论"}`，保存返回的会话 ID。
 4. 切换到另一个账号的令牌，按原 ID 查询、重命名或删除会话均应返回 404。令牌无效或过期时返回 401，需重新登录。
@@ -76,11 +91,13 @@ file=<mp4、mkv、webm、avi、mov、m4v、mts 或 ts 文件>
 {"content":"这个视频讲了什么？","vision":false}
 ~~~
 
+普通请求保留 JSON 返回格式。网页发送消息时指定 `Accept: text/event-stream`，在本次 POST 响应内接收 `agent.progress`、`agent.result` 或 `agent.error`。进度仅包含执行阶段、工具名称、产物类型及摘要批次，不包含原始参数或模型草稿。已保存的消息通过 `tools` 返回工具名称和产物类型。切换会话会断开本轮前台进度显示，最终结果仍可从历史读取。
+
 资料已经就绪时返回 `COMPLETED` 和回答。资料尚未覆盖问题范围时返回 `WAITING_FOR_VIDEO`，视频解析完成后由 Worker 自动续答。前端可以保持 `GET /api/conversations/{id}/events?timeout=30` 连接，接收 `connected`、`message.waiting`、`message.processing`、`message.completed`、`message.failed` 和 `video.progress` 事件。
 
 事件使用数据库消息游标。客户端保存 SSE 的 `id`，重连时发送 `Last-Event-ID`，可以继续读取消息事件。SSE 是通知通道，完整历史仍通过 `/messages` 查询。Worker 必须保持运行，后台续答才会执行。
 
-会话和消息可传 `limit`（1 至 100）及 `offset`。消息从最近一页开始，页内按时间正序展示。删除会话会一并删除其消息及记忆，保留媒体与解析数据。Web 账号不能认领同名 CLI 会话。
+会话和消息可传 `limit`（1 至 100）及 `offset`。消息从最近一页开始，页内按时间正序展示。删除会话会一并删除其消息、记忆、笔记和解析任务。已被其他会话引用的视频仍保留；最后一个引用删除后，清理上传副本、索引和缓存。正在生成回答时返回 409，请等待回答完成。Web 账号不能认领同名 CLI 会话。
 
 密码使用 Argon2id 哈希。令牌使用固定 HS256 算法，校验签发方、受众、主体和时间声明。默认有效期为 30 分钟，目前没有刷新令牌或单独吊销接口。服务默认只用于本机开发，公网部署前还需配置 HTTPS 和认证限流。实现参考 [FastAPI 身份认证](https://fastapi.tiangolo.com/tutorial/security/oauth2-jwt/) 和 [PyJWT 解码参数](https://pyjwt.readthedocs.io/en/stable/api.html#jwt.decode)。
 
@@ -88,7 +105,7 @@ file=<mp4、mkv、webm、avi、mov、m4v、mts 或 ts 文件>
 
 - 用 `POST /api/media/{conversation_id}/{video_id}/select` 切换提问目标。对应的 `/play` 接口为本地上传视频签发限于媒体读取的 HttpOnly Cookie，为线上视频返回平台链接。网页端支持 B 站、YouTube、抖音规范单视频地址，平台访问限制仍然适用。
 - 本地播放器以 `GET /api/media/{conversation_id}/{video_id}/stream` 请求 Range。后端每次检查所属账户、会话、上传路径，返回实际媒体。网页与 API 通过同源部署或 Vite 代理配合。
-- 回答与历史接口中的 `evidence` 提供视频 ID 和毫秒范围，`files` 只提供文件名。通过 `GET /api/media/{conversation_id}/files/{turn_id}/{name}` 读取本人该轮已生成文件。网页端以纯文本打开 Markdown，交互演示使用仅允许脚本运行的沙盒 iframe。
+- 回答与历史接口中的 `evidence` 提供视频 ID 和毫秒范围，`files` 只提供文件名。通过 `GET /api/media/{conversation_id}/files/{turn_id}/{name}` 读取本人该轮已生成文件。该接口仅返回 Markdown 笔记，网页端以纯文本预览。
 - `GET /health` 检查 API 和 PostgreSQL 连接。RabbitMQ 与外部模型不包含在该检查中。
 
 - `GET /ready` 同时核对 PostgreSQL 协调锁和 RabbitMQ 队列消费者数量，缺少协调者或消费者返回 503。它不检查云模型额度、外站或实际解析耗时。
@@ -102,3 +119,32 @@ file=<mp4、mkv、webm、avi、mov、m4v、mts 或 ts 文件>
 ## 测试
 
 在环境变量 `VIDEOMIND_TEST_DSN` 中指定独立 PostgreSQL 测试库后，执行 `uv run python -m unittest discover -s backend/tests -t . -v`。未配置时数据库用例会跳过。集成测试使用独立随机 schema 和临时密钥，避免读入应用的 `.env`。视频上传测试使用临时目录和模拟 RabbitMQ 发布，不会上传真实视频。
+
+## 多用户限流与模型容量
+
+默认配置适用于一个 API 进程和同机 Worker。可在根目录 .env 覆盖以下设置，更新后重启 API 和 Worker。启动器使用相同工作目录。多台主机没有共享文件锁时，各机配额会相加。
+
+|环境变量|默认值|作用范围|
+|---|---:|---|
+|VIDEOMIND_USER_CHAT_CONCURRENCY|2|每账户同时生成的前台回答数，同会话仍有独占锁|
+|VIDEOMIND_USER_CHAT_RPM|30|每账户最近 60 秒内提交的前台提问|
+|VIDEOMIND_USER_VIDEO_CONCURRENCY|2|每账户正在处理的视频提交请求，文件和链接合计|
+|VIDEOMIND_USER_VIDEO_RPM|12|每账户最近 60 秒内的视频提交数|
+|VIDEOMIND_USER_ACTIVE_TASKS|1|同一 Web 用户处于投递中、已入队或解析中的任务数|
+|VIDEOMIND_LLM_CONCURRENCY|8|共用缓存目录的主模型调用并发上限|
+|VIDEOMIND_ASR_GLOBAL_CONCURRENCY|4|同机 ASR 总并发，单任务另受 ASR_CONCURRENCY 约束|
+|VIDEOMIND_VISION_CONCURRENCY|6|同机 VLM 和 OCR 合计并发|
+|VIDEOMIND_MODEL_WAIT_SECONDS|15|等待模型空位的秒数，不含模型本身的服务时间|
+|VIDEOMIND_MODEL_METRICS|0|设为 1 后记录模型角色、状态、等待和总耗时、可用的 Token 用量|
+
+请求次数和并发按 API 实例内的登录用户统计。多 API 进程需在入口额外统一限流。上传配额从 FastAPI 完成 multipart 解析后开始计算，外部部署应在反向代理限制请求体和上传带宽。进度查询和取消任务不消耗上述次数。JSON 超限返回 429 和 Retry-After，已建立的 SSE 使用 agent.error 事件传递状态。断开 SSE 后，实际生成任务结束才归还名额。相同任务复用、同一代重复投递保护仍然有效，独立提交的两轮相同聊天内容仍按两次提问处理。
+
+在仓库根目录执行以下命令。第一条只读查看当前任务状态、等待投递的任务数及消息队列深度。第二条创建临时数据库和独立队列进行压测，使用模拟主模型和本地字幕。第三条检查双 Worker 接管和断点恢复。
+
+~~~powershell
+uv run --locked python -m scripts.resources
+uv run --locked python -m scripts.benchmark_users --out outputs/load/users.json
+uv run --locked python -m scripts.benchmark_web
+~~~
+
+模型并发值取 1 至 32。应根据实际服务容量设置，和每分钟 Token 配额分别核算。队列快照中的 ready_messages 只含待领取的 RabbitMQ 消息，awaiting_dispatch 来自数据库，包含正在发布和等待公平调度的任务。两个计数可能重叠。

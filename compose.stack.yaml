@@ -1,0 +1,125 @@
+name: videomind-stack
+
+x-runtime: &runtime
+  image: ${COMPOSE_PROJECT_NAME}-app:local
+  pull_policy: never
+  init: true
+  env_file: .env
+  environment:
+    VIDEOMIND_POSTGRES_DSN: "host=db port=5432 dbname=videomind user=videomind"
+    PGPASSWORD: ${VIDEOMIND_DOCKER_DB_PASSWORD:?Set VIDEOMIND_DOCKER_DB_PASSWORD in .env}
+    VIDEOMIND_JWT_SECRET: ${VIDEOMIND_JWT_SECRET:?Set VIDEOMIND_JWT_SECRET in .env}
+    VIDEOMIND_UPLOAD_DIR: /app/.videomind/uploads
+    VIDEOMIND_DATA_DIR: /app/.videomind/data
+    RABBITMQ_URL: ""
+  volumes:
+    - runtime:/app/.videomind
+    - notes:/app/outputs
+  logging:
+    driver: json-file
+    options:
+      max-size: "20m"
+      max-file: "5"
+  security_opt:
+    - no-new-privileges:true
+
+x-ready: &ready
+  db:
+    condition: service_healthy
+  rabbitmq:
+    condition: service_healthy
+  bootstrap:
+    condition: service_completed_successfully
+
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: videomind
+      VIDEOMIND_DOCKER_DB_PASSWORD: ${VIDEOMIND_DOCKER_DB_PASSWORD:?Set VIDEOMIND_DOCKER_DB_PASSWORD in .env}
+    # Only the entrypoint needs the local superuser. Apps use the restricted role in init.sql.
+    entrypoint: ["/bin/sh", "-ec", 'export POSTGRES_PASSWORD=$$(cat /proc/sys/kernel/random/uuid); exec docker-entrypoint.sh postgres']
+    volumes:
+      - db:/var/lib/postgresql/data
+      - ./deploy/init.sql:/docker-entrypoint-initdb.d/01-videomind.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d videomind"]
+      interval: 4s
+      timeout: 3s
+      retries: 30
+
+  rabbitmq:
+    image: rabbitmq:4-management
+    hostname: videomind-broker
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:?Set RABBITMQ_DEFAULT_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?Set RABBITMQ_DEFAULT_PASS}
+    volumes:
+      - broker:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 6s
+      timeout: 8s
+      retries: 20
+
+  bootstrap:
+    <<: *runtime
+    build:
+      context: .
+      target: app
+    command: ["init"]
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - runtime:/app/.videomind
+      - notes:/app/outputs
+      - ./.videomind/models:/seed:ro
+
+  api:
+    <<: *runtime
+    restart: unless-stopped
+    command: ["api"]
+    depends_on: *ready
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health',timeout=4)"]
+      interval: 6s
+      timeout: 5s
+      retries: 20
+
+  worker:
+    <<: *runtime
+    restart: unless-stopped
+    command: ["worker"]
+    stop_grace_period: 90s
+    depends_on: *ready
+
+  web:
+    build:
+      context: .
+      target: web
+    image: ${COMPOSE_PROJECT_NAME}-web:local
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      BODY_LIMIT: ${VIDEOMIND_DOCKER_BODY_LIMIT:-2049m}
+    ports:
+      - "127.0.0.1:${VIDEOMIND_DOCKER_PORT:-8088}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+      worker:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ready >/dev/null && wget -qO- http://127.0.0.1/ >/dev/null"]
+      interval: 10s
+      timeout: 8s
+      retries: 18
+
+volumes:
+  db:
+  broker:
+  runtime:
+  notes:

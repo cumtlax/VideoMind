@@ -2,33 +2,107 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future
+from threading import Lock
 from typing import Literal
 
 from langchain_core.tools import tool
 
-from videomind.context.session import ToolContext, progress
+from videomind.context.session import (
+    ToolContext,
+    VideoNotice,
+    duration_answer,
+    duration_difference,
+    duration_extremes,
+    progress,
+)
 from videomind.core.runtime import MeteredModel
-from videomind.generation.demo import generate_demo
 from videomind.generation.overview import reviewed_summary, write_note
 from videomind.storage.repositories import (
     SegmentRepository,
     TaskRepository,
 )
+from videomind.utils import english
 from videomind.video.media import Cue
 from videomind.workflow.analyzer import frame_evidence
 from videomind.workflow.tasks import submit
 
 
+class FrameMemo:
+    """同轮相同任务和时间只提取一次。并发请求只等待已有作业，失败可重试。"""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.jobs = {}
+
+    def completed(self, row):
+        with self.lock:
+            return {
+                t for (vid, task, t), job in self.jobs.items()
+                if (vid, task) == (row.id, row.task_id) and job.done() and job.result()
+            }
+
+    def read(self, row, times):
+        fresh = []
+        jobs = {}
+        with self.lock:
+            for t in times:
+                key = (row.id, row.task_id, t)
+                if key not in self.jobs:
+                    self.jobs[key] = Future()
+                    fresh.append(t)
+                jobs[t] = self.jobs[key]
+        if fresh:
+            try:
+                for t, text in frame_evidence(row, fresh):
+                    if t in fresh and not jobs[t].done():
+                        jobs[t].set_result(text)
+            finally:
+                with self.lock:
+                    for t in fresh:
+                        if not jobs[t].done():
+                            self.jobs.pop((row.id, row.task_id, t))
+                            jobs[t].set_result(None)
+        return [(t, job.result()) for t, job in jobs.items() if job.result()]
+
+
 def build_tools(ctx: ToolContext):
     @tool
     def load_video(
-        action: Literal["open", "list", "switch", "status"] = "list",
+        action: Literal["open", "list", "switch", "status", "duration"] = "list",
         video_id: str = "",
         finish: bool = False,
+        seconds: float | None = None,
+        compare_to: str = "",
     ) -> str:
-        """打开本轮用户给定来源、列出视频、切换或查询。video_id 可填编号、UUID 或唯一标题。只要求切换或查进度时设 finish=true。"""
+        """打开本轮用户给定来源、列出视频、切换或查询。video_id 可填编号、UUID 或唯一标题。只问会话视频清单、数量、已解析哪些视频时用 list 且 finish=true。只要求切换或查进度也设 finish=true。
+        duration 查时长，用 video_id 和 compare_to 指定两段视频直接计算时长差，video_id="all" 查全部并计算最长与最短差值，seconds 指定要检查是否越界的时间点（秒）。"""
+        if action == "duration":
+            targets = ctx.videos() if video_id == "all" else [ctx.select(video_id)]
+            if compare_to and video_id != "all":
+                targets.append(ctx.select(compare_to))
+            difference = ""
+            if len(targets) == 2 and seconds is None:
+                for row in targets:
+                    ctx.check_target(row)
+                difference = duration_difference(*targets, en=english(ctx.question))
+                if compare_to:
+                    ctx.operation = difference
+                    return difference
+            ctx.operation = (
+                "\n".join(
+                    duration_answer(ctx.check_target(r), seconds, en=english(ctx.question))
+                    for r in targets
+                )
+                or ctx.video_list_answer()
+            )
+            if len(targets) > 2 and seconds is None:
+                difference = duration_extremes(targets, en=english(ctx.question))
+            if difference:
+                ctx.operation += "\n" + difference
+            return ctx.operation
         if action == "list":
-            ctx.operation = ctx.listing()
+            ctx.operation = ctx.video_list_answer()
             return ctx.operation
         if action == "open":
             if not ctx.source:
@@ -42,7 +116,8 @@ def build_tools(ctx: ToolContext):
         if action == "switch":
             if ctx.pinned is not None:
                 raise ValueError("续答不能切换用户的当前视频")
-            TaskRepository().select_video(ctx.conversation_id, row.id)
+            if not ctx.subtask:
+                TaskRepository().select_video(ctx.conversation_id, row.id)
             ctx.current_video_id = row.id
             ctx.operation = f"已切换到 {row.title}。"
         else:
@@ -76,29 +151,36 @@ def build_tools(ctx: ToolContext):
         return prefix + ctx.read(row, "", start_ms, end_ms, segment_type)
 
     @tool
-    def get_frames(timestamps: list[float], video_id: str = "") -> str:
-        """按原片秒数抽取画面发给视觉模型。需 --vision 授权，每轮最多四帧。"""
+    def get_frames(timestamps: list[float], video_id: str = "", neighbors: bool = False) -> str:
+        """按原片秒数抽取画面发给视觉模型。同屏多目标或转场可用 neighbors=true 自动补相邻帧。单帧优先取指定时间。"""
         row = ctx.select(video_id)
-        times = ctx.prepare_frames(row, timestamps)
+        times = ctx.prepare_frames(row, timestamps, neighbors=neighbors)
         ctx.touched.add(row.id)
-        ctx.frames_left -= len(times)
+        ctx.frames_left -= len(set(times) - ctx.completed_frames(row))
         details = []
-        for t, text in frame_evidence(row, times):
+        observations = ctx.frame_memo.read(row, times) if ctx.frame_memo else frame_evidence(row, times)
+        for t, text in observations:
             ref = f"F{len(ctx.seen) + 1}"
             ctx.seen[ref] = Cue(ref, t, t, text)
             ctx.record(row, ref, "FRAME", round(t * 1000), round(t * 1000))
             details.extend([f"视频 {row.id}", ctx.seen[ref].render()])
-        return "\n".join(details) or "未获取到画面"
+        if not details:
+            raise VideoNotice("未取得指定时间的画面，请检查视频来源或更换时间点。")
+        if len(details) < 2 * len(times):
+            details.append("部分采样未返回。仅描述成功获取的时刻，不推断其余时刻。")
+        return "\n".join(details)
 
     @tool
     def create_output(
-        type: Literal["summary", "note", "demo"],
+        type: Literal["summary", "note"],
         video_id: str = "",
         title: str = "",
         content: str = "",
         partial: bool = False,
+        compact: bool = False,
+        focus: str = "",
     ) -> str:
-        """summary 自动读取全片原始字幕，按用户的范围、格式和引用要求汇总并复核。无需提前读取字幕。partial 仅用于明确要求总结已解析部分。note 写 Markdown 笔记，demo 生成交互 HTML。"""
+        """summary 自动读取全片字幕、转写及无人声区间的画面资料，按用户的范围、格式和引用要求汇总并复核。多视频分别概括时 focus 仅填当前视频的主题或格式要求，不能重复其他视频的问题。无需提前读取字幕。要求一句话、限定字数或仅正文时 compact=true，隐藏标题和时间点。partial 仅用于明确要求总结已解析部分。note 写 Markdown 笔记。"""
         row = ctx.select(video_id)
         ctx.touched.add(row.id)
         ctx.prepare_output(row, type, partial)
@@ -114,31 +196,42 @@ def build_tools(ctx: ToolContext):
                 list(refs.values()),
             )
             ctx.output_keys.update(refs)
-        else:
-            records = SegmentRepository().transcript(ctx.conversation_id, row.task_id)
-            if not records:
-                return "暂无可用字幕或转写，无法生成。"
-            cues = [
-                Cue(f"S{i:04}", a / 1000, b / 1000, text) for i, (_, _, a, b, text) in enumerate(records, 1)
-            ]
-            if type == "summary":
-                summary = reviewed_summary(
-                    ctx.model,
-                    cues,
-                    ctx.question,
-                    video_id=row.id if isinstance(ctx.model, MeteredModel) else None,
-                    scope=(str(ctx.conversation_id), str(row.task_id), row.status),
-                )
-                if ctx.select(str(row.id)).task_id != row.task_id:
-                    raise ValueError("总结期间视频任务已变更，请重试")
-                return ctx.record_summary(row, summary, records)
-            path = generate_demo(
-                ctx.question,
-                model=ctx.model,
-                cues=cues,
-                output_dir=ctx.output_dir / "demos",
+            ctx.files.append(path.resolve())
+            return "已生成 Markdown 笔记，程序会显示实际路径。"
+
+        records = SegmentRepository().transcript(ctx.conversation_id, row.task_id, include_visual=True)
+        if not records:
+            return "暂无可用字幕、转写或画面资料，无法生成。"
+        labels = {"FRAME_DESCRIPTION": "【画面推断】", "OCR": "【画面文字】"}
+        cues = [
+            Cue(f"S{i:04}", a / 1000, b / 1000, labels.get(kind, "") + text)
+            for i, (_, kind, a, b, text) in enumerate(records, 1)
+        ]
+        request = ctx.question
+        if ctx.summary_slots:
+            # 子任务只接收本片资料和本片约束，跨片顺序与标题由调用方统一编排。
+            request = (
+                "Summarize only this video in English. Do not discuss other videos or available sources."
+                if english(ctx.question)
+                else "只概括当前这部视频的核心内容。直接给出内容，不要讨论资料数量、其他视频或视频编号。"
             )
-        ctx.files.append(path.resolve())
-        return f"已生成 {type} 文件，程序会显示实际路径。"
+            if compact:
+                request += (
+                    " Only state the main topic in one short sentence, at most 30 words."
+                    if english(ctx.question)
+                    else "用一句不超过60字的话只概括本片主线，省略所有数字、广告、背景及次要细节。选取能直接证明主线的不同阶段的资料。"
+                )
+            if focus.strip():
+                request += " " + focus.strip()[:250]
+        summary = reviewed_summary(
+            ctx.model,
+            cues,
+            request,
+            video_id=row.id if isinstance(ctx.model, MeteredModel) else None,
+            scope=(str(ctx.conversation_id), str(row.task_id), row.status),
+        )
+        if ctx.select(str(row.id)).task_id != row.task_id:
+            raise ValueError("总结期间视频任务已变更，请重试")
+        return ctx.record_summary(row, summary, records, compact=compact)
 
     return [load_video, search_video, get_video_content, get_frames, create_output]

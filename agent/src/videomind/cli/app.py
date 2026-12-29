@@ -205,6 +205,9 @@ def run():
     parser.add_argument("--cache", choices=("migrate", "stats"), help="整理旧缓存或查看磁盘缓存统计")
     args = parser.parse_args()
     load_environment()
+    if args.trace:
+        from videomind.core.observability import configure
+        configure("cli")
     try:
         if args.cache == "stats":
             print(cache.report())

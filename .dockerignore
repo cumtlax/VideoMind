@@ -1,0 +1,21 @@
+# Only ship the source files required by the two image targets.
+**
+!pyproject.toml
+!uv.lock
+!main.py
+!worker.py
+!agent/src/videomind/**/*.py
+!backend/**/*.py
+backend/tests/
+!scripts/resources.py
+!deploy/entry.py
+!deploy/nginx.conf
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/index.html
+!frontend/tsconfig.json
+!frontend/vite.config.ts
+!frontend/src/**
+!frontend/public/**
+**/.env*
+**/__pycache__/

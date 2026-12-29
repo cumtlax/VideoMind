@@ -1,7 +1,11 @@
 export type Evidence = { video_id: string; start_ms: number; end_ms: number; type: string }
+export type Tool = { tool: string; action?: string | null }
+export type Step = { item?:number; sampled_ms?:number[]; frames_left?:number; reason?:string; call_id?:string; at_ms?:number; duration_ms?:number; status?:string; count?:number; stage: string; tool?: string; action?: string | null; batch?: number; total?: number }
 export type Video = {
   id: string
+  task_id: string
   title: string
+  current_stage: string | null
   source_type: 'LOCAL' | 'ONLINE'
   current: boolean
   status: string
@@ -13,10 +17,15 @@ export type User = { id: string; username: string }
 export type Token = { access_token: string; token_type: string; expires_in: number }
 export type Conversation = { id: string; title: string | null; created_at: string; updated_at: string }
 export type StoredMessage = {
+  trace_id?: string | null
+  usage?: Usage | null
   id: string
   turn_id: string | null
   evidence: Evidence[]
   files: string[]
+  tools: Tool[]
+  steps: Step[]
+  task_ids?: string[]
   role: 'USER' | 'ASSISTANT'
   content: string
   status: string
@@ -28,6 +37,7 @@ export type Usage = {
   input_tokens: number
   output_tokens: number
   total_tokens: number
+  duration_ms: number
 }
 export type AskResponse = {
   turn_id: string
@@ -38,12 +48,12 @@ export type AskResponse = {
   files: string[]
   usage: Usage
 }
-export const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
 
 export class ApiError extends Error {
   status: number
-  constructor(status: number, message: string) {
-    super(message)
+  constructor(status: number, message: string, traceId?: string | null) {
+    super(traceId && status >= 500 ? `${message}（追踪编号 ${traceId}）` : message)
     this.status = status
   }
 }
@@ -60,13 +70,14 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const accessToken = token()
   if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`)
   const response = await fetch(`${API_BASE}${path}`, { ...init, headers })
+  if (response.status === 204) return undefined as T
   if (response.ok && path.includes('/files/')) return (await response.text()) as T
   const body = await response.json().catch(() => ({}))
   if (!response.ok) {
     if (response.status === 422 && path.startsWith('/api/auth/'))
-      throw new ApiError(422, '请检查用户名格式和密码长度。')
+      throw new ApiError(422, '请检查用户名格式，密码不能为空或全为空格。')
     const detail = typeof body.detail === 'string' ? body.detail : '请求失败，请稍后重试。'
-    throw new ApiError(response.status, detail)
+    throw new ApiError(response.status, detail, response.headers.get("X-Trace-ID"))
   }
   return body as T
 }
@@ -93,30 +104,36 @@ export const api = {
   select(cid: string, id: string) {
     return request('/api/media/' + cid + '/' + id + '/select', { method: 'POST' })
   },
-  play(cid: string, id: string) {
-    return request<{ external: string | null }>('/api/media/' + cid + '/' + id + '/play', {
-      method: 'POST',
-    })
-  },
   file(cid: string, turn: string, name: string) {
     return request<string>('/api/media/' + cid + '/files/' + turn + '/' + encodeURIComponent(name))
   },
-  add(cid: string, source: File | string) {
+  add(cid: string, source: File | string, traceId: string) {
+    const headers = { "X-Trace-ID": traceId }
     if (typeof source === 'string')
       return request<{ video_id: string }>('/api/videos/url', {
         method: 'POST',
+        headers,
         body: JSON.stringify({ conversation_id: cid, url: source }),
       })
     const form = new FormData()
     form.append('conversation_id', cid)
     form.append('file', source)
-    return request<{ video_id: string }>('/api/videos/upload', { method: 'POST', body: form })
+    return request<{ video_id: string }>('/api/videos/upload', { method: 'POST', headers, body: form })
   },
   logout() {
     return request('/api/media/session', { method: 'DELETE' })
   },
   conversations() {
     return request<Conversation[]>('/api/conversations?limit=100')
+  },
+  deleteConversation(id: string) {
+    return request<void>('/api/conversations/' + id, { method: 'DELETE' })
+  },
+  renameConversation(id: string, title: string) {
+    return request<Conversation>('/api/conversations/' + id, {
+      method: 'PATCH',
+      body: JSON.stringify({ title }),
+    })
   },
   createConversation(title: string) {
     return request<Conversation>('/api/conversations', {
@@ -129,10 +146,15 @@ export const api = {
       `/api/conversations/${conversationId}/messages?limit=100&offset=${offset}`,
     )
   },
-  ask(conversationId: string, content: string, vision = false) {
-    return request<AskResponse>(`/api/conversations/${conversationId}/messages`, {
+  ask(conversationId: string, content: string, signal: AbortSignal, traceId: string) {
+    const headers = new Headers({ Accept: 'text/event-stream', 'Content-Type': 'application/json', 'X-Trace-ID': traceId })
+    const accessToken = token()
+    if (accessToken) headers.set('Authorization', 'Bearer ' + accessToken)
+    return fetch(API_BASE + '/api/conversations/' + conversationId + '/messages', {
       method: 'POST',
-      body: JSON.stringify({ content, vision }),
+      headers,
+      signal,
+      body: JSON.stringify({ content, vision: true }),
     })
   },
   openEvents(conversationId: string, lastEventId: string | null, signal: AbortSignal) {

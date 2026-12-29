@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import logging
+import os
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
+from videomind.config import setting
+from videomind.core.observability import span
 from videomind.storage.database import DatabaseError
+from videomind.storage.models import VideoRecord
 from videomind.storage.repositories import (
     PartRepository,
     SegmentRepository,
@@ -16,7 +22,13 @@ from videomind.storage.repositories import (
 )
 from videomind.video.online import OnlineVideo
 from videomind.video.segments import Segments
-from videomind.workflow.analyzer import ContentAnalyzer, SegmentDraft
+from videomind.video.transcription import BlockError
+from videomind.workflow.analyzer import (
+    ContentAnalyzer,
+    SegmentDraft,
+    visual_samples,
+    visual_segments,
+)
 from videomind.workflow.index import IndexService
 from videomind.workflow.media import MediaInfo, MediaProcessor
 
@@ -83,8 +95,17 @@ class VideoWorkflow:
         info: MediaInfo = self.media.inspect(source)
         if isinstance(self.tasks, TaskRepository):
             self.tasks.set_media_info(video_id, info.metadata.get("title"), info.duration_ms)
+        if isinstance(self.tasks, TaskRepository) and not self.tasks.progress(task_id):
+            return WorkflowResult(task_id, video_id, "CANCELLED", 0, 0, 0, 0)
+        self.tasks.update(task_id, current_stage="ACQUIRING")
         cues = self.media.subtitles(source, explicit=subtitle, model_name=model_name, refresh=refresh)
         stream = isinstance(cues, Segments)
+        visual = info.has_video and os.getenv("DASHSCOPE_VISION_ENABLED", "").strip().lower() in {"true", "1", "yes"}
+        if stream and visual and not info.has_audio:
+            cues = []
+            stream = False
+        if stream:
+            cues.detect_speech = visual
         duration = (
             round(cues.duration * 1000)
             if stream
@@ -95,81 +116,147 @@ class VideoWorkflow:
         if not stream and cues and all(c.start * 1000 >= duration for c in cues):
             raise ValueError("字幕时间完全超出媒体时长，请核对来源")
         ranges = self._part_ranges(duration)
-        self.tasks.update(task_id, current_stage="TRANSCRIBING", total_parts=len(ranges))
+        video = VideoRecord(video_id, info.source.url if isinstance(info.source, OnlineVideo) else str(info.source),
+                            "ONLINE" if isinstance(info.source, OnlineVideo) else "LOCAL",
+                            info.metadata.get("title") or "", str(info.source) if isinstance(info.source,Path) else None, duration)
+        analysis_stage = "TRANSCRIBING" if stream else "READING_SUBTITLES"
+        self.tasks.update(task_id, current_stage=analysis_stage, total_parts=len(ranges))
         completed = indexed = count = 0
         by_part = {}
+        coverage = {}
         if not stream:
             for cue in cues:
                 if cue.start * 1000 < duration:
                     if cue.end * 1000 > duration:
                         cue = replace(cue, end=duration / 1000)
-                    by_part.setdefault(round(cue.start * 1000) // self.PART_MS, []).append(cue)
-        for number, (start, end) in enumerate(ranges):
-            if (
-                isinstance(self.tasks, TaskRepository)
-                and self.tasks.progress(task_id).status == "CANCELLED"
-            ):
-                return WorkflowResult(
-                    task_id, video_id, "CANCELLED", len(ranges), completed, count, indexed
-                )
-            existing = self.parts.get(task_id, number) if hasattr(self.parts, "get") else None
-            if existing and existing[4] == "READY":
-                completed += 1
-                continue
-            part_id = self.parts.create(task_id, video_id, number, start, end, status="PROCESSING")
-            try:
-                self.tasks.update(task_id, current_stage="TRANSCRIBING")
-                if stream:
-                    rows = cues.cached(number)
-                    if rows is None:
-                        rows = cues.transcribe(number)
-                else:
-                    rows = by_part.get(number, [])
-                drafts = self.analyzer.transcript_segments(rows)
-                if number == 0 and isinstance(self.tasks, TaskRepository):
-                    title = info.metadata.get("title") or getattr(info.source, "stem", None)
-                    if title and (
-                        not isinstance(info.source, Path) or info.source.suffix.lower() != ".srt"
-                    ):
-                        drafts.append(SegmentDraft("VIDEO_METADATA", 0, 0, str(title)))
-                records = [
-                    (
-                        "SUBTITLE" if not stream and d.segment_type == "ASR" else d.segment_type,
-                        d.start_ms,
-                        d.end_ms,
-                        d.content,
-                        d.frame_path,
-                        d.confidence,
-                        d.is_generated,
-                        None,
-                        d.metadata,
-                        None,
-                    )
-                    for d in drafts
-                ]
-                ids = self.segments.write_batch(video_id, part_id, records)
-                if self.indexer and ids:
-                    self.tasks.update(task_id, current_stage="INDEXING")
-                    try:
-                        indexed += self.indexer.index(ids, [d.content for d in drafts])
-                    except DatabaseError:
-                        raise
-                    except (ValueError, OSError, RuntimeError) as exc:
-                        logging.getLogger(__name__).warning(
-                            "任务 %s 分段 %s 向量索引不可用，保留 BM25（%s）",
-                            task_id,
-                            number,
-                            type(exc).__name__,
+                    first = round(cue.start * 1000) // self.PART_MS
+                    by_part.setdefault(first, []).append(cue)
+                    for i in range(first, (round(cue.end * 1000)-1)//self.PART_MS+1):
+                        coverage.setdefault(i, []).append(cue)
+        def stopped():
+            if not isinstance(self.tasks, TaskRepository):
+                return False
+            task = self.tasks.progress(task_id)
+            return not task or task.status == "CANCELLED"
+
+        workers = min(4, setting("ASR_CONCURRENCY", 2, 1)) if stream and not cues.remote else 1
+        queue = {}
+        pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+
+        def transcribe(index):
+            with span("transcribe", part_number=index,task_id=task_id) as meta:
+                rows = cues.cached(index)
+                meta["reused"] = rows is not None
+                return rows if rows is not None else cues.transcribe(index)
+
+        deferred = []
+        failures = []
+
+        def schedule():
+            for number in range(len(ranges)):
+                yield number, False
+            for number in deferred:
+                yield number, True
+
+        try:
+            for number, retry in schedule():
+                start, end = ranges[number]
+                if stopped():
+                    return WorkflowResult(task_id, video_id, "CANCELLED", len(ranges), completed, count, indexed)
+                existing = self.parts.get(task_id, number) if hasattr(self.parts, "get") else None
+                if existing and existing[4] == "READY":
+                    completed += 1
+                    continue
+                part_id = self.parts.create(task_id, video_id, number, start, end, status="PROCESSING")
+                try:
+                    self.tasks.update(task_id, current_stage=analysis_stage)
+                    if stream:
+                        if retry:
+                            rows = cues.transcribe(number, compensate=True)
+                        elif pool:
+                            # 保持有界窗口，按原片顺序入库。只预取尚未处理的本地音频。
+                            for idx in range(number, min(number + workers, len(ranges))):
+                                if idx in queue:
+                                    continue
+                                if idx != number and hasattr(self.parts, "get"):
+                                    saved = self.parts.get(task_id, idx)
+                                    if saved and saved[4] == "READY":
+                                        continue
+                                queue[idx] = pool.submit(copy_context().run, transcribe, idx)
+                            rows = queue.pop(number).result()
+                        else:
+                            rows = transcribe(number)
+                    else:
+                        rows = by_part.get(number, [])
+                    if stream and stopped():
+                        return WorkflowResult(task_id, video_id, "CANCELLED", len(ranges), completed, count, indexed)
+                    drafts = self.analyzer.transcript_segments(rows)
+                    if visual:
+                        # 外部字幕可能跨越 90 秒边界，上一段延续过来的字幕也算覆盖。
+                        times = visual_samples(rows if stream else coverage.get(number, []), start, end)
+                        if times:
+                            self.tasks.update(task_id, current_stage="ANALYZING_FRAMES")
+                            samples = visual_segments(video, times)
+                            if stopped():
+                                return WorkflowResult(task_id, video_id, "CANCELLED", len(ranges), completed, count, indexed)
+                            drafts.extend(samples)
+                    if number == 0 and isinstance(self.tasks, TaskRepository):
+                        title = info.metadata.get("title") or getattr(info.source, "stem", None)
+                        if title and (not isinstance(info.source, Path) or info.source.suffix.lower() != ".srt"):
+                            drafts.append(SegmentDraft("VIDEO_METADATA", 0, 0, str(title)))
+                    records = [
+                        (
+                            "SUBTITLE" if not stream and d.segment_type == "ASR" else d.segment_type,
+                            d.start_ms,
+                            d.end_ms,
+                            d.content,
+                            d.frame_path,
+                            d.confidence,
+                            d.is_generated,
+                            None,
+                            d.metadata,
+                            None,
                         )
-                self.parts.update(part_id, "READY")
-                count += len(ids)
-                completed += 1
-                self.tasks.update(task_id, status="PARTIAL", completed_parts=completed)
-                if self.on_commit:
-                    self.on_commit()
-            except Exception as exc:
-                self.parts.update(part_id, "FAILED", error_message=type(exc).__name__)
-                raise
+                        for d in drafts
+                    ]
+                    ids = self.segments.write_batch(video_id, part_id, records)
+                    if self.indexer and ids:
+                        self.tasks.update(task_id, current_stage="INDEXING")
+                        try:
+                            with span("index",task_id=task_id,part_number=number,count=len(ids)) as meta:
+                                meta["indexed"] = self.indexer.index(ids, [d.content for d in drafts])
+                                indexed += meta["indexed"]
+                        except DatabaseError:
+                            raise
+                        except (ValueError, OSError, RuntimeError) as exc:
+                            logging.getLogger(__name__).warning(
+                                "任务 %s 分段 %s 向量索引不可用，保留 BM25（%s）",
+                                task_id,
+                                number,
+                                type(exc).__name__,
+                            )
+                    self.parts.update(part_id, "READY")
+                    count += len(ids)
+                    completed += 1
+                    self.tasks.update(task_id, status="PARTIAL", completed_parts=completed)
+                    if self.on_commit:
+                        self.on_commit()
+                except BlockError as exc:
+                    self.parts.update(part_id, "FAILED", error_message=str(exc)[:360])
+                    if retry:
+                        failures.append((number, str(exc)))
+                    else:
+                        deferred.append(number)
+                    continue
+                except Exception as exc:
+                    self.parts.update(part_id, "FAILED", error_message=type(exc).__name__)
+                    raise
+        finally:
+            if pool:
+                pool.shutdown(wait=True, cancel_futures=True)
+        if failures:
+            number, reason = failures[0]
+            raise BlockError(f"第 {number + 1} 段补偿失败（共 {len(failures)} 段）：{reason}")
         if isinstance(self.segments, SegmentRepository):
             count = self.segments.count_for_task(task_id)
         self.tasks.update(
@@ -178,6 +265,6 @@ class VideoWorkflow:
             current_stage="READY",
             completed_parts=completed,
             finished_at=datetime.now(UTC),
-            error_message="无字幕和音轨，可用 --vision 按需查看画面" if not stream and not cues else None,
+            error_message="无字幕和音轨，可用 --vision 按需查看画面" if not stream and not cues and not visual else None,
         )
         return WorkflowResult(task_id, video_id, "READY", len(ranges), completed, count, indexed)

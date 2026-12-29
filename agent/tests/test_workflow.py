@@ -69,6 +69,185 @@ class FakeIndexer:
 
 
 class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict("os.environ", DASHSCOPE_VISION_ENABLED="false"))
+
+    def test_visual_windows_keep_spoken_intervals(self):
+        from videomind.workflow.analyzer import visual_samples
+
+        self.assertEqual(visual_samples([], 0, 90000), [15, 45, 75])
+        self.assertEqual(visual_samples([], 0, 1500), [0.75])
+        self.assertEqual(
+            visual_samples([Cue("a", 89, 91, "跨段")], 90000, 180000), [135, 165]
+        )
+        self.assertEqual(visual_samples([Cue("a", 75, 80, "讲话")], 0, 90000), [15, 45])
+
+    def test_silent_video_indexes_visual_evidence_without_audio(self):
+        media, tasks, segments, index = (
+            FakeMedia(),
+            FakeTasks(),
+            FakeSegments(),
+            FakeIndexer(),
+        )
+        media.inspect = lambda src: MediaInfo(Path(src), 45000, False, True, {})
+        media.subtitles = lambda *a, **kw: []
+        workflow = VideoWorkflow(
+            media=media,
+            tasks=tasks,
+            parts=FakeParts(),
+            segments=segments,
+            indexer=index,
+        )
+        with (
+            patch.dict("os.environ", DASHSCOPE_VISION_ENABLED="true"),
+            patch(
+                "videomind.workflow.analyzer.analyze_frames",
+                return_value=[
+                    (15, "a.jpg", "切菜", "字幕"),
+                    (37.5, "b.jpg", "装盘", ""),
+                ],
+            ) as frames,
+        ):
+            result = workflow.run("silent.mp4", video_id=uuid4(), task_id=uuid4())
+        self.assertEqual(frames.call_args.args[1], [15, 37.5])
+        self.assertEqual(result.status, "READY")
+        self.assertTrue(
+            any(r.get("current_stage") == "ANALYZING_FRAMES" for r in tasks.updates)
+        )
+        self.assertEqual(
+            [s[:2] for s in segments.created[:3]],
+            [
+                ("FRAME_DESCRIPTION", 15000),
+                ("OCR", 15000),
+                ("FRAME_DESCRIPTION", 37500),
+            ],
+        )
+        self.assertEqual(index.calls[0][1][:3], ["切菜", "字幕", "装盘"])
+        self.assertIsNone(tasks.updates[-1]["error_message"])
+
+    def test_mixed_part_detects_speech_before_transcription(self):
+        from videomind.video.segments import Segments
+
+        media, segments = FakeMedia(), FakeSegments()
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict("os.environ", DASHSCOPE_VISION_ENABLED="true"),
+            patch(
+                "videomind.workflow.analyzer.analyze_frames",
+                return_value=[(15, "a.jpg", "动作", "")],
+            ) as frames,
+        ):
+            stream = Segments(Path("test.mp4"), Path(tmp), 60, "mock")
+            media.subtitles = lambda *args, **kwargs: stream
+
+            def transcribe(number):
+                self.assertTrue(stream.detect_speech)
+                return [Cue("a", 32, 46, "原话")]
+
+            stream.transcribe = transcribe
+            workflow = VideoWorkflow(
+                media=media,
+                tasks=FakeTasks(),
+                parts=FakeParts(),
+                segments=segments,
+                indexer=FakeIndexer(),
+            )
+            workflow.run("test.mp4", video_id=uuid4(), task_id=uuid4())
+        self.assertEqual(frames.call_args.args[1], [15])
+        self.assertEqual(
+            [r[0] for r in segments.created[:2]], ["ASR", "FRAME_DESCRIPTION"]
+        )
+
+    def test_disabled_vision_never_submits_frames(self):
+        with patch("videomind.workflow.analyzer.analyze_frames") as frames:
+            workflow = VideoWorkflow(
+                media=FakeMedia(),
+                tasks=FakeTasks(),
+                parts=FakeParts(),
+                segments=FakeSegments(),
+                indexer=FakeIndexer(),
+            )
+            workflow.run("test.mp4", video_id=uuid4(), task_id=uuid4())
+            frames.assert_not_called()
+
+    def test_rejected_part_is_retried_after_other_parts(self):
+        from videomind.video.segments import Segments
+        from videomind.video.transcription import BlockError
+        from videomind.workflow.worker import retry_delay
+
+        for recovered in (True, False):
+            with TemporaryDirectory() as tmp:
+                media = FakeMedia()
+                stream = Segments(
+                    Path("test.mp4"), Path(tmp), 180, "mock", track="auto"
+                )
+                media.subtitles = lambda *a, stream=stream, **kw: stream
+                calls = []
+
+                def recognize(n, *, compensate=False, calls=calls, recovered=recovered):
+                    calls.append((n, compensate))
+                    if n == 0 and not (compensate and recovered):
+                        raise BlockError("HTTP 400 request_id=test")
+                    return [Cue("S1", n * 90, n * 90 + 2, "内容")]
+
+                stream.transcribe = recognize
+                tasks = FakeTasks()
+                workflow = VideoWorkflow(
+                    media=media,
+                    tasks=tasks,
+                    parts=FakeParts(),
+                    indexer=FakeIndexer(),
+                    segments=FakeSegments(),
+                )
+                if recovered:
+                    result = workflow.run("test.mp4", video_id=uuid4(), task_id=uuid4())
+                    self.assertEqual(result.completed_parts, 2)
+                else:
+                    with self.assertRaisesRegex(
+                        BlockError, "request_id=test"
+                    ) as caught:
+                        workflow.run("test.mp4", video_id=uuid4(), task_id=uuid4())
+                    self.assertIsNone(retry_delay(caught.exception, 1))
+                    self.assertFalse(
+                        any(t.get("status") == "READY" for t in tasks.updates)
+                    )
+                self.assertEqual(calls, [(0, False), (1, False), (0, True)])
+
+    def test_parallel_local_transcription_commits_in_order(self):
+        import os
+        from threading import Barrier
+
+        from videomind.video.segments import Segments
+
+        barrier = Barrier(2, timeout=4)
+        media = FakeMedia()
+        segments = FakeSegments()
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict(os.environ, VIDEOMIND_ASR_CONCURRENCY="2"),
+        ):
+            stream = Segments(Path("sample.mp4"), Path(tmp), 180, "mock")
+            media.subtitles = lambda *args, **kwargs: stream
+
+            def recognize(number):
+                barrier.wait()
+                start, end = stream.bounds(number)
+                return [Cue(str(number), start, end, str(number))]
+
+            stream.transcribe = recognize
+            workflow = VideoWorkflow(
+                media=media,
+                segments=segments,
+                tasks=FakeTasks(),
+                parts=FakeParts(),
+                indexer=FakeIndexer(),
+            )
+            result = workflow.run("sample.mp4", video_id=uuid4(), task_id=uuid4())
+            self.assertEqual(result.completed_parts, 2)
+            self.assertEqual(
+                [x[1] for x in segments.created if x[0] == "ASR"], [0, 90000]
+            )
+
     def test_separate_language_caption_and_same_name_priority(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -78,7 +257,9 @@ class WorkflowTests(unittest.TestCase):
             video.touch()
             track = root / "subtitles" / "lesson.English.txt"
             track.write_bytes((ROOT / "demo.srt").read_bytes())
-            with patch("videomind.workflow.media.subtitles", side_effect=AssertionError):
+            with patch(
+                "videomind.workflow.media.subtitles", side_effect=AssertionError
+            ):
                 self.assertEqual(len(MediaProcessor().subtitles(video)), 4)
                 video.with_suffix(".srt").write_text(
                     "1\n00:00:00,000 --> 00:00:01,000\n优先", encoding="utf-8"
@@ -92,7 +273,10 @@ class WorkflowTests(unittest.TestCase):
             video.touch()
             with (
                 patch("videomind.video.prepare.cache_dir", return_value=root),
-                patch("videomind.video.prepare.streams", return_value={"streams": [{"codec_type": "video"}]}),
+                patch(
+                    "videomind.video.prepare.streams",
+                    return_value={"streams": [{"codec_type": "video"}]},
+                ),
             ):
                 self.assertEqual(MediaProcessor().subtitles(video), [])
 
@@ -103,7 +287,12 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(info.has_video)
 
     def test_workflow_saves_parts_segments_and_index(self):
-        tasks, parts, segments, indexer = FakeTasks(), FakeParts(), FakeSegments(), FakeIndexer()
+        tasks, parts, segments, indexer = (
+            FakeTasks(),
+            FakeParts(),
+            FakeSegments(),
+            FakeIndexer(),
+        )
         workflow = VideoWorkflow(
             media=FakeMedia(),
             tasks=tasks,
@@ -124,7 +313,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(parts.created), 2)
         self.assertEqual(len(segments.created), 3)
         self.assertEqual(
-            [t for _, batch in indexer.calls for t in batch], ["第一段内容", "第二段内容", "第三段内容"]
+            [t for _, batch in indexer.calls for t in batch],
+            ["第一段内容", "第二段内容", "第三段内容"],
         )
         self.assertEqual(tasks.updates[-1]["status"], "READY")
 

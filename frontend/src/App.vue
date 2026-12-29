@@ -1,6 +1,17 @@
 <script setup lang="ts">
 import { onMounted, ref, computed } from 'vue'
-import { PanelLeft, LogOut, MessageSquare, Plus, Eye, EyeOff, Search, X } from 'lucide-vue-next'
+import {
+  Trash2,
+  Pencil,
+  PanelLeft,
+  LogOut,
+  MessageSquare,
+  Plus,
+  Eye,
+  EyeOff,
+  Search,
+  X,
+} from 'lucide-vue-next'
 import { api, clearToken, saveToken, type Conversation, type User } from './api'
 import Studio from './Studio.vue'
 
@@ -17,10 +28,76 @@ const chats = ref<Conversation[]>([]),
   query = ref('')
 const active = computed(() => chats.value.find((c) => c.id === current.value))
 const matches = computed(() =>
-  chats.value.filter((c) => c.title?.toLowerCase().includes(query.value.trim().toLowerCase())),
+  chats.value.filter((c) => (c.title || '新会话').toLowerCase().includes(query.value.trim().toLowerCase())),
 )
 const creating = ref(false)
 const title = ref('')
+const editing = ref('')
+const saving = ref(new Set<string>())
+function edit(c: Conversation) {
+  editing.value = c.id
+  title.value = c.title || '新会话'
+  error.value = ''
+}
+const vSelectTitle = {
+  mounted(el: HTMLInputElement) {
+    el.focus()
+    el.select()
+  },
+}
+async function save(c: Conversation) {
+  if (editing.value !== c.id) return
+  editing.value = ''
+  const value = title.value.trim()
+  if (!value || value === c.title) return
+  const key = epoch
+  saving.value.add(c.id)
+  try {
+    const updated = await api.renameConversation(c.id, value)
+    if (key === epoch) Object.assign(c, updated)
+  } catch (e) {
+    if (key === epoch) fail(e)
+  } finally {
+    saving.value.delete(c.id)
+  }
+}
+const confirmation = ref<HTMLDialogElement>()
+const target = ref<Conversation>()
+const deleting = ref(false)
+const deleteError = ref('')
+function confirmDelete(c: Conversation) {
+  target.value = c
+  deleteError.value = ''
+  confirmation.value?.showModal()
+}
+async function removeConversation() {
+  if (!target.value || deleting.value) return
+  const id = target.value.id
+  const key = epoch
+  deleting.value = true
+  deleteError.value = ''
+  try {
+    await api.deleteConversation(id)
+    if (key !== epoch) return
+    const index = chats.value.findIndex((c) => c.id === id)
+    if (index >= 0) chats.value.splice(index, 1)
+    confirmation.value?.close()
+    error.value = ''
+    if (!matches.value.length) query.value = ''
+    if (current.value === id) {
+      current.value =
+        (query.value ? matches.value[0] : (chats.value[index] ?? chats.value.at(-1)))?.id ?? ''
+    }
+  } catch (e) {
+    if (key !== epoch) return
+    if ((e as { status?: number }).status === 401) logout(true)
+    else deleteError.value = (e as { status?: number }).status === 409
+      ? '会话正在生成回答，完成后可删除。'
+      : '删除失败，请检查连接后重试。'
+  } finally {
+    deleting.value = false
+  }
+}
 let epoch = 0
 
 function toggleMode() {
@@ -30,11 +107,12 @@ function toggleMode() {
 }
 function logout(expired = false) {
   epoch++
+  target.value = undefined
   void api.logout().catch(() => {})
   clearToken()
   user.value = null
   chats.value = []
-  current.value = query.value = title.value = password.value = ''
+  editing.value = current.value = query.value = title.value = password.value = ''
   show.value = drawer.value = register.value = false
   error.value = expired ? '登录已过期，请重新登录。' : ''
 }
@@ -57,11 +135,13 @@ async function create() {
   creating.value = true
   const key = epoch
   try {
-    const c = await api.createConversation(title.value.trim() || '新会话')
+    const c = await api.createConversation('新会话')
     if (key !== epoch) return
     chats.value.unshift(c)
     query.value = title.value = ''
-    open(c.id)
+    current.value = c.id
+    if (window.matchMedia('(max-width: 1050px)').matches) drawer.value = true
+    edit(c)
   } catch (e) {
     if (key === epoch) fail(e)
   } finally {
@@ -137,10 +217,8 @@ onMounted(() => {
                 name="password"
                 :type="show ? 'text' : 'password'"
                 :autocomplete="register ? 'new-password' : 'current-password'"
-                minlength="10"
-                maxlength="128"
                 required
-                placeholder="至少 10 个字符"
+                placeholder="输入密码"
               />
               <button type="button" :aria-label="show ? '隐藏密码' : '显示密码'" @click="show = !show">
                 <EyeOff v-if="show" /><Eye v-else />
@@ -154,10 +232,7 @@ onMounted(() => {
         </form>
         <p class="toggle">
           {{ register ? '已有账户？' : '还没有账户？'
-          }}<button
-            :disabled="busy"
-            @click="toggleMode"
-          >
+          }}<button :disabled="busy" @click="toggleMode">
             {{ register ? '返回登录' : '创建账户' }}
           </button>
         </p>
@@ -175,26 +250,74 @@ onMounted(() => {
         >
           <X /></button
       ></strong>
-      <form class="new" @submit.prevent="create">
-        <input v-model="title" aria-label="新会话标题" placeholder="新会话标题（可选）" maxlength="64" />
-        <button class="primary" :disabled="creating"><Plus />新建会话</button>
-      </form>
+      <button class="primary new" :disabled="creating" @click="create"><Plus />新建会话</button>
       <label class="filter"
         ><Search /><input v-model="query" placeholder="搜索会话" aria-label="搜索会话"
       /></label>
       <small>会话记录</small>
       <nav>
-        <button v-for="c in matches" :key="c.id" :aria-current="c.id === current" @click="open(c.id)">
-          <MessageSquare /><span>{{ c.title }}</span>
-        </button>
+        <div v-for="c in matches" :key="c.id" class="conversation" :class="{ current: c.id === current }">
+          <form v-if="editing === c.id" @submit.prevent="save(c)">
+            <input
+              v-select-title
+              v-model="title"
+              aria-label="编辑会话标题"
+              maxlength="64"
+              @blur="save(c)"
+              @keydown.esc="!$event.isComposing && (editing = '')"
+            />
+          </form>
+          <template v-else>
+            <button :aria-current="c.id === current" @click="open(c.id)">
+              <MessageSquare /><span>{{ c.title || '新会话' }}</span>
+            </button>
+            <button
+              class="rename"
+              :aria-label="'重命名会话 ' + c.title"
+              title="重命名"
+              :disabled="saving.has(c.id)"
+              @click="edit(c)"
+            >
+              <Pencil />
+            </button>
+            <button
+              class="remove"
+              :aria-label="'删除会话 ' + (c.title || '新会话')"
+              title="删除会话"
+              :disabled="saving.has(c.id) || deleting"
+              @click="confirmDelete(c)"
+            >
+              <Trash2 />
+            </button>
+          </template>
+        </div>
         <small v-if="!matches.length">{{ query ? '没有匹配的会话' : '暂无会话' }}</small>
       </nav>
       <div class="profile">
-        <b>{{ user.username[0] }}</b
-        ><span>{{ user.username }}</span
+        <b>{{ user.username[0] }}</b><span>{{ user.username }}</span
         ><button aria-label="退出登录" title="退出登录" @click="logout()"><LogOut /></button>
       </div>
     </aside>
+    <dialog
+      ref="confirmation"
+      class="delete-dialog"
+      aria-labelledby="delete-heading"
+      aria-describedby="delete-description"
+      @cancel="deleting && $event.preventDefault()"
+      @close="target = undefined"
+    >
+      <h3 id="delete-heading">删除会话？</h3>
+      <p id="delete-description">
+        将永久删除「{{ target?.title || '新会话' }}」的聊天记录和笔记，并清理其他会话未使用的视频副本及解析资料。电脑上的原始文件会保留。
+      </p>
+      <p v-if="deleteError" role="alert">{{ deleteError }}</p>
+      <footer>
+        <button autofocus :disabled="deleting" @click="confirmation?.close()">取消</button>
+        <button class="danger" :disabled="deleting" @click="removeConversation">
+          {{ deleting ? '正在删除…' : '确认删除' }}
+        </button>
+      </footer>
+    </dialog>
     <div class="desk">
       <header>
         <button class="mobile" aria-label="打开会话" @click="drawer = true"><PanelLeft /></button
@@ -206,7 +329,7 @@ onMounted(() => {
       <div v-else class="welcome">
         <span class="logo"></span>
         <h2>开始你的第一次对话</h2>
-        <p>新建会话后，上传视频或粘贴链接。</p>
+        <p>新建会话后，把视频拖入输入框，或发送视频链接和问题。</p>
         <button class="primary" :disabled="creating" @click="create"><Plus />新建会话</button>
       </div>
     </div>

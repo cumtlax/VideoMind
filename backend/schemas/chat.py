@@ -1,0 +1,29 @@
+from typing import Annotated
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, StringConstraints
+
+
+class AskRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=12000)]
+    vision: bool = False
+
+
+class UsageResponse(BaseModel):
+    calls: int
+    measured: int
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+    duration_ms: int = 0
+
+
+class AskResponse(BaseModel):
+    turn_id: UUID
+    answer: str
+    status: str
+    wait_status: str | None = None
+    evidence: list
+    files: list[str]
+    usage: UsageResponse

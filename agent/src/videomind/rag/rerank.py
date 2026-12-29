@@ -1,6 +1,8 @@
 import math
 from collections import defaultdict
 
+from videomind.rag.tokenization import keywords, normalize
+
 
 def fuse(*rankings, weights=None):
     scores = defaultdict(float)
@@ -37,3 +39,40 @@ def rerank(index, candidates, lexical, dense, keys, query, *, lexical_weight=1.0
         (duplicates if text in texts else selected).append(i)
         texts.add(text)
     return (selected + duplicates)[:5]
+
+
+def cross_rank(index, pair, nearest, original, *, calibrate=True):
+    """对译文单独判定置信度。只合并同一授权范围内的片段序号。"""
+    sentence, terms = map(normalize, pair)
+    core = keywords(sentence)
+    extras = keywords(terms) - core
+    scope = range(len(index.cues))
+    lexical = index.lexical(sentence, core, scope)
+    # 扩展词只帮助排序，不能单独作为降低阈值的依据。
+    peak = nearest[0][1]
+    gap = peak - nearest[-1][1]
+    matched = core.intersection(index.postings)
+    supported = len(matched) >= 2 and len(matched) >= 0.4 * len(core)
+    distinct = len(nearest) >= 3 and gap >= 0.035
+    # E5 的绝对分数集中。只有译文核心词被覆盖，或相似度明显分层且前列有词法佐证，才降低门槛。
+    agreement = any(index.positions[str(sid)] in lexical for sid, _, _ in nearest[:3])
+    floor = 0.81 if calibrate and (supported or (distinct and agreement)) else 0.85
+    threshold = max(floor, peak - (0.045 if supported else 0.025))
+    dense = {index.positions[str(sid)]: sim for sid, sim, _ in nearest if sim >= threshold}
+    if not dense:
+        return [], [], list(original)
+    for i, score in index.lexical(terms, extras, scope).items():
+        lexical[i] += 0.35 * score
+    sparse = sorted(lexical, key=lambda i: (-lexical[i], i))
+    semantic = list(dense)
+    combined = fuse(sparse, semantic, original, weights=(0.85, 1, 0.7))
+    ranked = rerank(index, combined, lexical, dense, core, sentence)
+    # 译文不能完全挤掉原查询的首位命中，尤其是含英文标识符的混合查询。
+    if original and original[0] not in ranked:
+        ranked = ranked[:4] + [original[0]]
+    # 前两名出现同样的一组核心词时，以原始语义排序打破平局，避免扩展词主导。
+    if original and len(ranked) >= 2 and ranked[1] == original[0]:
+        overlap = core & index.vocab[ranked[0]]
+        if overlap and overlap == core & index.vocab[ranked[1]]:
+            ranked[0], ranked[1] = ranked[1], ranked[0]
+    return semantic, combined, ranked

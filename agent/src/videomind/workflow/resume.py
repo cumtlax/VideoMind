@@ -6,6 +6,7 @@ from threading import Event, Thread
 from uuid import UUID
 
 import psycopg
+from filelock import Timeout
 from openai import APIError
 from psycopg_pool import PoolTimeout
 
@@ -14,9 +15,12 @@ from videomind.context.budget import Policy
 from videomind.context.builder import History
 from videomind.context.session import ToolContext
 from videomind.core.agent import VideoAgent
+from videomind.core.observability import span, trace
 from videomind.core.runtime import MeteredModel, Usage
+from videomind.core.telemetry import observe_progress
 from videomind.service import generate_answer
-from videomind.storage import pending
+from videomind.storage import cache, pending
+from videomind.storage.cleanup import drain_cleanup
 from videomind.storage.conversation import MemoryStore
 from videomind.storage.repositories import TaskRepository
 from videomind.workflow.coverage import AwaitVideo, require_all
@@ -58,7 +62,13 @@ def answer(req, factory=model_from_env):
     ctx.resume_hint = f"\n后台续答。按视频 UUID 分别核实以下原请求范围，时间单位毫秒：{ctx.limits}"
     agent = VideoAgent(model, ctx)
     try:
-        return generate_answer(agent, req.question, memory)
+
+        def publish(step):
+            if req.claimed_at is not None:
+                pending.progress(req, ctx.steps)
+
+        with observe_progress(publish):
+            return generate_answer(agent, req.question, memory)
     finally:
         if spec.get("trace"):
             req.usage.update(asdict(model.usage))
@@ -68,37 +78,55 @@ def scan(responder=answer, *, leader=None, stop=None):
     for req in pending.waiting():
         if stop is not None and stop.is_set():
             return
-        error = None
         try:
-            check(req)
-        except AwaitVideo:
+            with cache.lock(f"reply-{req.session}", timeout=0):
+                _respond(req, responder, leader)
+        except Timeout:
             continue
-        except ValueError as exc:
-            if str(exc).startswith("PostgreSQL"):
-                raise
-            error = str(exc)
-        if not pending.claim(req, leader):
-            continue
-        if error:
-            pending.finish(req, error=error)
-            continue
-        try:
-            result = responder(req)
-            check(req)
-        except (
-            AwaitVideo,
-            APIError,
-            OSError,
-            RuntimeError,
-            ValueError,
-            TypeError,
-            KeyError,
-            PoolTimeout,
-        ) as exc:
-            LOG.warning("续答 %s 未完成（%s）", req.id, type(exc).__name__)
-            pending.finish(req, error=f"未能生成已核实的回答（{type(exc).__name__}），可重新提问。")
-        else:
-            pending.finish(req, *result)
+
+
+def _respond(req, responder, leader):
+    error = None
+    try:
+        check(req)
+    except AwaitVideo:
+        return
+    except ValueError as exc:
+        if str(exc).startswith("PostgreSQL"):
+            raise
+        error = str(exc)
+    if not pending.claim(req, leader):
+        return
+    with trace(req.spec.get("trace_id") or req.id, req.spec.get("parent_span_id")), span(
+        "reply.resume", conversation_id=req.session, turn_id=req.id, task_id=req.task
+    ) as meta:
+        _finish_claim(req,responder,error,meta)
+
+
+def _finish_claim(req,responder,error,meta):
+    if error:
+        meta.update(status="error",error="SourceChanged")
+        pending.finish(req, error=error)
+        return
+    try:
+        result = responder(req)
+        check(req)
+    except (
+        AwaitVideo,
+        APIError,
+        OSError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+        KeyError,
+        PoolTimeout,
+    ) as exc:
+        meta.update(status="error",error=type(exc).__name__)
+        LOG.warning("续答 %s 未完成（%s）", req.id, type(exc).__name__)
+        pending.finish(req, error=f"未能生成已核实的回答（{type(exc).__name__}），可重新提问。")
+    else:
+        written = pending.finish(req, *result)
+        meta["outcome"] = "COMPLETED" if written else "STALE"
 
 
 class ReplyLoop:
@@ -123,6 +151,7 @@ class ReplyLoop:
         while not self.stop.is_set():
             self.wake.clear()
             try:
+                drain_cleanup()
                 scan(leader=self.leader, stop=self.stop)
             except Exception as exc:  # noqa: BLE001 - 隔离单次扫描故障，避免后台线程退出
                 LOG.warning("续答扫描异常（%s）", type(exc).__name__)

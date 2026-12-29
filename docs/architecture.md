@@ -14,7 +14,7 @@
 - 本地视频与在线视频来源
 - Web 本地视频上传、在线视频提交和解析进度查询
 - Web Agent 问答和 SSE 事件推送
-- Vue 3 工作台、本地视频播放、时间证据跳转、笔记与交互演示预览
+- Vue 3 工作台、会话视频列表、实时进度、Markdown 笔记预览与下载
 
 以下内容暂不实现：
 
@@ -43,22 +43,36 @@ Web 视频接口把账户会话 ID 和来源一起提交给应用服务。上传
 | --- | --- |
 | [cli](../agent/src/videomind/cli/) | app.py 负责解析终端输入、确认清空及展示结果。commands.py 提供命令列表，terminal.py 处理补全 |
 | [service.py](../agent/src/videomind/service.py) | ChatService 负责会话恢复、视频登记、问答、待答、记忆管理和结果保存。CLI 与自动评测共用这一入口 |
-| [core](../agent/src/videomind/core/) | agent.py 负责决策循环、上下文组装和工具调度，tools.py 定义五个工具的接口。evidence.py 和 claims.py 校验证据，runtime.py 统计调用 |
+| [core](../agent/src/videomind/core/) | 单 Agent 的决策、规划、工具执行、证据核验与答案整合。runtime.py 和 telemetry.py 管理共享调用预算、用量及进度事件 |
 | [context](../agent/src/videomind/context/) | session.py 管理本轮视频范围、资料需求和证据。工具执行和等待登记共用同一套参数检查，coverage.py 统一判断资料是否齐备。builder.py、compressor.py、budget.py 和 tokens.py 管理历史与输入预算 |
 | [workflow](../agent/src/videomind/workflow/) | worker.py 消费解析任务，resume.py 负责续答，analyzer.py 负责整理转写和保存按需采集的视觉资料。pipeline.py 编排分段解析和增量索引 |
 | [video](../agent/src/videomind/video/) | 本地与在线媒体、字幕、语音转写、画面描述和 OCR |
 | [rag](../agent/src/videomind/rag/) | BM25、E5、pgvector 召回、融合和重排序 |
 | [storage](../agent/src/videomind/storage/) | PostgreSQL 连接与表结构、数据访问、记忆、待答请求和磁盘缓存 |
-| [generation](../agent/src/videomind/generation/) | 分批摘要、笔记复核与写入、交互演示模板 |
+| [generation](../agent/src/videomind/generation/) | 分批摘要、笔记复核与写入 |
 | [utils.py](../agent/src/videomind/utils.py) | 文本清洗、采样与 JSON 解析 |
 
 配置由 [config.py](../agent/src/videomind/config.py) 从根目录的 `.env` 加载。数据库继续使用 `videomind_v24` Schema，源码改名无需迁移数据。
 
+## Agent 内部职责
+
+[VideoAgent.ask](../agent/src/videomind/core/agent.py) 仍是单轮问答入口。它组装上下文、调用模型、处理工具与回答之间的切换，并控制纠错轮数。普通单问直接进入决策循环。
+
+| 模块 | 负责的工作 |
+| --- | --- |
+| [planner.py](../agent/src/videomind/core/planner.py) | 校验拆题结果和视频编号，保留公共题干及原始题号，分配抽帧额度，决定首次预取 |
+| [batch.py](../agent/src/videomind/core/batch.py) | 同一个 Agent 按计划执行各题。独立只读题最多并发三项，依赖前文的题目串行处理。按原顺序合并焦点、工具记录和待答需求 |
+| [executor.py](../agent/src/videomind/core/executor.py) | 按允许的工具范围执行预取和模型请求，去重、限制读取次数、记录来源，处理等待与异常。[tools.py](../agent/src/videomind/core/tools.py) 仍定义五个工具 |
+| [evidence.py](../agent/src/videomind/core/evidence.py) | 核验本轮实际送达的证据、视频与任务归属，必要时用已见证据补答。[claims.py](../agent/src/videomind/core/claims.py) 校验数字、时长与对象 |
+| [assembly.py](../agent/src/videomind/core/assembly.py) | 按题号整合答案，检查矛盾，按视频分别展示已核实内容。缺项时通过批次执行器补查，归纳结果单独复核 |
+
+子题共享主模型调用预算和本轮缓存，各自保存可见证据与引用编号。等待视频时由应用服务保存需求，后台恢复后重新取证，最终按一个会话轮次写回。
+
 ## Web 账户与数据隔离
 
-[FastAPI 后端](../backend/README.md) 在登录时签发短期 JWT。每次访问受保护接口时验证令牌并回查 Web 用户。路由从认证结果构造 [Workspace](../agent/src/videomind/storage/accounts.py)，会话的查询、重命名和删除都带上用户 ID。跨账户访问和不存在的会话统一返回 404。历史消息按会话隔离，接口仅返回用户和助手的可展示字段。
+[FastAPI 后端](../backend/README.md) 在登录时签发短期 JWT。每次访问受保护接口时验证令牌并回查 Web 用户。[路由层](../backend/api/) 使用 [公共依赖](../backend/core/dependencies.py) 从认证结果构造 [Workspace](../agent/src/videomind/storage/accounts.py)，[业务服务](../backend/services/) 复用该数据访问边界，查询、重命名和删除会话时都带上用户 ID。[接口模型](../backend/schemas/) 负责参数校验和响应字段定义。跨账户访问和不存在的会话统一返回 404。历史消息按会话隔离，接口仅返回用户和助手的可展示字段。
 
-仍保留八张业务表。`users.username` 和 `password_hash` 仅用于 Web 账户。原有 CLI 和评测身份没有登录凭据。视频按 `(owner_id, source)` 去重，PostgreSQL 15+ 的 `NULLS NOT DISTINCT` 让旧的空归属视频继续按来源复用。Web 账户使用各自的 UUID，同一链接在不同账户下有独立的视频、任务与索引记录。这里的隔离由服务和查询条件执行。内部 Worker 仍有跨任务处理权限，磁盘缓存没有作为 Web 资源开放。
+仍保留八张业务表，另有一张用于磁盘清理的内部表 `file_cleanup`。`users.username` 和 `password_hash` 仅用于 Web 账户。原有 CLI 和评测身份没有登录凭据。视频按 `(owner_id, source)` 去重，PostgreSQL 15+ 的 `NULLS NOT DISTINCT` 让旧的空归属视频继续按来源复用。Web 账户使用各自的 UUID，同一链接在不同账户下有独立的视频、任务与索引记录。这里的隔离由服务和查询条件执行。内部 Worker 仍有跨任务处理权限，磁盘缓存没有作为 Web 资源开放。
 
 ## 会话服务
 
@@ -78,8 +92,14 @@ Web 视频接口把账户会话 ID 和来源一起提交给应用服务。上传
 3. [Workflow](../agent/src/videomind/workflow/pipeline.py) 处理本地媒体或在线链接，优先字幕，缺少字幕时分段转写。每条原文保留毫秒时间戳。临时故障按 30、120、600 秒退避，最多执行四次。字幕格式、鉴权、文件缺失和数据库硬限制等确定性错误直接失败。只有失败状态或下一代任务落库后才确认或拒收原消息。终态失败交由 RabbitMQ 死信路由。无法写入数据库时保持消息未确认，重连后重新投递。
 4. [单 Agent](../agent/src/videomind/core/agent.py) 使用[五个工具](../agent/src/videomind/core/tools.py)。除登记来源外，问答直接查库。视频列表按首次加入排序，每个视频只读取当前会话最新任务已就绪的分段。模型只能引用本轮工具成功返回、上下文裁剪后仍可见的字幕和视觉结果。程序逐条校验引文、数字、比例、时长及多视频来源，默认隐藏证据明细。
 
+### 证据核验与重复请求
+
+每个子题独立保存本轮裁决。相同的任务、来源、问题、历史限定及核验内容才可复用明确裁决。引用可见性、任务归属和数字校验仍逐次执行。更换任务、更新证据或新一轮提问后重新核验。批内一致性只复用完全相同的批次，修订后的内容必须再检查。
+
+直连 DeepSeek Flash 时，普通事实先用 `fact_check` 快速核验。无法明确判断或响应格式异常时转入 `evidence_review`。推断、定位、笔记和全文摘要保留独立核验。所有请求共享原有预算。审计核验开销时应合并快速和升级两类请求，按实际响应时间评估并行批次。
+
 [证据校验](../agent/src/videomind/core/evidence.py) 使用同一主模型发起一次独立复核。视频问答可附带同范围内、主模型实际收到的上一问前 256 个字符用于理解指代，历史回答和摘要不参与复核。普通聊天须判定为非视频事实，视频回答、最终摘要和 Markdown 笔记须有原始资料支持。复核请求共用本轮调用预算，重试也计费。该机制无法保证模型判断或原始 ASR、OCR 一定正确。
-5. `load_video` 管理视频，`search_video` 按短关键词分视频检索，`get_video_content` 读取区间，`get_frames` 需视觉授权且每轮最多四帧，`create_output` 负责分批摘要、Markdown 和交互式 HTML。摘要直接显示，文件路径由本地代码返回。
+5. `load_video` 管理视频，`search_video` 按短关键词分视频检索，`get_video_content` 读取区间，`get_frames` 需视觉授权且每轮最多四帧，`create_output` 负责分批摘要和 Markdown 笔记。摘要直接显示，文件路径由本地代码返回。
 
 ## 全片总结
 
@@ -92,7 +112,7 @@ Web 视频接口把账户会话 ID 和来源一起提交给应用服务。上传
 
 ## 混合检索
 
-- Worker 分段调用 [IndexService](../agent/src/videomind/workflow/index.py)。E5 使用 passage 和 query 前缀，按模型版本、维度与内容哈希复用。已有字幕标记 SUBTITLE，语音分段转写标记 ASR。视频标题作为元信息。OCR 和画面描述支持检索已入库记录，尚无自动视觉采集。
+- Worker 分段调用 [IndexService](../agent/src/videomind/workflow/index.py)。E5 使用 passage 和 query 前缀，按模型版本、维度与内容哈希复用。已有字幕标记 SUBTITLE，语音分段转写标记 ASR。视频标题作为元信息。开启视觉服务时，Worker 在转写前进行本地人声检测，对无字幕覆盖的 30 秒窗口自动采样一帧。画面描述和 OCR 以原片毫秒分别写入，标记为模型生成。全片总结可读取自动采样资料，具体画面问题由 get_frames 核实，优先复用缓存。
 - [search_video](../agent/src/videomind/core/tools.py) 对每个视频独立限定会话、最新任务、已完成分段、时间和类型。摘要不作为原片证据。检索读入限定范围的文本，缓存最近三份 BM25 索引，长视频仍有文本传输和内存开销。
 - [混合检索](../agent/src/videomind/rag/hybrid.py) 并行执行 BM25 与 pgvector 精确余弦检索。向量侧过滤过期和低分记录。每路最多取 20 个候选，按权重除以 10 加名次的和进行 RRF 融合。中文查询英文资料时，若有语义命中且关键词超过两个，关键词路权重降至 0.35。
 - 重排序结合融合顺位、余弦分差、BM25 分数、稀有词覆盖、短语命中和相邻语段支持。每个视频先取前五条，再补相邻字幕和去重，合计最多八条。保留来源与时间。仅有生成画面描述时不能独立证明画面事实。
@@ -136,3 +156,28 @@ Web 视频接口把账户会话 ID 和来源一起提交给应用服务。上传
 统计从升级后开始。任务命中表示复用同一会话中已登记的任务，包括尚在处理的任务。磁盘命中分别统计可读取的字幕、有效的 ASR 分段（含静音）和截图。各项分母为该类命中与未命中次数之和。原始外挂字幕不计入磁盘缓存，复用率不能直接换算为节省费用。清理缓存后累计计数保留。
 
 数据库中已就绪的任务可继续问答。截图清理后历史文件路径可能已失效，按需抽帧时从原始来源重新获取。使用说明见[项目首页](../README.md)。
+
+## 网页会话删除
+
+按用户和会话锁定所属记录，依次锁定关联视频、任务、分段。分段外键原本在删除时置空，因此先移除任务专属片段，向量随片段级联删除。删除会话会级联清理消息和记忆。其他会话仍引用的同一视频保留副本和其他任务，不回收共用缓存。
+
+数据库事务同时写入文件清理清单，提交后再尝试移除文件。仅处理上传目录和笔记目录内符合命名规则的服务生成文件，以及可识别的缓存。其他账号引用相同来源时保留共用缓存。正在使用的文件或暂时失败的清理由 Worker 在 30 秒后重新检查引用。清理成功即移除清单。初始化数据库或新版 Worker 首次取得协调锁时自动创建该表。
+
+解析中的任务删除后，迟到的队列消息按缺失任务确认，正在转写的分段完成后停止写入。前台回答或后台续答占用会话时拒绝删除，避免留下刚生成但尚未登记的笔记。CLI 的 /clear 仍只清空记忆。
+
+### Web 用户与 Worker 资源调度
+
+[用户请求限流](../backend/core/admission.py)按账户分别维护提问和视频提交的滑动窗口。用户身份和会话归属验证通过后才检查额度。用户提交的文件仍按照账户和内容摘要复用。同一会话同一来源和配置重复提交时复用已有任务，不重复入队。
+
+[任务投递](../agent/src/videomind/storage/dispatch.py)将空闲名额分配给该用户最早到期的待处理任务。补发扫描按用户内序位轮转，处理每个用户的第一项后再考虑第二项。直投和补发都使用同一 PostgreSQL 事务锁重新验证名额，预留 SENDING 状态后释放数据库连接，再通知 RabbitMQ。确认成功改为 CONFIRMED，失败恢复 PENDING，投递进程异常退出后 60 秒可重新预留。任务已被 Worker 领取或进入下一代时，旧投递结果不能覆盖新状态。仍采用至少一次投递和消费端任务锁，不能保证消息只到达一次。
+
+[模型并发控制](../agent/src/videomind/core/resources.py)通过共享工作目录的文件锁限制同机跨进程在途请求。主模型、ASR、视觉分别计数。VLM 与 OCR 使用同一组名额。锁随进程退出释放。主模型遇到 429 或 503 且预算允许时最多再试一次，超长 Retry-After 或不明确的超时直接交由上层处理，快速查询改写保留回退逻辑。限流不改变证据核验要求。
+
+[多用户实测与复现说明](reports/multi-user.md) · [参数与运维命令](../backend/README.md)
+### 分段边界与问答时间预算
+
+本地音频按原视频的分段起止时间确定允许读取的采样点数。转写时取实际解码长度和分段长度中的较小值，避免重采样误差产生额外请求。如果真实音频在 30 秒边界之后仅剩不足半秒，从上一块借出样本合并为半秒的最后一块，原始采样顺序不变。
+
+主模型默认单次最多等待 30 秒，同一轮从第一次主模型请求开始共享 120 秒预算。可在 .env 中配置 VIDEOMIND_MODEL_CALL_SECONDS 和 VIDEOMIND_MODEL_TURN_SECONDS。该预算限制模型等待，未中断已启动的工具、数据库操作或后台视频解析。调用方停止等待后，已发出的供应商请求仍可能计费，实际执行结束时才归还并发名额。超时或生成异常后若已有本轮可见资料且还有预算，可通过重新核验的修订稿回答，不能发布未核验草稿。
+
+单时刻多问优先共享同一组画面。独立核验判断已有事实是否成立，并检查同一帧是否还有可直接补充的所问内容。确认漏项后只补一次，再走相同的引文和语义校验。补全失败时保留已核实部分并标注。多片时长比较使用会话顺序和原始毫秒计算，时长未知时不猜测极值。跨片推荐与比较先核对目标视频集合，再分片求证和综合。

@@ -207,7 +207,7 @@ def run(client, queue):
     )
 
 
-def main():
+def main(scenario=run):
     load_environment()
     hosts = {"localhost", "127.0.0.1", "::1"}
     dsn = os.getenv("VIDEOMIND_TEST_DSN") or database_dsn()
@@ -240,7 +240,7 @@ def main():
             with httpx.Client(
                 base_url=f"http://127.0.0.1:{sock.getsockname()[1]}", trust_env=False, timeout=15
             ) as client:
-                run(client, queue)
+                scenario(client, queue)
         finally:
             server.should_exit = True
             future.result(timeout=20)

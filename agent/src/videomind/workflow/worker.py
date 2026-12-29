@@ -12,6 +12,7 @@ import psycopg
 from psycopg_pool import PoolTimeout
 
 from videomind.config import asr_model, load_environment, setting
+from videomind.core.observability import configure, span, trace, valid_id
 from videomind.storage import cache
 from videomind.storage.database import (
     DatabaseError,
@@ -21,6 +22,7 @@ from videomind.storage.database import (
 from videomind.storage.repositories import TaskRepository
 from videomind.video.media import InvalidMedia
 from videomind.video.online import OnlineVideo
+from videomind.video.transcription import BlockError
 from videomind.workflow import queue as mq
 from videomind.workflow.pipeline import VideoWorkflow
 from videomind.workflow.queue import TaskMessage, TaskPublisher, TaskQueue
@@ -31,7 +33,7 @@ DELAYS = (30, 120, 600)
 
 
 def retry_delay(exc, generation):
-    if generation > len(DELAYS) or isinstance(exc, (FileNotFoundError, PermissionError, InvalidMedia)):
+    if generation > len(DELAYS) or isinstance(exc, (FileNotFoundError, PermissionError, InvalidMedia, BlockError)):
         return None
     # 数据格式、约束、SQL 和数据库硬限制等错误重放同一输入无法恢复。
     state = exc.sqlstate if isinstance(exc, (DatabaseError, psycopg.Error)) else None
@@ -49,7 +51,7 @@ class VideoWorker:
         self.next_cleanup = 0
         self.scan_interval = setting("QUEUE_SCAN_SECONDS", 10, 1)
 
-    def process(self, body):
+    def process(self, body, correlation=None, parent=None):
         """返回 True 确认，False 死信。数据库异常向外传播，关闭连接以重投。"""
         try:
             message = TaskMessage.parse(body)
@@ -57,16 +59,25 @@ class VideoWorker:
             return False
         # 各进程共用磁盘目录。在锁内重新读取代次和状态，避免并发重投重复解析。
         with cache.lock(f"task-{message.task_id}", timeout=-1):
-            return self._process(message)
+            details = self.tasks.details(message.task_id)
+            origin = (details.trace_id if details else None) or message.task_id
+            with (
+                trace(origin, parent if valid_id(correlation)==origin.hex else None),
+                span("worker.process", task_id=message.task_id, generation=message.generation) as meta,
+            ):
+                return self._process(message, details, meta)
 
-    def _process(self, message):
+    def _process(self, message, details, meta):
         task_id, generation = message.task_id, message.generation
-        details = self.tasks.details(task_id)
         if not details or details.generation != generation:
+            meta["outcome"]="STALE"
             return True
+        meta.update(video_id=details.video_id,conversation_id=details.conversation_id,source_type=details.source_type)
         if details.status == "FAILED":
+            meta.update(outcome="FAILED",status="error")
             return False
         if not self.tasks.claim(task_id, generation):
+            meta["outcome"]="SKIPPED"
             return True
         try:
             source = (
@@ -81,11 +92,17 @@ class VideoWorker:
             )
             with cache.lock(f"{kind}-{key}", timeout=-1):
                 cache.record(key, video_id=details.video_id)
-                self.workflow.run(source, video_id=details.video_id, task_id=task_id, model_name=asr_model())
+                result = self.workflow.run(source, video_id=details.video_id, task_id=task_id, model_name=asr_model())
+                meta.update(
+                    outcome=getattr(result,"status",None), completed_parts=getattr(result,"completed_parts",None),
+                    parts=getattr(result,"total_parts",None),indexed=getattr(result,"indexed_count",None)
+                )
         except Exception as exc:  # noqa: BLE001 - 隔离单任务故障，落库后才允许确认消息
             LOGGER.warning("任务 %s 第 %s 次处理失败（%s）", task_id, generation, type(exc).__name__)
             error = str(exc)[:240] if isinstance(exc, ValueError) else type(exc).__name__
-            status = self.tasks.record_failure(task_id, generation, error, retry_delay(exc, generation))
+            delay = retry_delay(exc, generation)
+            status = self.tasks.record_failure(task_id, generation, error, delay)
+            meta.update(status="error",outcome=status, error=type(exc).__name__,retry_seconds=delay)
             return status != "FAILED"
         return True
 
@@ -102,7 +119,10 @@ class VideoWorker:
         with ExitStack() as services, ThreadPoolExecutor(max_workers=capacity) as executor:
 
             def receive(ch, method, properties, body):
-                pending[method.delivery_tag] = executor.submit(copy_context().run, self.process, body)
+                pending[method.delivery_tag] = executor.submit(
+                    copy_context().run, self.process, body, properties.correlation_id,
+                    (properties.headers or {}).get("vm-parent")
+                )
 
             consumer = channel.basic_consume(queue=mq.QUEUE, on_message_callback=receive, auto_ack=False)
             LOGGER.info("监听 %s", mq.QUEUE)
@@ -150,6 +170,7 @@ class VideoWorker:
                         continue
                     if self.workflow.on_commit:
                         self.workflow.on_commit()
+                    next_scan = 0  # 释放用户额度后尽快补发下一项
                     del pending[tag]
                     if future.result():
                         channel.basic_ack(delivery_tag=tag)
@@ -174,7 +195,8 @@ class VideoWorker:
 
 def run(stop=None):
     load_environment()
-    logging.basicConfig(level=logging.INFO)
+    logging.basicConfig(level=logging.WARNING)
+    configure("worker")
     logging.getLogger("pika").setLevel(logging.WARNING)
     try:
         VideoWorker().run_forever(stop)

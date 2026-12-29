@@ -85,6 +85,7 @@ class MemoryStore:
         version=None,
         correction=None,
         artifacts=None,
+        follow_video=None,
     ):
         scope = sorted(
             set(
@@ -95,6 +96,14 @@ class MemoryStore:
         )
         turn = uuid4()
         with self.locked(version) as db:
+            # 仅跟随本轮单视频证据。生成期间用户手动切换或上传后，不覆盖新选择。
+            if follow_video is not None and follow_video != video:
+                db.execute(
+                    """UPDATE conversations SET current_video_id=%s
+                    WHERE id=%s AND current_video_id IS NOT DISTINCT FROM %s
+                    AND EXISTS (SELECT 1 FROM video_tasks WHERE conversation_id=%s AND video_id=%s)""",
+                    (follow_video, self.session, video, self.session, follow_video),
+                )
             if correction:
                 changed = db.execute(
                     """UPDATE messages SET invalidated=true,corrected_by=%s,memory_vector=NULL,memory_model=NULL

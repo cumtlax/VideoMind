@@ -3,12 +3,42 @@
 VideoMind 是一个支持简体中文和英文的长视频分析助手。上传本地视频或粘贴 B 站、YouTube、抖音的单视频链接，就能在同一会话里提问、总结全片、比较多段视频。
 
 - **边解析边问**。已完成的片段可以立即查询。需要等待的问题会在资料就绪后自动续答。
-- **回看证据**。展开回答下的时间戳，可定位本地播放器，或打开在线视频原站。在线解析和跳转能力受平台限制。
-- **保存成果**。在工作台预览和下载 Markdown 笔记与交互式 HTML 演示，重新登录可继续对话。
+- **会话视频**。请在对话框中发送链接和问题，或拖入视频后发送。右侧可切换视频、查看各自的解析进度。
+- **总结与笔记**。在网页中直接用自然语言请求概括视频或生成 Markdown 笔记。视频列表和解析进度统一显示在右侧面板。
 
-## 快速开始
+询问时长、比较时间点或推荐视频时，可以直接在对话中提问。连续追问默认跟随上一轮单独引用的视频。网页默认开启「画面分析」，Agent 按问题需要抽帧并向阿里云发送截图，可能产生费用。
 
-准备 Python 3.12、uv、Node.js 22.12+、npm、FFmpeg、FFprobe 和 Docker。先在 PostgreSQL 15+ 的目标库中启用 pgvector（`CREATE EXTENSION IF NOT EXISTS vector;`）。仓库的 Docker Compose 只启动 RabbitMQ。
+同一账户重复上传内容和扩展名相同的视频时，支持复用上传文件和转写缓存。仅同一会话复用原任务。每个本地视频默认并行转写 2 段，按时间顺序写入。可在 `.env` 设置 `VIDEOMIND_ASR_CONCURRENCY=1` 改为串行，最大并发为 4。在线视频仍按顺序转写。
+
+删除网页会话需二次确认，聊天记录和笔记将被删除。删除最后一个引用视频的会话后，系统自动清理服务端上传副本、转写、向量和画面缓存，保留电脑上的原始文件。正在使用的文件由 Worker 稍后重试清理。
+
+转写按 30 秒保存临时断点。启用画面分析后，Worker 使用 Silero VAD 在本地检测人声，首次使用会下载并校验 ONNX 权重。有人声或判断不确定时交给百炼转写。未检测到人声的音频块跳过转写。
+
+视频中没有字幕或转写覆盖的 30 秒窗口会自动采样一帧，每个 90 秒分段最多三帧，分别调用阿里云 VLM 和 OCR，可能产生费用。结果可用于检索和总结。画面描述是采样帧的模型推断，不能证明整段的动作。设置 `DASHSCOPE_VISION_ENABLED=false` 可关闭视觉服务。
+
+## 可观测性
+
+每个请求都有 Trace ID。网页响应和 SSE 结果会返回追踪编号，容器日志使用 JSON 格式记录 API、Worker、Agent、模型、检索和工具阶段，不记录问题正文、字幕和密钥。使用下面的命令查看完整链路。
+
+~~~powershell
+uv run --locked python -m scripts.trace_report <TraceID> --project videomind-stack
+~~~
+
+详细说明见 [阶段 8.2 报告](docs/reports/phase82-observability.md)。
+
+## Docker 一键启动
+
+首次部署先将 `.env.example` 复制为 `.env`，填写主模型、百炼、JWT 密钥、RabbitMQ 账号密码和独立的 `VIDEOMIND_DOCKER_DB_PASSWORD`。已有本地配置时保留原文件，只补缺项。
+
+~~~powershell
+docker compose -f compose.stack.yaml up -d --build --wait
+~~~
+
+打开 [VideoMind 容器版](http://127.0.0.1:8088/)。容器版使用独立的数据库、队列和文件卷，首次需要注册新账号。本地原有账号和视频仍由本地开发环境使用。[部署、停止与数据保留说明](deploy/README.md)
+
+## 本地开发
+
+准备 Python 3.12、uv、Node.js 22.12+、npm、FFmpeg、FFprobe 和 Docker。先在 PostgreSQL 15+ 的目标库中启用 pgvector（`CREATE EXTENSION IF NOT EXISTS vector;`）。本地开发沿用 `docker-compose.yml` 单独管理 RabbitMQ。
 
 **1. 初始化环境**。在项目根目录打开 PowerShell。
 
@@ -52,7 +82,7 @@ uv run --locked python -m scripts.serve
 /exit
 ~~~
 
-输入 `/` 查看命令。启动时加 `--trace` 查看工具调用和 Token 用量。画面分析需配置 `DASHSCOPE_VISION_ENABLED=true`，再开启网页中的「画面分析」或使用 CLI 的 `--vision`。
+输入 `/` 查看命令。启动时加 `--trace` 查看工具调用和 Token 用量。画面分析需配置 `DASHSCOPE_VISION_ENABLED=true`，网页默认按需使用，CLI 使用 `--vision` 开启。
 
 ## 技术与文档
 

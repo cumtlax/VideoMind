@@ -202,7 +202,7 @@ class OnlineVideo:
         return path
 
     def frames(self, timestamps):
-        with cache.lock("frames-"+self.stem):
+        with cache.lock("frames-"+self.stem, timeout=120):
             return self._frames(timestamps)
 
     def _frames(self, timestamps):

@@ -1,9 +1,50 @@
 """一次问答的请求上限与用量统计。"""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
+from threading import Lock
+from time import perf_counter, sleep
+from urllib.parse import urlparse
 
+from openai import APIStatusError
+
+from videomind.config import setting
 from videomind.context.tokens import ContextBudget, schema_cost
+from videomind.core.resources import slot
 from videomind.core.telemetry import measure
+
+# SDK 的读超时不能约束一直有数据到达的请求。额外限制调用方等待的墙钟时间。
+_requests = ThreadPoolExecutor(max_workers=32, thread_name_prefix="model-request")
+
+
+class ModelDeadline(TimeoutError):
+    pass
+
+
+def _bounded_call(model, messages, options, deadline, event):
+    def request():
+        # 超时后不把仍在执行的调用当成空闲名额，避免重试造成并发放大。
+        with slot("LLM", event):
+            if perf_counter() >= deadline:
+                raise ModelDeadline("模型排队超时")
+            return model.invoke(messages, **options)
+
+    job = _requests.submit(copy_context().run, request)
+    try:
+        return job.result(timeout=max(0, deadline - perf_counter()))
+    except TimeoutError as exc:
+        if job.done():
+            raise
+        job.cancel()
+        raise ModelDeadline("本次模型调用已超时") from exc
+
+
+def invoke_at(model, stage, messages):
+    """给审计事件标注调用目的，普通 LangChain 接口仍只接收 messages。"""
+    if isinstance(model, MeteredModel):
+        return model.invoke(messages, stage=stage)
+    return model.invoke(messages)
 
 
 @dataclass
@@ -13,6 +54,14 @@ class Usage:
     measured: int = 0
     inputs: int = 0
     outputs: int = 0
+    duration_ms: int = 0
+
+    def __post_init__(self):
+        self.lock = Lock()
+        self.deadline = None
+
+    def time_left(self):
+        return float("inf") if self.deadline is None else self.deadline - perf_counter()
 
     def record(self, reply):
         """优先使用 LangChain 统一字段，兼容接口只返回原始 usage 的情况。"""
@@ -38,9 +87,15 @@ class Usage:
             return prefix + " · 未调用主模型"
         if not self.measured:
             return prefix + " · 未收到 Token 用量"
-        coverage = "" if self.measured == self.calls else f" · 仅统计已返回用量的 {self.measured}/{self.calls} 次"
-        return (f"{prefix}{coverage} · 输入 {self.inputs:,} · 输出 {self.outputs:,}"
-                f" · 合计 {self.inputs+self.outputs:,} tokens")
+        coverage = (
+            ""
+            if self.measured == self.calls
+            else f" · 仅统计已返回用量的 {self.measured}/{self.calls} 次"
+        )
+        return (
+            f"{prefix}{coverage} · 输入 {self.inputs:,} · 输出 {self.outputs:,}"
+            f" · 合计 {self.inputs + self.outputs:,} tokens"
+        )
 
 
 class MeteredModel:
@@ -51,6 +106,7 @@ class MeteredModel:
         self.context = context or ContextBudget()
         self.schema = schema
         self.last_input = ()
+        self.fast = False
 
     @property
     def model(self):
@@ -60,24 +116,95 @@ class MeteredModel:
         return self._model
 
     def bind_tools(self, tools):
-        return MeteredModel(self.model.bind_tools(tools), self.usage, self.context, schema_cost(tools))
+        if not tools:
+            return self
+        bound = MeteredModel(self.model.bind_tools(tools), self.usage, self.context, schema_cost(tools))
+        bound.fast = self.fast
+        return bound
 
     @property
     def remaining(self):
-        return self.usage.limit - self.usage.calls
+        return 0 if self.usage.time_left() <= 0 else self.usage.limit - self.usage.calls
 
-    def invoke(self, messages):
+    def invoke(self, messages, *, stage="agent"):
+        # 只重试供应商明确拒绝的请求，超时后不盲目重发。每次尝试单独计量。
+        try:
+            return self._invoke(messages, stage)
+        except APIStatusError as exc:
+            if exc.status_code not in (429, 503) or stage == "query_rewrite" or not self.remaining:
+                raise
+            delay = exc.response.headers.get("retry-after", "1")
+            if not delay.isdecimal() or len(delay)>2 or int(delay)>3:
+                raise
+            if self.usage.time_left() <= int(delay) + 1:
+                raise
+            sleep(max(0.25, int(delay)))
+            return self._invoke(messages, stage)
+
+    def _invoke(self, messages, stage):
         u = self.usage
         if u.calls >= u.limit:
             raise ValueError("达到本次模型请求上限，可提高 .env 中的 VIDEOMIND_MAX_CALLS 后重试")
         messages, estimated = self.context.prepare(messages, self.schema)
         self.last_input = tuple(messages)
         model = self.model
-        u.calls += 1
-        with measure("model", step=u.calls, tools_enabled=bool(self.schema)) as event:
-            reply = model.invoke(messages)
-            inputs, outputs, measured = u.inputs, u.outputs, u.measured
-            self.context.observe(estimated, u.record(reply))
-            if event is not None and u.measured > measured:
-                event.update(input_tokens=u.inputs - inputs, output_tokens=u.outputs - outputs)
+        with u.lock:
+            reserve = 3 if stage == "query_rewrite" else 0
+            if u.calls >= u.limit - reserve:
+                raise ValueError("达到本次模型请求上限")
+            if u.deadline is None:
+                u.deadline = perf_counter() + setting("MODEL_TURN_SECONDS", 120, 1)
+            if u.time_left() <= 0:
+                raise ModelDeadline("本轮模型时间预算已耗尽")
+            u.calls += 1
+            step = u.calls
+        # 只在已验证的直连服务上对简单分类和读工具子任务切换模式。
+        fast = (self.fast and self.schema > 0) or (
+            stage in {"plan", "consistency", "gaps", "fact_check", "repair_facts", "query_rewrite", "correct", "repair", "frame_retry"}
+            and supports_fast(model)
+        )
+        start = perf_counter()
+        with measure(
+            "model",
+            step=step,
+            stage=stage,
+            model=getattr(getattr(model,"bound",model),"model_name",None),
+            fast=fast,
+            estimated_tokens=estimated,
+            schema_tokens=self.schema,
+            tools_enabled=bool(self.schema),
+        ) as event:
+            options = {"extra_body": {"thinking": {"type": "disabled"}}} if fast else {}
+            if stage == "query_rewrite":
+                options.update(max_tokens=160, timeout=6, temperature=0)
+            seconds = min(setting("MODEL_CALL_SECONDS", 30, 1), options.get("timeout", float("inf")))
+            reply = _bounded_call(model, messages, options, min(start + seconds, u.deadline), event)
+            with u.lock:
+                inputs, outputs, measured = u.inputs, u.outputs, u.measured
+                self.context.observe(estimated, u.record(reply))
+                measured = u.measured > measured
+                inputs, outputs = u.inputs - inputs, u.outputs - outputs
+            if measured and event is not None:
+                usage = getattr(reply, "usage_metadata", None) or {}
+                event.update(
+                    input_tokens=inputs,
+                    output_tokens=outputs,
+                    reasoning_tokens=(usage.get("output_token_details") or {}).get("reasoning"),
+                    cached_tokens=(usage.get("input_token_details") or {}).get("cache_read"),
+                )
+            if self.context.trace:
+                self.context.trace(
+                    f"[模型 #{step}] {stage} · {round((perf_counter() - start) * 1000)} ms · "
+                    + (f"输入 {inputs} 输出 {outputs}" if measured else "用量未知")
+                )
         return reply
+
+
+def supports_fast(model):
+    base = getattr(model, "openai_api_base", None)
+    return (
+        isinstance(base, str)
+        and urlparse(base).hostname == "api.deepseek.com"
+        and getattr(model, "model_name", None) == "deepseek-flash"
+        and not getattr(model, "extra_body", None)
+    )

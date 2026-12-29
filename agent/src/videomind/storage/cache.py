@@ -204,7 +204,7 @@ def managed(kind, relative):
     return bool(
         re.fullmatch(
             r"summary-[a-f0-9]{24}\.json|embedded\.srt|captions-[\w-]+\.srt|cloud-v1-[\w-]+\.srt|scenes\.json|frame-[\d.]+\.jpg"
-            r"|segments-[a-f0-9]{24}/(?:generation|[a-f0-9]{1,32}/(?:\d+\.json|complete\.srt))",
+            r"|segments-[a-f0-9]{24}/(?:generation|[a-f0-9]{1,32}/(?:\d+\.json|block-\d+-\d+(?:-\d+)?\.json|complete\.srt))",
             relative,
         )
     )
@@ -299,3 +299,32 @@ def report(keys=None, *, clean=False, expired=False, apply=False, days=None, pro
         if not counts:
             lines.append("暂无复用记录。")
     return "\n".join(lines)
+
+def purge_keys(keys):
+    """仅清理指定缓存。目录正在被使用时抛出 Timeout，交由清理任务稍后重试。"""
+    for key in keys:
+        if not KEY.fullmatch(key):
+            raise ValueError("无效缓存标识")
+        for kind in ("videos", "sources", "frames"):
+            with lock(f"{kind}-{key}", 0):
+                path = ROOT / kind / key
+                if not safe(path):
+                    raise ValueError("缓存目录含链接")
+                if not path.exists():
+                    continue
+                files, dirs = inventory(path)
+                for file in files:
+                    file.unlink(missing_ok=True)
+                for directory in dirs:
+                    directory.rmdir()
+                path.rmdir()
+    with lock("usage"):
+        data = usage()
+        if any(key in data for key in keys):
+            for key in keys:
+                data.pop(key, None)
+            staged = ROOT / "usage.tmp"
+            if not safe(staged):
+                raise ValueError("无效统计文件")
+            staged.write_text(json.dumps(data), encoding="utf-8")
+            staged.replace(ROOT / "usage.json")

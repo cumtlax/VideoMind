@@ -5,6 +5,7 @@ from uuid import UUID, uuid4
 
 from psycopg.rows import dict_row
 
+from videomind.storage.cleanup import delete_conversation
 from videomind.storage.database import connection
 from videomind.storage.repositories import TaskRepository
 
@@ -73,20 +74,16 @@ class Workspace:
             ).fetchone()
 
     def delete(self, conversation_id: UUID) -> bool:
-        with connection() as db:
-            return (
-                db.execute(
-                    "DELETE FROM conversations WHERE user_id=%s AND id=%s", (self.owner, conversation_id)
-                ).rowcount
-                == 1
-            )
+        return delete_conversation(self.owner, conversation_id)
 
     def messages(self, conversation_id: UUID, limit: int, offset: int):
         if not self.get(conversation_id):
             return None
         with connection() as db, db.cursor(row_factory=dict_row) as cur:
             rows = cur.execute(
-                """SELECT m.id,m.turn_id,m.role,m.content,m.status,m.created_at,m.evidence,m.artifacts
+                """SELECT m.id,m.turn_id,m.role,m.content,m.status,m.created_at,m.evidence,m.artifacts,
+                          m.task_id, m.required_coverage->'tasks' AS targets,
+                          m.required_coverage->>'trace_id' AS trace_id
                    FROM messages m JOIN conversations c ON c.id=m.conversation_id
                    WHERE c.user_id=%s AND c.id=%s AND m.role IN ('USER','ASSISTANT')
                    ORDER BY m.created_at DESC,m.id DESC LIMIT %s OFFSET %s""",

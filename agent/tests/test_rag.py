@@ -70,6 +70,17 @@ class PgvectorTests(unittest.TestCase):
             SegmentRepository().create(self.video, kind, i * 10000, i * 10000 + 1000, text, part_id=part)
         self.rows = SegmentRepository().evidence(self.session, self.task)
 
+    def test_summary_includes_only_background_visual_samples(self):
+        repo = SegmentRepository()
+        part = repo.part_for_time(self.task, 30000)
+        repo.create(self.video, "FRAME_DESCRIPTION", 31000, 31001, "自动采样", part_id=part,
+                    is_generated=True, metadata={"sample":"no_speech"})
+        self.assertEqual(len(repo.transcript(self.session,self.task)),2)
+        rows = repo.transcript(self.session,self.task,include_visual=True)
+        self.assertEqual([r[1] for r in rows],["SUBTITLE","ASR","FRAME_DESCRIPTION"])
+        self.assertEqual(rows[-1][-1],"自动采样")
+        self.assertEqual(repo.transcript(uuid4(),self.task,include_visual=True),[])
+
     def test_real_e5_pgvector_and_reindex(self):
         index = IndexService()
         self.assertGreaterEqual(index.backfill(), 4)

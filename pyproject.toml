@@ -41,8 +41,5 @@ videomind-worker = "videomind.workflow.worker:run"
 where = ["agent/src"]
 include = ["videomind*"]
 
-[tool.setuptools.package-data]
-"videomind.generation" = ["templates/*.html", "templates/*.js", "templates/*.css"]
-
 [tool.uv]
 python-preference = "only-managed"

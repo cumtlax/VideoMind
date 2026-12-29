@@ -9,12 +9,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import UUID
 
+from videomind.core.observability import span
 from videomind.core.telemetry import retrieval
 from videomind.rag.hybrid import search
+from videomind.rag.tokenization import keywords
 from videomind.storage.repositories import (
     SegmentRepository,
     TaskRepository,
 )
+from videomind.utils import english
 from videomind.video.media import Cue, stamp
 from videomind.workflow.coverage import AwaitVideo, require, require_all
 
@@ -39,6 +42,128 @@ def progress(row):
     )
 
 
+class VideoNotice(ValueError):
+    """可直接展示的授权或时间范围提示，不包含内部异常信息。"""
+
+
+def duration_difference(a, b, *, en=False):
+    if a.id == b.id:
+        raise ValueError("请指定两个不同的视频")
+    if not a.duration_ms or not b.duration_ms:
+        return "Duration unknown." if en else "有视频时长尚未确定，暂时无法计算差值。"
+    longer, shorter = sorted((a, b), key=lambda r: r.duration_ms, reverse=True)
+    delta = longer.duration_ms - shorter.duration_ms
+    if not delta:
+        return "Both videos have the same duration." if en else "两个视频时长相同，相差 0 秒。"
+    diff = _delta_text(delta, en)
+    if en:
+        return f"{diff}. Longer: {longer.title}."
+    return f"{diff}，《{longer.title}》更长。"
+
+
+def _delta_text(delta, en):
+    minutes, seconds = divmod((delta + 500) // 1000, 60)
+    exact = stamp(delta / 1000).removeprefix("00:").removesuffix(".000")
+    if en:
+        return f"Difference: {exact} (about {minutes} min {seconds} s)"
+    rounded = f"{minutes} 分 {seconds} 秒" if minutes else f"{seconds} 秒"
+    return f"相差 {exact}（约 {rounded}）"
+
+
+def duration_extremes(rows, *, en=False):
+    durations = [r.duration_ms for r in rows]
+    if not all(durations):
+        return "Some durations are unknown." if en else "存在未知时长，暂时无法确定全部视频的最长与最短差值。"
+    high, low = max(durations), min(durations)
+    if high == low:
+        return "All videos have the same duration." if en else "所有视频时长相同，相差 0 秒。"
+
+    def labels(ms):
+        return ", ".join(str(i) for i, duration in enumerate(durations, 1) if duration == ms)
+
+    diff = _delta_text(high - low, en)
+    if en:
+        return f"Longest: video {labels(high)}. Shortest: video {labels(low)}. {diff}."
+    return f"最长为视频 {labels(high)}，最短为视频 {labels(low)}，{diff}。"
+
+
+def duration_answer(row, seconds=None, *, en=False):
+    if not row.duration_ms:
+        return f"{row.title}: duration unknown." if en else f"《{row.title}》的时长暂未确定。"
+    length = stamp(row.duration_ms / 1000).removesuffix(".000")
+    if seconds is None:
+        return f"{row.title} · {length}"
+    if not math.isfinite(seconds) or not 0 <= seconds < 360000:
+        raise ValueError("时间点必须在 0 到 360000 秒之间")
+    point = stamp(seconds).removesuffix(".000")
+    outside = round(seconds * 1000) >= row.duration_ms
+    if en:
+        relation = "outside" if outside else "within"
+        return f"{point} is {relation} the playback range of {row.title} (duration {length})."
+    relation = "不在可播放范围内" if outside else "在可播放范围内"
+    return f"《{row.title}》时长 {length}，{point} {relation}。"
+
+
+def with_neighbors(ranked, candidates):
+    """每个命中取最近的前后各一句，按命中顺序补充，最多额外六句。"""
+    known = {item[0] for item in ranked}
+    captions = [item for item in candidates if item[1] in ("ASR", "SUBTITLE")]
+    pairs = []
+    for _, _, start, end, _ in ranked:
+        before = max(
+            (r for r in captions if 0 <= start - r[3] <= 15000),
+            key=lambda r: r[3],
+            default=None,
+        )
+        after = min(
+            (r for r in captions if 0 <= r[2] - end <= 15000),
+            key=lambda r: r[2],
+            default=None,
+        )
+        pairs.append((before, after))
+    extra = []
+    for pair in pairs:
+        for item in pair:
+            if item and item[0] not in known:
+                extra.append(item)
+                known.add(item[0])
+    return [*ranked, *extra[:6]]
+
+
+def balance_sources(hits, candidates, query):
+    """限定区间内用少量文本补齐被密集画面挤掉的语音或 OCR，保留首批命中顺序。"""
+    if not hits or len(candidates) > 500:
+        return hits
+    known = {r[0] for r in hits}
+    direct = [r for r in candidates if r[1] in {"SUBTITLE", "ASR", "OCR"}]
+    if len(direct) <= 18 and sum(len(r[4]) for r in direct) <= 2000:
+        return [*hits, *(r for r in direct if r[0] not in known)]
+    # 排名可能偏向另一章节的同名概念。独立补充匹配的语音和首批命中附近的上下句。
+    terms = keywords(query)
+    extra = []
+    speech = [r for r in direct if r[1] != "OCR"]
+    centers = {r[0] for r in hits[:5]}
+    for i, r in enumerate(speech):
+        if r[0] in known:
+            continue
+        score = len(terms & keywords(r[4]))
+        adjacent = any(
+            other[0] in centers and max(r[2], other[2]) - min(r[3], other[3]) <= 15000
+            for other in speech[max(0, i - 1) : i + 2]
+        )
+        if score >= 2 or adjacent:
+            extra.append((score + 2 * adjacent, r))
+    result = list(hits)
+    remaining = 640
+    for _, row in sorted(extra, key=lambda x: -x[0]):
+        if len(row[4]) <= remaining:
+            result.append(row)
+            remaining -= len(row[4])
+            if len(result) >= len(hits) + 4:
+                break
+    return result
+
+
 @dataclass
 class ToolContext:
     conversation_id: UUID
@@ -51,16 +176,26 @@ class ToolContext:
     model: object = None
     seen: dict = field(default_factory=dict)
     origins: dict = field(default_factory=dict)
+    review_cache: dict | None = None
     summary_quotes: dict = field(default_factory=dict)
     output_keys: set = field(default_factory=set)
     visible: set | None = None
     refs: dict = field(default_factory=dict)
     files: list = field(default_factory=list)
+    steps: list = field(default_factory=list)
     summaries: list = field(default_factory=list)
+    summary_slots: dict = field(default_factory=dict)
     frames_left: int = 4
+    batch_frames: int = 16
+    cached_search: Callable | None = None
+    rewrite: Callable | None = None
+    frame_memo: object | None = None
     opened: str = ""
     operation: str = ""
+    notice: str = ""
     touched: set = field(default_factory=set)
+    expand_context: bool = False
+    subtask: bool = False
     pinned: dict | None = None
     resume_hint: str = ""
     needs: dict = field(default_factory=dict)
@@ -71,6 +206,8 @@ class ToolContext:
         video = str(row.id)
         if self.task_ids.get(video, str(row.task_id)) != str(row.task_id):
             raise ValueError("视频任务已变化，请重试")
+        if mode == "range" and row.duration_ms and type(start) is int and start >= row.duration_ms:
+            raise VideoNotice(duration_answer(row, start / 1000, en=english(self.question)))
         try:
             require(row, mode, start, end)
         except AwaitVideo as exc:
@@ -89,22 +226,53 @@ class ToolContext:
         spec = {"mode": mode, "start": start, "end": end}
         require_all(((row, spec) for row in rows), self.need)
 
-    def prepare_frames(self, row, timestamps):
+    def completed_frames(self, row):
+        return self.frame_memo.completed(row) if self.frame_memo else set()
+
+    def prepare_frames(self, row, timestamps, *, neighbors=False):
+        for t in timestamps:
+            if math.isfinite(t) and row.duration_ms and t * 1000 >= row.duration_ms:
+                raise VideoNotice(duration_answer(row, t, en=english(self.question)))
         if not self.vision:
-            raise ValueError("未授权查看画面，需要 --vision")
-        if os.getenv("DASHSCOPE_VISION_ENABLED", "false").strip().lower() not in {"1", "true", "yes"}:
-            raise ValueError("请在 .env 开启 DASHSCOPE_VISION_ENABLED=true")
+            raise VideoNotice(
+                "本轮未授权读取画面。请在输入框下方开启「画面分析」后重新提问。命令行请使用 --vision。"
+            )
+        if os.getenv("DASHSCOPE_VISION_ENABLED", "false").strip().lower() not in {
+            "1",
+            "true",
+            "yes",
+        }:
+            raise VideoNotice("服务端未启用画面分析，请检查 DASHSCOPE_VISION_ENABLED 配置。")
         times = list(dict.fromkeys(timestamps))
-        if not times or len(times) > self.frames_left:
-            raise ValueError(f"本轮还可抽取 {self.frames_left} 帧")
-        if any(
-            not math.isfinite(t) or not 0 <= t < 360000 or (row.duration_ms and t * 1000 >= row.duration_ms)
-            for t in times
-        ):
-            raise ValueError("抽帧时间无效")
+        if not times:
+            raise VideoNotice("请指定至少一个抽帧时间。")
+        cached = self.completed_frames(row)
+        if len(set(times) - cached) > self.frames_left:
+            raise VideoNotice(f"本题剩余 {self.frames_left} 帧，无法一次抽取 {len(times)} 帧。")
+        if any(not math.isfinite(t) or not 0 <= t < 360000 for t in times):
+            raise VideoNotice("抽帧时间无效")
         ranges = self.ranges(row)
         if ranges and any(not any(a <= t * 1000 < b for a, b in ranges) for t in times):
-            raise ValueError("超出原问题的时间范围")
+            raise VideoNotice("超出原问题的时间范围")
+        if neighbors and len(times) == 1:
+            center = times[0]
+            for t in (round(center - 0.8, 3), round(center + 0.8, 3)):
+                if t not in cached and len(set(times) - cached) >= self.frames_left:
+                    continue
+                if (
+                    0 <= t < 360000
+                    and any(
+                        a <= min(t, center) * 1000 and max(t, center) * 1000 < b for a, b in row.coverage
+                    )
+                    and (
+                        not ranges
+                        or any(
+                            a <= min(t, center) * 1000 and max(t, center) * 1000 < b for a, b in ranges
+                        )
+                    )
+                ):
+                    times.append(t)
+            times.sort()
         self.need(row, "range", int(min(times) * 1000), int(max(times) * 1000) + 1)
         return times
 
@@ -130,7 +298,9 @@ class ToolContext:
                     self.prepare_output(self.select(target), args["type"], args["partial"])
                 elif name == "get_frames":
                     if self.vision:
-                        self.prepare_frames(self.select(target), args["timestamps"])
+                        self.prepare_frames(
+                            self.select(target), args["timestamps"], neighbors=args["neighbors"]
+                        )
                 else:
                     rows = [self.select(k) for k in args.get("video_ids") or [target]]
                     self.prepare_read(rows, args["start_ms"], args["end_ms"], args["segment_type"])
@@ -177,6 +347,39 @@ class ToolContext:
             raise ValueError("请从本会话视频列表中选择唯一编号")
         return self.check_target(matches[0])
 
+    def video_list_answer(self):
+        """用当前会话的任务状态生成用户可读清单，不输出内部标识。"""
+        rows = self.videos()
+        en = english(self.question)
+        if not rows:
+            return "No videos in this conversation." if en else "当前会话还没有视频。"
+        ready = sum(row.status == "READY" for row in rows)
+        labels = {
+            "PENDING": ("排队中", "Queued"),
+            "PROCESSING": ("解析中", "Processing"),
+            "PARTIAL": ("部分已解析", "Partially processed"),
+            "RETRYING": ("重试中", "Retrying"),
+            "FAILED": ("解析失败", "Failed"),
+            "CANCELLED": ("已取消", "Cancelled"),
+            "READY": ("解析完成", "Ready"),
+        }
+        header = (
+            f"Videos in this conversation: {len(rows)}. Ready: {ready}."
+            if en
+            else f"当前会话共 {len(rows)} 个视频，已解析完成 {ready} 个。"
+        )
+        lines = [header]
+        for index, row in enumerate(rows, 1):
+            parts = [f"{index}. {' '.join(row.title.split())}"]
+            if row.duration_ms:
+                parts.append(stamp(row.duration_ms / 1000).split(".")[0])
+            if ready != len(rows):
+                parts.append(labels.get(row.status, ("状态未知", "Unknown"))[int(en)])
+            if row.id == self.current_video_id:
+                parts.append("Current" if en else "当前视频")
+            lines.append(" · ".join(parts))
+        return "\n".join(lines)
+
     def listing(self):
         return (
             "\n".join(
@@ -212,11 +415,13 @@ class ToolContext:
             )
         }
 
-    def record_summary(self, row, summary, records):
-        body = summary.brief
+    def record_summary(self, row, summary, records, *, compact=False):
+        body = summary.brief.splitlines()[0] if compact else summary.brief
         if row.status != "READY":
             body = f"仅概括已解析部分。{progress(row)}\n{body}"
-        self.summaries.append(f"{row.title}\n{body}")
+        if self.summary_slots:
+            self.summary_slots[row.id] = body
+        self.summaries.append(body if compact else f"{row.title}\n{body}")
         for claim in summary.claims:
             for ref in claim["sources"]:
                 sid, kind, a, b, _ = records[int(ref["id"].split("-")[0][1:]) - 1]
@@ -238,7 +443,14 @@ class ToolContext:
         return start_ms, end_ms
 
     def prepare_read(self, rows, start_ms, end_ms, segment_type):
-        if segment_type not in {"", "SUBTITLE", "ASR", "OCR", "FRAME_DESCRIPTION", "VIDEO_METADATA"}:
+        if segment_type not in {
+            "",
+            "SUBTITLE",
+            "ASR",
+            "OCR",
+            "FRAME_DESCRIPTION",
+            "VIDEO_METADATA",
+        }:
             raise ValueError("资料类型无效。读取字幕可省略 segment_type")
         targets = []
         requests = []
@@ -250,7 +462,11 @@ class ToolContext:
             if segment_type != "VIDEO_METADATA":
                 spec = {"mode": "any"}
                 if start or end is not None:
-                    spec = {"mode": "range", "start": start, "end": end if end is not None else start + 1}
+                    spec = {
+                        "mode": "range",
+                        "start": start,
+                        "end": end if end is not None else start + 1,
+                    }
                 requests.append((row, spec))
         require_all(requests, self.need)
         return targets
@@ -261,31 +477,75 @@ class ToolContext:
     def read_many(self, rows, query, start_ms, end_ms, segment_type):
         targets = self.prepare_read(rows, start_ms, end_ms, segment_type)
         self.touched.update(row.id for row, _, _ in targets)
+        if self.subtask and len(targets) == 1:
+            self.current_video_id = targets[0][0].id
         return "\n".join(self._read(row, query, a, b, segment_type) for row, a, b in targets)
 
     def _read(self, row, query, start_ms, end_ms, segment_type):
         limit = 8 if query else 40
-        hits = SegmentRepository().evidence(
-            self.conversation_id,
-            row.task_id,
-            start_ms=start_ms,
-            end_ms=end_ms,
-            segment_type=segment_type,
-            limit=None if query else limit + 1,
+        if query and self.cached_search and row.status == "READY":
+            hits, result = self.cached_search(
+                self.conversation_id, row.task_id, start_ms, end_ms, segment_type, query
+            )
+        else:
+            hits, result = self.lookup(
+                self.conversation_id, row.task_id, start_ms, end_ms, segment_type, query
+            )
+        compact = self.subtask and self.pinned is not None
+        lines = ["当前视频"] if compact else [f"视频 {row.id} | {progress(row)}"]
+        previous = (
+            {
+                ref["segment_id"]: key
+                for key, ref in self.refs.items()
+                if ref["segment_id"]
+                and ref["task_id"] == str(row.task_id)
+                and key in self.origins
+                and key in (self.visible or ())
+            }
+            if compact
+            else {}
         )
-        lines = [f"视频 {row.id} | {progress(row)}"]
-        result = search(hits, query, trace=self.trace) if query else None
+        repeated = []
         retrieval(row.id, query, start_ms, end_ms, segment_type, hits, result)
         if result:
-            hits = result.hits
+            candidates = hits
+            hits = list(result.hits)
             lines.append(result.status)
+            if self.expand_context and hits:
+                # 候选已按会话、任务和请求区间过滤。原始排名优先，额外额度只补附近字幕。
+                hits = with_neighbors(hits[:limit], candidates)
+                limit += 6
+                if compact and not self.seen:
+                    hits = balance_sources(hits, candidates, query)
+                    limit = len(hits)
         for sid, kind, start, end, content in hits[:limit]:
+            if str(sid) in previous:
+                repeated.append(previous[str(sid)])
+                continue
             key = f"S{len(self.seen) + 1:04}"
-            self.seen[key] = Cue(key, start / 1000, end / 1000, content[:1200])
+            # 检索的生成描述只能作定位，真正的画面证据仍完整保留。
+            width = 180 if compact and kind == "FRAME_DESCRIPTION" else 1200
+            self.seen[key] = Cue(key, start / 1000, end / 1000, content[:width])
             self.record(row, key, kind, start, end, sid)
-            lines.extend([f"{kind} segment_id={sid}", self.seen[key].render()])
+            lines.extend([kind if compact else f"{kind} segment_id={sid}", self.seen[key].render()])
+        if repeated:
+            lines.append("重复命中，原文见上文 " + ",".join(repeated))
         if not hits:
             lines.append("没有匹配的已解析资料。")
         if len(hits) > limit:
             lines.append("仅显示部分片段，请缩小时间范围。")
         return "\n".join(lines)
+
+    def lookup(self, conversation, task, start_ms, end_ms, segment_type, query):
+        with span("retrieval", task_id=task, conversation_id=conversation) as meta:
+            hits = SegmentRepository().evidence(
+                conversation,
+                task,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                segment_type=segment_type,
+                limit=None if query else 41,
+            )
+            result = search(hits, query, trace=self.trace, rewrite=self.rewrite) if query else None
+            meta.update(mode=result.status if result else "range", count=len(result.hits if result else hits))
+            return hits, result

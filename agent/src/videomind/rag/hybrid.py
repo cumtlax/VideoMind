@@ -8,8 +8,9 @@ from functools import lru_cache
 
 from videomind.core.telemetry import trace_sink
 from videomind.rag.e5 import MODEL, query_vector
-from videomind.rag.rerank import fuse, rerank
+from videomind.rag.rerank import cross_rank, fuse, rerank
 from videomind.rag.retrieval import Retriever, excerpt
+from videomind.rag.rewrite import topic_words
 from videomind.rag.tokenization import keywords, normalize
 from videomind.storage.repositories import VectorRepository
 from videomind.video.media import Cue
@@ -31,7 +32,7 @@ def _semantic(rows, query):
     return VectorRepository().nearest([r[0] for r in rows], MODEL, query_vector(query.strip()))
 
 
-def search(rows, query, *, trace=None, hybrid=True, expand=True):
+def search(rows, query, *, trace=None, hybrid=True, expand=True, scores=None, rewrite=None):
     # 生成摘要不作为原始证据。索引中的位置始终映射到原视频片段 UUID。
     rows = [
         r
@@ -48,6 +49,7 @@ def search(rows, query, *, trace=None, hybrid=True, expand=True):
             future = pool.submit(copy_context().run, _semantic, rows, query)
         index = lexical_index(tuple(cues))
         sparse = index.lexical(q, keys, range(len(cues)))
+    nearest = []
     dense = {}
     status = "BM25"
     if hybrid:
@@ -82,8 +84,38 @@ def search(rows, query, *, trace=None, hybrid=True, expand=True):
                 if victim is not None:
                     ranked.remove(victim)
                     ranked.append(pos)
-    stages = {"BM25": lexical, "pgvector": semantic, "RRF": fused, "重排序": ranked}
+    stages = {"BM25": lexical, "pgvector": semantic, "RRF": fused}
+    if cross and rewrite and nearest:
+        pair = rewrite(query.strip(), topic_words(index))
+        if pair:
+            try:
+                translated = _semantic(rows, pair[0])
+            except (ValueError, OSError, RuntimeError):
+                translated = []
+            if scores is not None:
+                scores["rewrite"] = pair
+            if translated:
+                if scores is not None:
+                    _, _, fixed = cross_rank(index, pair, translated, ranked, calibrate=False)
+                    scores["fixed"] = [rows[i][0] for i in fixed]
+                stages["原查询"] = ranked
+                extra, combined, reranked = cross_rank(index, pair, translated, ranked)
+                stages.update({"英文向量": extra, "跨语言融合": combined})
+                if combined:
+                    ranked = reranked
+                    keys |= keywords(normalize(" ".join(pair)))
+                    status += "（中英双路检索）"
+    stages["重排序"] = ranked
     ranks = {name: [rows[i][0] for i in order[:5]] for name, order in stages.items()}
+    if scores is not None:
+        # 只在离线消融时导出分数。原始向量排序不依赖 BM25 命中与否。
+        scores.update(
+            raw=[sid for sid, _, _ in nearest],
+            indexed=nearest[0][2] if nearest else 0,
+            lexical={rows[i][0]: sparse[i] for i in lexical[:20]},
+            semantic={rows[i][0]: dense[i] for i in semantic},
+            lexical_weight=weight,
+        )
     if trace:
         trace_sink(trace)(status, {k: [str(x)[:8] for x in v] for k, v in ranks.items()})
     # 直接命中优先，再补紧邻的同类型字幕。不跨时间筛选范围、场景或长停顿。

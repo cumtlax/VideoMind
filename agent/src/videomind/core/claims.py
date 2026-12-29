@@ -3,7 +3,7 @@ from decimal import Decimal
 from unicodedata import normalize
 
 TIME = re.compile(
-    r"(\d+(?:\.\d+)?)\s*(毫秒|秒|分钟|小时|(?:ms|s|sec|seconds?|min|minutes?|hours?)(?![a-z]))",
+    r"(\d+(?:\.\d+)?)\s*(?:个\s*(?=小时))?(毫秒|秒|分钟|小时|(?:ms|s|sec|seconds?|min|minutes?|hours?)(?![a-z]))",
     re.IGNORECASE,
 )
 FACTORS = {
@@ -26,6 +26,22 @@ FACTORS = {
 
 def values(text):
     return {Decimal(n) * FACTORS[u.lower()] for n, u in TIME.findall(text)}
+
+
+# 只把落在实际引用范围内、带明确位置标记的时间视为播放坐标。
+POSITION = re.compile(
+    r"(?<![\d.])(?:第\s*)?(?:(\d+)\s*分(?:钟)?\s*)?(\d+(?:\.\d+)?)\s*秒(?=附近|左右|时|处|前后)"
+)
+
+
+def without_positions(text, cues):
+    def checked(match):
+        t = int(match[1] or 0) * 60 + float(match[2])
+        if any(c.start <= t <= c.end for c in cues):
+            return " "
+        raise ValueError("播放位置与引用片段不符，请省略定位时间或重新取证")
+
+    return POSITION.sub(checked, text)
 
 
 def check_bindings(claims):
@@ -84,7 +100,7 @@ def check_durations(data, question=""):
     if len(durations) > 1:
         raise ValueError("请按对象拆成独立 claims，每个时长只引用对应字幕或截图")
     cited = {v for quote in quotes for v in values(quote)}
-    if cited != durations:
+    if not durations.issubset(cited):
         raise ValueError("时长与引文不符，请重新检索原始数值及单位")
     subject = data.get("subject")
     if subject is not None:
@@ -93,8 +109,19 @@ def check_durations(data, question=""):
         subject = subject.strip()
         if subject in FACTORS or subject not in data["answer"]:
             raise ValueError("时长结论的 subject 必须出现在回答中")
-    names = {s for s in (subject, duration_object(data["answer"]), duration_object(question)) if s}
-    timed = [q.casefold() for q in quotes if values(q) == durations]
+    # 问句前缀常包含整句条件或改写，不一定是对象名。可定位的原名才做硬绑定。
+    names = {subject} if subject else set()
+    for phrase in (duration_object(data["answer"]), duration_object(question)):
+        if phrase and any(phrase.casefold() in q.casefold().replace("的", "") for q in quotes):
+            names.add(phrase)
+    timed = [
+        clause.casefold()
+        for quote in quotes
+        for clause in ([quote] if values(quote) == durations else re.split(r"[。！？；，,\n]", quote))
+        if values(clause) == durations
+    ]
+    if not timed:
+        raise ValueError("时长与引用条件不清，请截取仅有对应时长的原句")
     if names and not any(
         all(name.casefold().replace("的", "") in q.replace("的", "") for name in names) for q in timed
     ):

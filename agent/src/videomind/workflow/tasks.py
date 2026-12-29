@@ -10,6 +10,7 @@ from uuid import UUID
 import pika
 
 from videomind.config import asr_model
+from videomind.core.observability import span
 from videomind.storage import cache
 from videomind.storage.repositories import TaskRepository
 from videomind.video.online import canonical_url
@@ -26,6 +27,13 @@ class TaskSubmission:
 
 
 def submit_task(conversation_id, source, *, display_name=None):
+    with span("video.submit", conversation_id=conversation_id) as meta:
+        result = _submit(conversation_id, source, display_name)
+        meta.update(task_id=result.task_id,video_id=result.video_id,reused=result.reused)
+        return result
+
+
+def _submit(conversation_id, source, display_name):
     if source.lower().startswith(("http://", "https://")):
         source = canonical_url(source)
         kind, title = "ONLINE", urlsplit(source).hostname
@@ -51,12 +59,12 @@ def submit_task(conversation_id, source, *, display_name=None):
         if publisher.submit(task_id):
             return TaskSubmission(video_id, task_id, False, "已提交后台解析")
     except (pika.exceptions.AMQPError, OSError, ValueError):
-        pass  # 任务和待投递标记已提交，Worker 可补发。
+        return TaskSubmission(video_id, task_id, False, "已登记，等待 Worker 补发")
     finally:
         if publisher:
             with suppress(pika.exceptions.AMQPError, OSError):
                 publisher.queue.close()
-    return TaskSubmission(video_id, task_id, False, "已登记，等待 Worker 补发")
+    return TaskSubmission(video_id, task_id, False, "已登记，等待后台调度")
 
 
 def submit(conversation_id, source):

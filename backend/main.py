@@ -6,16 +6,20 @@ from importlib.metadata import version
 from pathlib import Path
 
 import pika
-from fastapi import FastAPI, Request
-from fastapi.exceptions import RequestValidationError
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from psycopg_pool import PoolTimeout
 from videomind.config import load_environment
+from videomind.core.observability import configure
 from videomind.storage.database import DatabaseError, connection, coordinator_online
 from videomind.workflow.queue import consumer_count
 
-from . import auth, chat, conversations, media, videos
+from .api import auth, chat, conversations, media, videos
+from .core.admission import Admission
+from .core.exceptions import install_handlers
+from .core.security import AuthSettings
+from .core.tracing import TraceMiddleware
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 
@@ -35,7 +39,8 @@ def create_app(env_file: Path | None = ENV_FILE) -> FastAPI:
     async def startup(app):
         if env_file is not None:
             load_environment(env_file)
-        app.state.auth = auth.AuthSettings.load()
+        configure("api")
+        app.state.auth = AuthSettings.load()
         # 结构升级由显式 --init-db 完成，服务启动不执行 DDL。
         try:
             with connection() as db:
@@ -46,31 +51,23 @@ def create_app(env_file: Path | None = ENV_FILE) -> FastAPI:
         yield
 
     app = FastAPI(title="VideoMind API", version=version("videomind-agent"), lifespan=startup)
+    app.state.admission = Admission()
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins(env_file),
         allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "Last-Event-ID"],
-        expose_headers=["Content-Type"],
+        allow_headers=["Authorization", "Content-Type", "Last-Event-ID", "X-Trace-ID"],
+        expose_headers=["Content-Type", "Retry-After", "X-Trace-ID"],
     )
+    app.add_middleware(TraceMiddleware)
     app.include_router(auth.router)
     app.include_router(conversations.router)
     app.include_router(videos.router)
     app.include_router(chat.router)
     app.include_router(media.router)
 
-    @app.exception_handler(RequestValidationError)
-    async def invalid_input(request: Request, exc: RequestValidationError):
-        # FastAPI 的默认错误体包含 input，不能把用户密码或令牌原样返回。
-        return JSONResponse(
-            status_code=422, content={"detail": [{"loc": e["loc"], "type": e["type"]} for e in exc.errors()]}
-        )
-
-    @app.exception_handler(DatabaseError)
-    @app.exception_handler(PoolTimeout)
-    async def database_error(request: Request, exc: Exception):
-        return JSONResponse(status_code=503, content={"detail": "数据库暂时不可用"})
+    install_handlers(app)
 
     @app.get("/health")
     def health():

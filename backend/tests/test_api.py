@@ -18,7 +18,7 @@ from videomind.storage.conversation import MemoryStore
 from videomind.storage.database import connection, initialize
 from videomind.storage.repositories import TaskRepository, UserRepository
 
-from backend.auth import AuthSettings
+from backend.core.security import AuthSettings
 from backend.main import create_app
 
 
@@ -74,6 +74,11 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(r.status_code, 201)
         return r.json()["id"]
 
+    def setUp(self):
+        # 共享数据库和登录账号，每个测试使用独立的限流窗口。
+        from backend.core.admission import Admission
+        self.enterContext(patch.object(self.client.app.state, "admission", Admission()))
+
     def test_reg_login_and_password_storage(self):
         self.assertEqual(set(self.alice), {"id", "username"})
         self.assertEqual(self.alice["username"], "alice")
@@ -100,6 +105,16 @@ class ApiTests(unittest.TestCase):
             )
         self.assertEqual(sorted(states), [201, 409])
 
+    def test_short_password_registration_and_login(self):
+        body = {"username": "shortpass", "password": "1"}
+        self.assertEqual(self.client.post("/api/auth/register", json=body).status_code, 201)
+        self.assertEqual(self.client.post("/api/auth/login", json=body).status_code, 200)
+        self.assertEqual(self.client.post("/api/auth/login", json={**body, "password": "2"}).status_code, 401)
+        self.assertEqual(
+            self.client.post("/api/auth/register", json={"username": "blank", "password": ""}).status_code,
+            422,
+        )
+
     def test_login_failure_consistent_and_validation_private(self):
         failures = []
         for name in ("alice", "nonexistent"):
@@ -108,7 +123,6 @@ class ApiTests(unittest.TestCase):
             failures.append(r.json())
         self.assertEqual(*failures)
         for name, pw in (
-            ("abc", "Pwd#61x"),
             ("ab", self.password),
             ("user", " " * 10),
             ("cli:root", self.password),
@@ -227,6 +241,275 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(MemoryStore(UUID(a)).turns(), [])
         self.assertEqual(len(MemoryStore(UUID(b)).turns()), 1)
 
+    def cleanup_paths(self):
+        from videomind.storage import cache, cleanup
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(
+            patch.dict(os.environ, VIDEOMIND_UPLOAD_DIR=str(root / "uploads"))
+        )
+        self.enterContext(patch.object(cache, "ROOT", root / "cache"))
+        self.enterContext(patch.object(cleanup, "NOTE_DIR", root / "notes"))
+        self.enterContext(patch("videomind.workflow.tasks.TaskPublisher"))
+        return root
+
+    def upload_for_cleanup(self, key):
+        res = self.client.post(
+            "/api/videos/upload",
+            headers=self.a,
+            data={"conversation_id": key},
+            files={"file": ("lecture.mp4", b"owned-upload", "video/mp4")},
+        )
+        self.assertEqual(res.status_code, 201, res.text)
+        return UUID(res.json()["video_id"]), UUID(res.json()["task_id"])
+
+    def test_shared_media_cleanup_and_last_reference(self):
+        from videomind.storage import cache
+        from videomind.storage.repositories import PartRepository, SegmentRepository
+
+        root = self.cleanup_paths()
+        first, second = self.create(self.a), self.create(self.a)
+        vid, t1 = self.upload_for_cleanup(first)
+        other, t2 = self.upload_for_cleanup(second)
+        self.assertEqual(vid, other)
+        (copy,) = (root / "uploads").glob("*.mp4")
+        key = cache.local_key(copy)
+        frame = cache.folder("frames", key) / "frame-10.jpg"
+        frame.write_bytes(b"frame")
+        cache.summary_draft(vid, "test", "data")
+        (root / "notes").mkdir()
+        note = root / "notes" / f"note-{uuid4().hex}.md"
+        note.write_text("note")
+        MemoryStore(UUID(first)).save(
+            vid, "question", "answer", [], artifacts=[{"file": str(note)}]
+        )
+        for task in (t1, t2):
+            part = PartRepository().create(task, vid, 0, 0, 1000, status="READY")
+            sid = SegmentRepository().create(vid, "ASR", 0, 1000, "text", part_id=part)
+            with connection() as db:
+                db.execute(
+                    """INSERT INTO video_vectors(id,segment_id,model,dimensions,content_hash,embedding)
+                              VALUES(%s,%s,'mock',2,'hash','[1,0]')""",
+                    (uuid4(), sid),
+                )
+
+        url = "/api/conversations/"
+        self.assertEqual(
+            self.client.delete(url + first, headers=self.b).status_code, 404
+        )
+        self.assertTrue(note.exists())
+        self.assertEqual(
+            self.client.delete(url + first, headers=self.a).status_code, 204
+        )
+        self.assertFalse(note.exists())
+        self.assertTrue(copy.exists() and frame.exists())
+        self.assertIsNone(TaskRepository().details(t1))
+        self.assertIsNotNone(TaskRepository().details(t2))
+        with connection() as db:
+            self.assertEqual(
+                db.execute(
+                    """SELECT count(*) FROM video_segments s
+                JOIN video_vectors v ON v.segment_id=s.id WHERE s.video_id=%s""",
+                    (vid,),
+                ).fetchone()[0],
+                1,
+            )
+        self.assertEqual(
+            self.client.delete(url + second, headers=self.a).status_code, 204
+        )
+        self.assertFalse(copy.exists() or frame.exists())
+        self.assertFalse((cache.ROOT / "videos" / cache.digest(str(vid))).exists())
+        self.assertNotIn(key, cache.usage())
+        with connection() as db:
+            self.assertIsNone(
+                db.execute("SELECT id FROM videos WHERE id=%s", (vid,)).fetchone()
+            )
+            self.assertIsNone(
+                db.execute(
+                    "SELECT id FROM video_vectors WHERE segment_id=%s", (sid,)
+                ).fetchone()
+            )
+
+    def test_busy_worker_cleanup_retry_and_late_delivery(self):
+        from videomind.storage import cache, cleanup
+        from videomind.workflow.queue import TaskMessage
+        from videomind.workflow.worker import VideoWorker
+
+        root = self.cleanup_paths()
+        key = self.create(self.a)
+        _, task = self.upload_for_cleanup(key)
+        (path,) = (root / "uploads").glob("*.mp4")
+        with cache.lock(f"task-{task}"):
+            self.assertEqual(
+                self.client.delete(
+                    "/api/conversations/" + key, headers=self.a
+                ).status_code,
+                204,
+            )
+            self.assertTrue(path.exists())
+            self.assertIsNone(TaskRepository().details(task))
+        cleanup.drain_cleanup(UUID(key))
+        self.assertFalse(path.exists())
+        self.assertTrue(
+            VideoWorker(queue=object()).process(TaskMessage(task, 1).body())
+        )
+        with connection() as db:
+            self.assertIsNone(
+                db.execute(
+                    "SELECT 1 FROM file_cleanup WHERE conversation_id=%s", (key,)
+                ).fetchone()
+            )
+
+    def test_cleanup_never_removes_original_or_unmanaged_paths(self):
+        root = self.cleanup_paths()
+        cid = UUID(self.create(self.a))
+        (root / "uploads").mkdir()
+        outside = root / f"{uuid4().hex}.mp4"
+        personal = root / "uploads" / "family.mp4"
+        outside_note = root / f"note-{uuid4().hex}.md"
+        for path in (outside, personal, outside_note):
+            path.write_bytes(b"original")
+        for path in (outside, personal):
+            TaskRepository().register(cid, str(path), "LOCAL", path.stem, "test")
+        MemoryStore(cid).save(
+            None, "q", "a", [], artifacts=[{"file": str(outside_note)}]
+        )
+        self.assertEqual(
+            self.client.delete(f"/api/conversations/{cid}", headers=self.a).status_code,
+            204,
+        )
+        for path in (outside, personal, outside_note):
+            self.assertEqual(path.read_bytes(), b"original")
+
+    def test_online_cache_shared_between_owners(self):
+        from videomind.storage import cache
+
+        self.cleanup_paths()
+        first, second = self.create(self.a), self.create(self.b)
+        url = "https://www.youtube.com/watch?v=" + uuid4().hex[:11]
+        for key in (first, second):
+            TaskRepository().register(UUID(key), url, "ONLINE", "online", "test")
+        cached = cache.folder("sources", cache.digest(url)) / "captions-en.srt"
+        cached.write_text("subtitle")
+        for key, auth, keep in [(first, self.a, True), (second, self.b, False)]:
+            self.assertEqual(
+                self.client.delete(
+                    "/api/conversations/" + key, headers=auth
+                ).status_code,
+                204,
+            )
+            self.assertEqual(cached.exists(), keep)
+
+    def test_cleanup_rollback_keeps_media_and_conversation(self):
+        root = self.cleanup_paths()
+        key = self.create(self.a)
+        video, task = self.upload_for_cleanup(key)
+        (path,) = (root / "uploads").glob("*.mp4")
+        # 强制清理清单写入失败，不能提前移除文件或提交部分删除。
+        with connection() as db:
+            db.execute(
+                "INSERT INTO file_cleanup(conversation_id,owner_id,payload) VALUES(%s,%s,'{}')",
+                (key, self.alice["id"]),
+            )
+        try:
+            self.assertEqual(
+                self.client.delete(
+                    "/api/conversations/" + key, headers=self.a
+                ).status_code,
+                503,
+            )
+            self.assertTrue(path.is_file())
+            self.assertEqual(TaskRepository().details(task).video_id, video)
+            self.assertEqual(
+                self.client.get(
+                    "/api/conversations/" + key, headers=self.a
+                ).status_code,
+                200,
+            )
+        finally:
+            with connection() as db:
+                db.execute("DELETE FROM file_cleanup WHERE conversation_id=%s", (key,))
+
+    def test_reupload_during_deferred_cleanup(self):
+        from videomind.storage import cache, cleanup
+
+        root = self.cleanup_paths()
+        old, new = self.create(self.a), self.create(self.a)
+        _, task = self.upload_for_cleanup(old)
+        (path,) = (root / "uploads").glob("*.mp4")
+        with cache.lock(f"task-{task}"):
+            self.assertEqual(
+                self.client.delete(
+                    "/api/conversations/" + old, headers=self.a
+                ).status_code,
+                204,
+            )
+        self.upload_for_cleanup(new)
+        cleanup.drain_cleanup(UUID(old))
+        self.assertTrue(path.exists())
+        self.assertEqual(
+            self.client.delete("/api/conversations/" + new, headers=self.a).status_code,
+            204,
+        )
+        self.assertFalse(path.exists())
+
+    def test_delete_during_chat_is_not_partial(self):
+        from videomind.storage import cache
+
+        self.cleanup_paths()
+        cid = self.create(self.a)
+        url = "/api/conversations/" + cid
+        for kind in ("chat", "reply"):
+            with cache.lock(f"{kind}-{cid}"):
+                self.assertEqual(
+                    self.client.delete(url, headers=self.a).status_code, 409
+                )
+                self.assertEqual(self.client.get(url, headers=self.a).status_code, 200)
+
+    def test_parallel_deletes_cleanup_one_shared_copy(self):
+        from videomind.storage.accounts import Workspace
+
+        root = self.cleanup_paths()
+        first, second = self.create(self.a), self.create(self.a)
+        vid, _ = self.upload_for_cleanup(first)
+        self.upload_for_cleanup(second)
+        space = Workspace(UUID(self.alice["id"]))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(space.delete, UUID(key)) for key in (first, second)]
+            self.assertTrue(all(f.result(timeout=8) for f in futures))
+        self.assertFalse(list((root / "uploads").glob("*.mp4")))
+        with connection() as db:
+            self.assertIsNone(
+                db.execute("SELECT id FROM videos WHERE id=%s", (vid,)).fetchone()
+            )
+
+    def test_cleanup_rejects_symlink_and_preserves_unrecognized_cache(self):
+        from videomind.storage import cache, cleanup
+
+        root = self.cleanup_paths()
+        uploads = root / "uploads"
+        uploads.mkdir()
+        original = root / "original.mp4"
+        original.write_bytes(b"original")
+        name = uploads / f"{uuid4().hex}.mp4"
+        try:
+            name.symlink_to(original)
+        except OSError:
+            # Windows 未启用开发者模式时，模拟文件系统报告的链接标志。
+            name.write_bytes(b"original")
+            with patch.object(Path, "is_symlink", return_value=True):
+                cleanup._unlink(name, uploads, cleanup.UPLOAD)
+        else:
+            cleanup._unlink(name, uploads, cleanup.UPLOAD)
+        self.assertTrue(name.exists())
+        self.assertEqual(original.read_bytes(), b"original")
+        key = cache.digest("unmanaged")
+        unknown = cache.folder("videos", key) / "personal.txt"
+        unknown.write_text("keep")
+        with self.assertRaises(ValueError):
+            cache.purge_keys({key})
+        self.assertTrue(unknown.is_file())
+
     def test_cli_user_cannot_be_claimed(self):
         chat = ChatService.open("cli:alice", "Alice")
         self.assertNotEqual(str(UserRepository().get_or_create("cli:alice")), self.alice["id"])
@@ -263,6 +546,21 @@ class ApiTests(unittest.TestCase):
                 stored = list(Path(folder).glob("*.mp4"))
                 self.assertEqual(len(stored), 1)
                 self.assertEqual(stored[0].read_bytes(), b"fake-video")
+                repeated = self.client.post(
+                    "/api/videos/upload", headers=self.a, data={"conversation_id": conversation},
+                    files={"file": ("renamed.mp4", b"fake-video", "video/mp4")},
+                )
+                self.assertEqual(repeated.json()["task_id"], record["task_id"])
+                self.assertEqual(list(Path(folder).glob("*.mp4")), stored)
+                independent = self.client.post(
+                    "/api/videos/upload",
+                    headers=self.b,
+                    data={"conversation_id": other_conversation},
+                    files={"file": ("same.mp4", b"fake-video", "video/mp4")},
+                )
+                self.assertEqual(independent.status_code, 201)
+                self.assertNotEqual(independent.json()["video_id"], record["video_id"])
+                self.assertEqual(len(list(Path(folder).glob("*.mp4"))), 2)
 
                 linked = self.client.get("/api/videos/" + record["video_id"], headers=self.a)
                 self.assertEqual(linked.status_code, 200)
@@ -392,10 +690,10 @@ class ApiTests(unittest.TestCase):
         reply = ChatReply(
             uuid4(),
             "Redis 使用空值缓存。",
-            Usage(calls=1, measured=1, inputs=12, outputs=5),
+            Usage(calls=1, measured=1, inputs=12, outputs=5, duration_ms=123),
             evidence=[{"video_id": str(uuid4()), "start_ms": 3000}],
         )
-        with patch("backend.chat.ChatService") as service:
+        with patch("backend.services.chat.ChatService") as service:
 
             def answer(_question):
                 turn = MemoryStore(UUID(conversation)).save(None, _question, reply.text, [])
@@ -412,6 +710,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(body["answer"], reply.text)
         self.assertEqual(body["status"], "COMPLETED")
         self.assertEqual(body["usage"]["total_tokens"], 17)
+        self.assertEqual(body["usage"]["duration_ms"], 123)
         service.return_value.ask.assert_called_once_with("视频中如何处理缓存穿透？")
 
         messages = self.client.get(f"/api/conversations/{conversation}/messages", headers=self.a)
@@ -427,9 +726,30 @@ class ApiTests(unittest.TestCase):
             404,
         )
 
+    def test_waiting_history_identifies_the_original_task(self):
+        from videomind.storage import pending
+
+        key = self.create(self.a)
+        cid = UUID(key)
+        repo = TaskRepository()
+        video, task, _ = repo.register(cid, "sample.mp4", "LOCAL", "原视频", "test")
+        row = repo.videos_for_conversation(cid)[0]
+        store = MemoryStore(cid)
+        spec = {"tasks": {str(video): str(task)}, "vision": False, "mode": "full"}
+        pending.enqueue(store, store.version(), "解析这段视频", row, spec)
+        repo.register(cid, "other.mp4", "LOCAL", "其他视频", "test")
+        url = f"/api/conversations/{key}/messages"
+        result = self.client.get(url, headers=self.a)
+        self.assertEqual(result.status_code, 200, result.text)
+        (message,) = result.json()
+        self.assertEqual(message["task_ids"], [str(task)])
+        self.assertEqual(message["status"], "WAITING_FOR_VIDEO")
+        self.assertNotIn("required_coverage", message)
+        self.assertEqual(self.client.get(url, headers=self.b).status_code, 404)
+
     def test_chat_wait_receipt_and_sse_reconnect_cursor(self):
         conversation = self.create(self.a, "SSE")
-        with patch("backend.chat.ChatService") as service:
+        with patch("backend.services.chat.ChatService") as service:
             service.return_value.ask.return_value = ChatReply(
                 uuid4(), "资料尚未完成", Usage(), wait_status="WAITING_FOR_VIDEO"
             )
@@ -492,13 +812,11 @@ class ApiTests(unittest.TestCase):
         from unittest.mock import Mock
 
         from langchain_core.messages import AIMessage
-        from videomind.generation.demo import generate_demo
         from videomind.generation.overview import write_note
 
         key = self.create(self.a)
         store = MemoryStore(UUID(key))
-        with tempfile.TemporaryDirectory() as tmp, patch("backend.media.OUTPUTS", Path(tmp)):
-            demo = generate_demo("二分查找", model=None, cues=[], output_dir=Path(tmp) / "demos")
+        with tempfile.TemporaryDirectory() as tmp, patch("backend.services.media.OUTPUTS", Path(tmp)):
             model = Mock()
             model.invoke.return_value = AIMessage(content='{"verdict":"supported"}')
             note = write_note(
@@ -511,23 +829,36 @@ class ApiTests(unittest.TestCase):
                 [{"type": "ASR", "start_ms": 3000, "excerpt": "使用二分查找"}],
             )
             turn = store.save(
-                None, "生成", "已生成 " + str(demo), [], artifacts=[{"file": str(f)} for f in (demo, note)]
+                None, "生成", "已生成 " + str(note), [], artifacts=[{"file": str(note)}]
             )
             url = f"/api/conversations/{key}/messages"
             res = self.client.get(url, headers=self.a)
             self.assertNotIn(str(tmp), res.text)
-            self.assertEqual(res.json()[-1]["files"], [demo.name, note.name])
-            for f in (demo, note):
-                route = f"/api/media/{key}/files/{turn}/{f.name}"
-                self.assertEqual(self.client.get(route, headers=self.b).status_code, 404)
-                res = self.client.get(route, headers=self.a)
-                self.assertEqual(res.content, f.read_bytes())
-                self.assertIn("text/plain", res.headers["content-type"])
+            self.assertEqual(res.json()[-1]["files"], [note.name])
+            route = f"/api/media/{key}/files/{turn}/{note.name}"
+            self.assertEqual(self.client.get(route, headers=self.b).status_code, 404)
+            res = self.client.get(route, headers=self.a)
+            self.assertEqual(res.content, note.read_bytes())
+            self.assertIn("text/plain", res.headers["content-type"])
             other = self.create(self.a)
             self.assertEqual(
-                self.client.get(f"/api/media/{other}/files/{turn}/{demo.name}", headers=self.a).status_code,
+                self.client.get(f"/api/media/{other}/files/{turn}/{note.name}", headers=self.a).status_code,
                 404,
             )
+
+    def test_user_limit_covers_json_and_stream_without_leaking_capacity(self):
+        admission = self.client.app.state.admission
+
+        path = f"/api/conversations/{self.create(self.a)}/messages"
+        with patch.dict(os.environ, VIDEOMIND_USER_CHAT_CONCURRENCY="1"), admission.request(UUID(self.alice["id"]), "CHAT"):
+            request = {"content":"test"}
+            reply = self.client.post(path, headers=self.a, json=request)
+            self.assertEqual(reply.status_code,429)
+            self.assertEqual(reply.headers["Retry-After"],"1")
+            streamed = self.client.post(path, headers={**self.a,"Accept":"text/event-stream"}, json=request)
+            self.assertIn("agent.error",streamed.text)
+            self.assertIn('"status":429',streamed.text)
+            self.assertEqual(self.client.post(path,headers=self.b,json=request).status_code,404)
 
     def test_concurrent_question_is_rejected_without_duplication(self):
         from videomind.storage import cache
@@ -540,7 +871,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(r.status_code, 409)
         self.assertFalse(MemoryStore(UUID(key)).turns())
 
-    def test_chat_generates_and_restores_note_and_demo(self):
+    def test_chat_generates_and_restores_note(self):
         from unittest.mock import Mock
 
         from langchain_core.messages import AIMessage
@@ -560,14 +891,12 @@ class ApiTests(unittest.TestCase):
             tool("get_video_content", start_ms=3000, end_ms=7000),
             tool("create_output", type="note", content="空值缓存 60 秒。"),
             AIMessage(content=""),
-            tool("create_output", type="demo"),
-            AIMessage(content=""),
         ]
         model.invoke.return_value = AIMessage(content='{"verdict":"supported"}')
         route = f"/api/conversations/{key}/messages"
         with (
             tempfile.TemporaryDirectory() as folder,
-            patch("backend.media.OUTPUTS", Path(folder)),
+            patch("backend.services.media.OUTPUTS", Path(folder)),
             patch.object(ChatService, "_ensure_model", return_value=model),
             patch.object(
                 ChatService,
@@ -575,20 +904,31 @@ class ApiTests(unittest.TestCase):
                 side_effect=lambda: ToolContext(UUID(key), vid, output_dir=Path(folder)),
             ),
         ):
-            for question, suffix in [("生成笔记", ".md"), ("演示二分查找", ".html")]:
-                result = self.client.post(route, headers=self.a, json={"content": question})
-                self.assertEqual(result.status_code, 200, result.text)
-                reply = result.json()
-                self.assertNotIn(folder, reply["answer"])
-                saved = self.client.get(route, headers=self.a).json()[-1]
-                self.assertEqual(saved["files"], reply["files"])
-                self.assertEqual(reply["turn_id"], saved["turn_id"])
-                (name,) = saved["files"]
-                self.assertTrue(name.endswith(suffix))
-                link = f"/api/media/{key}/files/{reply['turn_id']}/{name}"
-                self.assertEqual(self.client.get(link, headers=self.a).status_code, 200)
-                if suffix == ".md":
-                    self.assertEqual(saved["evidence"][0]["start_ms"], 3000)
+            result = self.client.post(route, headers=self.a, json={"content": "生成笔记"})
+            self.assertEqual(result.status_code, 200, result.text)
+            reply = result.json()
+            self.assertNotIn(folder, reply["answer"])
+            saved = self.client.get(route, headers=self.a).json()[-1]
+            self.assertEqual(saved["files"], reply["files"])
+            self.assertEqual(reply["turn_id"], saved["turn_id"])
+            (name,) = saved["files"]
+            self.assertTrue(name.endswith(".md"))
+            link = f"/api/media/{key}/files/{reply['turn_id']}/{name}"
+            self.assertEqual(self.client.get(link, headers=self.a).status_code, 200)
+            self.assertEqual(saved["evidence"][0]["start_ms"], 3000)
+
+    def test_http_trace_id_and_cors(self):
+        identifier = uuid4().hex
+        r = self.client.get("/api/auth/me",headers={
+            "X-Trace-ID":identifier.upper(),"Origin":"http://127.0.0.1:5173"
+        })
+        self.assertEqual(r.status_code,401)
+        self.assertEqual(r.headers["x-trace-id"],identifier)
+        self.assertIn("X-Trace-ID",r.headers["access-control-expose-headers"])
+        other = self.client.get("/health",headers={"X-Trace-ID":"0"*32})
+        self.assertRegex(other.headers["x-trace-id"], "^[a-f0-9]{32}$")
+        self.assertNotEqual(other.headers["x-trace-id"],"0"*32)
+        self.assertNotEqual(other.headers["x-trace-id"],identifier)
 
     def test_readiness_requires_consumers_and_coordinator(self):
         with (
@@ -604,3 +944,82 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(r.status_code, 503)
             self.assertNotIn("private", r.text)
             self.assertEqual(self.client.get("/health").status_code, 200)
+
+    def test_live_steps_are_public_and_ordered_before_verified_answer(self):
+        import json
+        from unittest.mock import Mock
+
+        from langchain_core.messages import AIMessage
+        from videomind.workflow.pipeline import VideoWorkflow
+
+        key = self.create(self.a)
+        fixture = Path("agent/tests/fixtures/demo.srt").resolve()
+        video, task, _ = TaskRepository().register(UUID(key), str(fixture), "LOCAL", "缓存", "test")
+        VideoWorkflow(indexer=False).run(fixture, video_id=video, task_id=task)
+        route = f"/api/conversations/{key}/messages"
+        model = Mock()
+        model.bind_tools.return_value.invoke.side_effect = [
+            AIMessage(
+                content="不要公开的草稿",
+                tool_calls=[
+                    {"id": "c1", "name": "get_video_content", "args": {"start_ms": 3000, "end_ms": 7000}}
+                ],
+            ),
+            AIMessage(content='{"answer":"空值缓存 60 秒。","sources":[{"id":"S0001"}]}'),
+        ]
+        model.invoke.return_value = AIMessage(content='{"verdict":"supported"}')
+        with patch.object(ChatService, "_ensure_model", return_value=model):
+            response = self.client.post(
+                route, headers={**self.a, "Accept": "text/event-stream"}, json={"content": "空值缓存多久？"}
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("text/event-stream", response.headers["content-type"])
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        self.assertEqual(
+            [e["stage"] for e in events[:-1]], ["context", "analyze", "tool", "tool_end", "respond", "verify"]
+        )
+        self.assertEqual(events[2]["tool"], "get_video_content")
+        self.assertEqual(events[2]["call_id"], events[3]["call_id"])
+        self.assertEqual(events[3]["status"], "done")
+        self.assertGreaterEqual(events[3]["duration_ms"], 0)
+        self.assertEqual(events[3]["count"], 1)
+        self.assertNotIn("args", events[2])
+        self.assertEqual(events[-1]["answer"], "空值缓存 60 秒。")
+        self.assertNotIn("不要公开的草稿", response.text)
+        history = self.client.get(route, headers=self.a).json()
+        self.assertEqual(events[-1]["trace_id"],response.headers["X-Trace-ID"])
+        self.assertEqual(history[-1]["trace_id"],response.headers["X-Trace-ID"])
+        self.assertEqual(history[-1]["steps"], events[:-1])
+        self.assertEqual(history[-1]["tools"], [{"tool": "get_video_content", "action": None}])
+        self.assertEqual(history[0]["tools"], [])
+        self.assertEqual(
+            self.client.post(
+                route, headers={**self.b, "Accept": "text/event-stream"}, json={"content": "越权"}
+            ).status_code,
+            404,
+        )
+
+    def test_live_failed_request_does_not_leak_details(self):
+        key = self.create(self.a)
+        route = f"/api/conversations/{key}/messages"
+        with patch.object(ChatService, "ask", side_effect=RuntimeError("sensitive")):
+            response = self.client.post(
+                route, headers={**self.a, "Accept": "text/event-stream"}, json={"content": "问题"}
+            )
+        self.assertIn("event: agent.error", response.text)
+        self.assertNotIn("sensitive", response.text)
+        self.assertNotIn("agent.result", response.text)
+
+    def test_video_progress_includes_current_stage_and_task(self):
+        key = self.create(self.a)
+        repo = TaskRepository()
+        video, task, _ = repo.register(UUID(key), "v-progress", "LOCAL", "缓存", "test")
+        repo.update(task, status="PARTIAL", total_parts=8, completed_parts=3, current_stage="INDEXING")
+        route = f"/api/conversations/{key}"
+        row = self.client.get(route + "/videos", headers=self.a).json()[0]
+        self.assertEqual(row["current_stage"], "INDEXING")
+        self.assertEqual(row["task_id"], str(task))
+        stream = self.client.get(route + "/events?timeout=1", headers=self.a)
+        self.assertIn("event: video.progress", stream.text)
+        self.assertIn('"progress":0.375', stream.text)
+        self.assertIn(str(video), stream.text)

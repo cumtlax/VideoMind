@@ -4,6 +4,7 @@ from functools import lru_cache
 
 import numpy as np
 
+from videomind.core.observability import span
 from videomind.rag.embedding import E5_REVISION, Encoder
 
 MODEL = f"multilingual-e5-small:{E5_REVISION}:mean-raw-v1"
@@ -18,7 +19,8 @@ def encoder():
 def encode(texts, *, query=False):
     prefix = "query: " if query else "passage: "
     try:
-        matrix = encoder().encode([prefix + text.strip() for text in texts])
+        with span("embedding", model=MODEL, count=len(texts), role="query" if query else "passage"):
+            matrix = encoder().encode([prefix + text.strip() for text in texts])
     except Exception as exc:
         raise ValueError("本地 E5 模型不可用") from exc
     if (

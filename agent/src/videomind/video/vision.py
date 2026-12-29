@@ -8,15 +8,36 @@ from __future__ import annotations
 import base64
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from hashlib import sha256
 from pathlib import Path
+from threading import Lock
 
-from openai import OpenAI
+from openai import APIConnectionError, OpenAI
 
+from videomind.config import setting
+from videomind.core.resources import slot
 from videomind.core.telemetry import measure
 from videomind.storage import cache
 from videomind.video.media import extract
 from videomind.video.online import OnlineVideo
+
+# 首次使用时 .env 已加载。所有会话共用一个并发上限，避免按子题倍增。
+_pool = None
+_pool_lock = Lock()
+_disk_locks = [Lock() for _ in range(32)]
+
+
+def _workers():
+    global _pool
+    with _pool_lock:
+        if _pool is None:
+            _pool = ThreadPoolExecutor(
+                max_workers=min(32, setting("VISION_CONCURRENCY", 6, 1)),
+                thread_name_prefix="vision",
+            )
+        return _pool
 
 
 def _data_url(image: bytes) -> str:
@@ -24,7 +45,7 @@ def _data_url(image: bytes) -> str:
 
 
 class AliyunVisionClient:
-    def __init__(self):
+    def __init__(self, *, interactive=False):
         key = os.getenv("DASHSCOPE_API_KEY", "").strip()
         if not key:
             raise ValueError("请在 .env 中设置 DASHSCOPE_API_KEY")
@@ -34,11 +55,23 @@ class AliyunVisionClient:
         ).strip()
         self.vlm_model = os.getenv("DASHSCOPE_VLM_MODEL", "qwen3-vl-plus").strip()
         self.ocr_model = os.getenv("DASHSCOPE_OCR_MODEL", self.vlm_model).strip()
-        self.client = OpenAI(api_key=key, base_url=self.base_url, timeout=120, max_retries=1)
+        self._key = key
+        self._interactive = interactive
+        self._init_lock = Lock()
+        self.client = None
+
+    def _client(self):
+        # 全部命中时无需创建 HTTP 连接池。并发未命中只初始化一次。
+        with self._init_lock:
+            if self.client is None:
+                client = OpenAI(api_key=self._key, base_url=self.base_url, timeout=120, max_retries=1)
+                self.client = client.with_options(timeout=35, max_retries=0) if self._interactive else client
+            return self.client
 
     def _call(self, model, prompt, image, *, allow_empty=False):
-        with measure("vision", model=model, role="OCR" if allow_empty else "VLM") as event:
-            response = self.client.chat.completions.create(
+        role = "OCR" if allow_empty else "VLM"
+        with measure("vision", model=model, role=role) as event, slot(role, event):
+            response = self._client().chat.completions.create(
                 model=model,
                 messages=[
                     {
@@ -54,17 +87,19 @@ class AliyunVisionClient:
             )
             usage = getattr(response, "usage", None)
             if event is not None and usage is not None:
-                event.update(input_tokens=getattr(usage, "prompt_tokens", None),
-                             output_tokens=getattr(usage, "completion_tokens", None))
-        if not response.choices or response.choices[0].finish_reason in (
-            "length",
-            "content_filter",
-        ):
-            raise ValueError("阿里云视觉模型未返回完整结果")
-        content = response.choices[0].message.content
-        if not isinstance(content, str) or (not allow_empty and not content.strip()):
-            raise ValueError("阿里云视觉模型返回空结果")
-        return content.strip()
+                event.update(
+                    input_tokens=getattr(usage, "prompt_tokens", None),
+                    output_tokens=getattr(usage, "completion_tokens", None),
+                )
+            if not response.choices or response.choices[0].finish_reason in (
+                "length",
+                "content_filter",
+            ):
+                raise ValueError("阿里云视觉模型未返回完整结果")
+            content = response.choices[0].message.content
+            if not isinstance(content, str) or (not allow_empty and not content.strip()):
+                raise ValueError("阿里云视觉模型返回空结果")
+            return content.strip()
 
     def _result(self, key, kind, model, prompt, image):
         allow_empty = kind == "OCR"
@@ -81,8 +116,10 @@ class AliyunVisionClient:
         ]
         digest = sha256(json.dumps(identity).encode()).hexdigest()
         name = f"vision-{digest}.json"
+        # 同进程用短锁避免文件锁轮询。跨进程仍按推理内容互斥，网络等待不占目录锁。
+        local = _disk_locks[hash(key) % len(_disk_locks)]
         with cache.lock("vision-" + digest, timeout=300):
-            with cache.lock("frames-" + key):
+            with local, cache.lock("frames-" + key, timeout=120):
                 path = cache.folder("frames", key) / name
                 if not cache.safe(path):
                     raise ValueError("无效视觉缓存路径")
@@ -95,7 +132,7 @@ class AliyunVisionClient:
                 if hit:
                     return result.strip()
             result = self._call(model, prompt, image, allow_empty=allow_empty)
-            with cache.lock("frames-" + key):
+            with local, cache.lock("frames-" + key, timeout=120):
                 # 清理期间若原目录已移除，不重新创建缓存。
                 if path.parent.is_dir() and cache.safe(path.parent) and cache.safe(path):
                     with cache.temporary() as temp:
@@ -125,9 +162,9 @@ class AliyunVisionClient:
         )
 
 
-def analyze_frames(video, times):
+def analyze_frames(video, times, *, interactive=False):
     """复用本地帧或在线片段，只把图片发给视觉客户端。"""
-    vision = AliyunVisionClient()
+    vision = AliyunVisionClient(interactive=interactive)
     if video.source_type == "ONLINE":
         online = OnlineVideo(video.source)
         images = online.frames(times)
@@ -137,6 +174,29 @@ def analyze_frames(video, times):
         key = cache.local_key(path)
         images = {t: cache.local_frame(path, t, extract) for t in times}
     cache.record(key, video_id=video.id)
-    for t, data in images.items():
-        path = cache.ROOT / "frames" / key / f"frame-{round(t * 1000)}.jpg"
-        yield t, str(path), vision.describe(data, key=key), vision.ocr(data, key=key)
+
+    # 仅复用完全相同的图像，仍按每个原始时刻提交证据。
+    pool = _workers()
+    jobs = {}
+    for data in images.values():
+        if data not in jobs:
+            jobs[data] = (
+                pool.submit(copy_context().run, vision.describe, data, key=key),
+                pool.submit(copy_context().run, vision.ocr, data, key=key),
+            )
+    try:
+        for t, data in images.items():
+            description, ocr = jobs[data]
+            path = cache.ROOT / "frames" / key / f"frame-{round(t * 1000)}.jpg"
+            observation = description.result()
+            try:
+                text = ocr.result()
+            except APIConnectionError:
+                if not interactive:
+                    raise
+                text = None
+            yield t, str(path), observation, text
+    finally:
+        for pair in jobs.values():
+            for job in pair:
+                job.cancel()

@@ -45,7 +45,7 @@ def model_from_env():
         api_key=values[0],
         base_url=values[1],
         model=values[2],
-        timeout=120,
+        timeout=setting("MODEL_CALL_SECONDS", 30, 1),
         max_retries=0,
         max_tokens=setting("MAX_OUTPUT_TOKENS", 8192, 1),
     )

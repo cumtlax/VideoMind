@@ -1,7 +1,8 @@
 """会话应用服务。每个实例绑定一个可信会话，按顺序处理该会话的请求。"""
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from time import perf_counter
 from uuid import UUID
 
 from videomind.config import model_from_env, setting
@@ -9,8 +10,9 @@ from videomind.context.budget import Policy
 from videomind.context.builder import History
 from videomind.context.session import ToolContext, progress
 from videomind.core.agent import VideoAgent
+from videomind.core.observability import span, span_id, trace_id
 from videomind.core.runtime import MeteredModel, Usage
-from videomind.core.telemetry import trace_sink
+from videomind.core.telemetry import record_steps, trace_sink
 from videomind.core.tools import build_tools
 from videomind.storage import cache, pending
 from videomind.storage.conversation import MemoryStore
@@ -37,16 +39,31 @@ class ChatReply:
 
 def generate_answer(agent: VideoAgent, question: str, history: History):
     """前台提问和后台续答共用取证、覆盖提示与产物收集，提交事务由各自调用方负责。"""
+    started = perf_counter()
     ctx = agent.context
-    text = agent.ask(question, memory=history)
+    with record_steps(ctx.steps):
+        text = agent.ask(question, memory=history)
     if ctx.pinned is not None:
         if not agent.evidence and not ctx.files:
             raise ValueError("未获取可核验的证据")
-        if len(ctx.pinned) > 1 and set(ctx.pinned) - {item["video_id"] for item in agent.evidence}:
+        if len(ctx.pinned) > 1 and set(ctx.pinned) - {
+            item["video_id"] for item in agent.evidence
+        }:
             raise ValueError("跨视频回答缺少部分视频的证据")
     if (agent.evidence or ctx.pinned is not None) and not ctx.summaries:
         text = ctx.partial_label() + text
-    return text, agent.evidence, [*agent.tool_log, *({"file": str(p)} for p in ctx.files)]
+    agent.model.usage.duration_ms = round((perf_counter() - started) * 1000)
+    artifacts = [
+        *agent.tool_log,
+        *({"file": str(p)} for p in ctx.files),
+        {"steps": ctx.steps, "trace_id": trace_id()},
+        {"usage": asdict(agent.model.usage)},
+    ]
+    return (
+        text,
+        agent.evidence,
+        artifacts,
+    )
 
 
 class ChatService:
@@ -67,7 +84,9 @@ class ChatService:
         self.model_factory = model_factory
         self.model = None
         rows = self.videos()
-        self.current_video_id = next((r.id for r in rows if r.current), rows[-1].id if rows else None)
+        self.current_video_id = next(
+            (r.id for r in rows if r.current), rows[-1].id if rows else None
+        )
 
     @classmethod
     def open(cls, external_key: str, title: str, **options):
@@ -81,7 +100,9 @@ class ChatService:
         return TaskRepository().videos_for_conversation(self.conversation_id)
 
     def context(self):
-        return ToolContext(self.conversation_id, self.current_video_id, vision=self.vision)
+        return ToolContext(
+            self.conversation_id, self.current_video_id, vision=self.vision
+        )
 
     def register(self, source: str) -> str:
         """登记调用方确认过的来源，普通问题不会触发本地路径解析。"""
@@ -99,9 +120,25 @@ class ChatService:
 
     def metered(self):
         self.budget.trace = self.trace
-        return MeteredModel(self._ensure_model, Usage(setting("MAX_CALLS", 96, 1)), self.budget, lazy=True)
+        return MeteredModel(
+            self._ensure_model,
+            Usage(setting("MAX_CALLS", 96, 1)),
+            self.budget,
+            lazy=True,
+        )
 
     def ask(self, question: str) -> ChatReply:
+        started = perf_counter()
+        with span("chat", conversation_id=self.conversation_id) as meta:
+            reply = self._ask(question)
+            reply.usage.duration_ms = max(reply.usage.duration_ms, round((perf_counter() - started) * 1000))
+            u = reply.usage
+            meta.update(turn_id=reply.turn_id, outcome=reply.wait_status or "COMPLETED",
+                        call_count=u.calls, unmetered_calls=u.calls-u.measured, input_tokens=u.inputs,
+                        output_tokens=u.outputs,evidence_count=len(reply.evidence))
+            return reply
+
+    def _ask(self, question):
         model = self.metered()
         history = History(self.store, self.policy, model)
         ctx = self.context()
@@ -115,22 +152,31 @@ class ChatService:
             if self.trace:
                 self.trace("[本轮]", model.usage.summary())
 
+        scope = ctx.scope()
+        focus = scope[0] if len(scope) == 1 and evidence else None
         turn_id = self.store.save(
             ctx.current_video_id,
             question,
             text,
             evidence,
-            scope=ctx.scope(),
+            scope=scope,
+            follow_video=focus,
             version=history.version,
             correction=agent.correction,
             artifacts=artifacts,
         )
+        if focus is not None and focus != ctx.current_video_id:
+            self.current_video_id = next(
+                (r.id for r in self.videos() if r.current), ctx.current_video_id
+            )
         return ChatReply(turn_id, text, model.usage, evidence, artifacts)
 
     def _defer(self, question, version, ctx, wait, usage):
         targets = ctx.touched | {wait.row.id}
         tasks = {
-            str(r.id): str(r.task_id) for r in ctx.videos() if r.id in targets or str(r.id) in ctx.task_ids
+            str(r.id): str(r.task_id)
+            for r in ctx.videos()
+            if r.id in targets or str(r.id) in ctx.task_ids
         }
         if any(tasks.get(k) != v for k, v in ctx.task_ids.items()):
             raise ValueError("视频任务已变化，请重试")
@@ -140,18 +186,26 @@ class ChatService:
             tasks=tasks,
             vision=self.vision,
             trace=bool(self.trace),
+            trace_id=trace_id(),
+            parent_span_id=span_id(),
             current=current if current in tasks else str(wait.row.id),
             needs=ctx.needs,
         )
-        turn_id, status, created = pending.enqueue(self.store, version, question, wait.row, spec)
+        turn_id, status, created = pending.enqueue(
+            self.store, version, question, wait.row, spec, steps=ctx.steps
+        )
         if created:
-            label = f"「{wait.row.title}」" if len(tasks) == 1 else f"{len(tasks)} 个视频的"
+            label = (
+                f"「{wait.row.title}」" if len(tasks) == 1 else f"{len(tasks)} 个视频的"
+            )
             message = f"{label}资料尚未覆盖所需范围，问题已保存，资料就绪后会自动回答。"
         elif status == "COMPLETED":
             message = "已自动回答"
         else:
             message = "该问题已在等待或处理，无需重复提交。"
-        return ChatReply(turn_id, progress(wait.row) + "\n" + message, usage, wait_status=status)
+        return ChatReply(
+            turn_id, progress(wait.row) + "\n" + message, usage, wait_status=status
+        )
 
     def listing(self):
         return self.context().listing()
@@ -171,7 +225,10 @@ class ChatService:
         model = self.metered()
         history = History(self.store, self.policy, model)
         try:
-            return [(scope, history.build(scope, "", manual=True)[1]) for scope in self.store.scopes()]
+            return [
+                (scope, history.build(scope, "", manual=True)[1])
+                for scope in self.store.scopes()
+            ]
         finally:
             if self.trace:
                 self.trace("[手动压缩]", model.usage.summary())
@@ -191,7 +248,9 @@ class ChatService:
     def cache_report(self, video_id="", *, expired=False, clean=False, apply=False):
         protected = TaskRepository().active_cache_keys() if clean else set()
         if not video_id:
-            return cache.report(expired=expired, clean=clean, apply=apply, protected=protected)
+            return cache.report(
+                expired=expired, clean=clean, apply=apply, protected=protected
+            )
         row = self.context().select(video_id)
         video = VideoRepository().get(row.id)
         keys = cache.keys_for(row.id, video.source, video.source_type)

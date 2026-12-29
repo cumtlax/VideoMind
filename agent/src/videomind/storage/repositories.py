@@ -12,6 +12,8 @@ from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
+from videomind.core.observability import trace_id
+from videomind.storage import dispatch
 from videomind.storage.database import connection
 from videomind.storage.models import (
     SessionVideo,
@@ -102,10 +104,10 @@ class TaskRepository:
                 """
                 INSERT INTO video_tasks(
                     id,video_id,conversation_id,status,current_stage,target_start_ms,target_end_ms,
-                    config_fingerprint
-                ) VALUES(%s,%s,%s,'PENDING','PREPARING',%s,%s,%s)
+                    config_fingerprint,trace_id
+                ) VALUES(%s,%s,%s,'PENDING','PREPARING',%s,%s,%s,%s)
                 """,
-                (task_id, video_id, conversation_id, target_start_ms, target_end_ms, config_fingerprint),
+                (task_id, video_id, conversation_id, target_start_ms, target_end_ms, config_fingerprint, trace_id()),
             )
         return task_id
 
@@ -125,7 +127,7 @@ class TaskRepository:
             row = db.execute(
                 """
                 SELECT t.id,t.video_id,t.conversation_id,t.status,t.generation,t.delivery_state,
-                       v.source,v.source_type,v.media_path,t.config_fingerprint
+                       v.source,v.source_type,v.media_path,t.config_fingerprint,t.trace_id
                 FROM video_tasks t JOIN videos v ON v.id=t.video_id
                 WHERE t.id=%s
                 """,
@@ -173,29 +175,9 @@ class TaskRepository:
             ).fetchone()
         return row[0] if row else None
 
-    def mark_published(self, task_id: UUID, generation: int) -> bool:
-        with connection() as db:
-            row = db.execute(
-                """
-                UPDATE video_tasks SET delivery_state='CONFIRMED',updated_at=now()
-                WHERE id=%s AND generation=%s RETURNING id
-                """,
-                (task_id, generation),
-            ).fetchone()
-        return row is not None
-
     def pending_delivery(self, limit: int = 50):
         with connection() as db:
-            return db.execute(
-                """
-                SELECT id,generation FROM video_tasks
-                WHERE status IN ('PENDING','RETRYING')
-                  AND delivery_state <> 'CONFIRMED'
-                  AND (next_retry_at IS NULL OR next_retry_at <= now())
-                ORDER BY created_at,id LIMIT %s
-                """,
-                (limit,),
-            ).fetchall()
+            return dispatch.eligible(db, limit)
 
     def videos_for_conversation(self, conversation_id: UUID, *, owner: UUID | None = None) -> list[SessionVideo]:
         # 编号取首次加入顺序，状态始终取同一会话的最新任务。
@@ -265,10 +247,10 @@ class TaskRepository:
             if not reuse:
                 db.execute(
                     """
-                    INSERT INTO video_tasks(id,video_id,conversation_id,status,current_stage,config_fingerprint)
-                    VALUES(%s,%s,%s,'PENDING','PREPARING',%s)
+                    INSERT INTO video_tasks(id,video_id,conversation_id,status,current_stage,config_fingerprint,trace_id)
+                    VALUES(%s,%s,%s,'PENDING','PREPARING',%s,%s)
                 """,
-                    (task_id, video_id, conversation_id, fingerprint),
+                    (task_id, video_id, conversation_id, fingerprint, trace_id()),
                 )
             db.execute(
                 "UPDATE conversations SET current_video_id=%s,updated_at=now() WHERE id=%s",
@@ -455,7 +437,7 @@ class SegmentRepository:
                     return ids
 
     def evidence(
-        self, conversation_id, task_id, *, start_ms=0, end_ms=None, segment_type="", limit=None
+        self, conversation_id, task_id, *, start_ms=0, end_ms=None, segment_type="", limit=None, summary=False
     ):
         """只读取当前会话指定任务中已提交分段，时间区间左闭右开。"""
         if start_ms < 0 or (end_ms is not None and end_ms <= start_ms):
@@ -470,12 +452,16 @@ class SegmentRepository:
                   AND greatest(s.source_end_ms,s.source_start_ms+1)>%s
                   AND s.source_start_ms<coalesce(%s,9223372036854775807)
                   AND (%s='' OR s.segment_type=%s)
+                  AND (NOT %s OR s.segment_type IN ('SUBTITLE','ASR')
+                       OR (s.segment_type IN ('FRAME_DESCRIPTION','OCR') AND s.metadata->>'sample'='no_speech'))
                 ORDER BY s.source_start_ms,s.source_end_ms,s.id LIMIT %s
             """,
-                (conversation_id, task_id, start_ms, end_ms, segment_type, segment_type, limit),
+                (conversation_id, task_id, start_ms, end_ms, segment_type, segment_type, summary, limit),
             ).fetchall()
 
-    def transcript(self, conversation_id, task_id):
+    def transcript(self, conversation_id, task_id, *, include_visual=False):
+        if include_visual:
+            return self.evidence(conversation_id, task_id, summary=True)
         return [r for r in self.evidence(conversation_id, task_id) if r[1] in ("ASR", "SUBTITLE")]
 
     def count_for_task(self, task_id):

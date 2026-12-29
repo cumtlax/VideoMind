@@ -127,11 +127,23 @@ def _qualified(schema: str, table: str):
     return sql.SQL("{}.{}").format(sql.Identifier(schema), sql.Identifier(table))
 
 
+def _cleanup_sql(schema):
+    return sql.SQL("""
+        CREATE TABLE IF NOT EXISTS {} (
+            conversation_id UUID PRIMARY KEY,
+            owner_id UUID NOT NULL,
+            payload JSONB NOT NULL,
+            retry_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )
+    """).format(_qualified(schema, "file_cleanup"))
+
+
 def upgrade_worker_index(db):
     """仅在新 Worker 已持有独占锁时升级旧索引，不打断正在消费的旧进程。"""
     schema = schema_name()
     with db.transaction():
         db.execute("SELECT pg_advisory_xact_lock(240001)")
+        db.execute(_cleanup_sql(schema))
         old = _qualified(schema, "segments_per_part").as_string(db)
         if db.execute("SELECT to_regclass(%s)", (old,)).fetchone()[0]:
             db.execute(_segment_index_sql(schema))
@@ -173,6 +185,7 @@ def initialize() -> str:
         if legacy and not conn.execute("SELECT pg_try_advisory_xact_lock(240003)").fetchone()[0]:
             raise ValueError("请先停止旧 Worker，再升级视频索引。")
         conn.execute(_schema_sql(schema))
+        conn.execute(_cleanup_sql(schema))
     return schema
 
 
@@ -241,6 +254,7 @@ def _schema_sql(schema: str):
             finished_at TIMESTAMPTZ,
             updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
         );
+        ALTER TABLE {video_tasks} ADD COLUMN IF NOT EXISTS trace_id UUID;
         CREATE INDEX IF NOT EXISTS video_tasks_video_status
             ON {video_tasks}(video_id, status, updated_at DESC);
         CREATE INDEX IF NOT EXISTS video_tasks_delivery
