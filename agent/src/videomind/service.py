@@ -131,7 +131,9 @@ class ChatService:
         started = perf_counter()
         with span("chat", conversation_id=self.conversation_id) as meta:
             reply = self._ask(question)
-            reply.usage.duration_ms = max(reply.usage.duration_ms, round((perf_counter() - started) * 1000))
+            # 已生成回答的耗时与写入历史的快照一致。待答回执只计本次请求。
+            if reply.wait_status:
+                reply.usage.duration_ms = round((perf_counter() - started) * 1000)
             u = reply.usage
             meta.update(turn_id=reply.turn_id, outcome=reply.wait_status or "COMPLETED",
                         call_count=u.calls, unmetered_calls=u.calls-u.measured, input_tokens=u.inputs,

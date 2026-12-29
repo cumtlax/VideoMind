@@ -5,6 +5,7 @@ from videomind.storage.accounts import Workspace
 
 from ..core.exceptions import ServiceError
 from ..schemas.conversations import Title
+from .chat import stored_usage
 from .media import display
 
 
@@ -46,10 +47,7 @@ def messages(space: Workspace, conversation_id: UUID, limit: int, offset: int):
         row["task_ids"] = list(targets.values()) or ([task] if task else [])
         artifacts = row.pop("artifacts")
         row["content"], row["files"] = display(row["content"], artifacts)
-        row["usage"] = next(
-            (item.get("usage") for item in artifacts if isinstance(item, dict) and item.get("usage")),
-            None,
-        )
+        row["usage"] = stored_usage(artifacts)
         execution = next((item for item in artifacts if "steps" in item), {})
         row["steps"] = execution.get("steps", [])
         row["trace_id"] = execution.get("trace_id") or row.get("trace_id")

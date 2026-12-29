@@ -29,6 +29,25 @@ def usage(value: Usage) -> UsageResponse:
     )
 
 
+def stored_usage(artifacts) -> dict | None:
+    """兼容 Agent 的 Usage 快照和接口格式。统计不完整时仍返回消息正文。"""
+    for item in artifacts:
+        raw = item.get("usage") if isinstance(item, dict) else None
+        if not isinstance(raw, dict):
+            continue
+        calls = raw.get("calls")
+        measured = raw.get("measured")
+        inputs = raw.get("inputs", raw.get("input_tokens"))
+        outputs = raw.get("outputs", raw.get("output_tokens"))
+        duration = raw.get("duration_ms", 0)
+        if not all(type(n) is int and n >= 0 for n in (calls, measured, inputs, outputs, duration)):
+            continue
+        if measured <= calls:
+            value = Usage(calls=calls, measured=measured, inputs=inputs, outputs=outputs, duration_ms=duration)
+            return usage(value).model_dump()
+    return None
+
+
 def ask_response(reply: ChatReply) -> AskResponse:
     text, files = display(reply.text, reply.artifacts)
     return AskResponse(
@@ -79,10 +98,6 @@ def event_type(row) -> str | None:
 
 def message_data(row) -> dict:
     text, files = display(row["content"], row["artifacts"])
-    usage = next(
-        (item.get("usage") for item in row["artifacts"] if isinstance(item, dict) and item.get("usage")),
-        None,
-    )
     return {
         "files": files,
         "steps": next((item["steps"] for item in row["artifacts"] if "steps" in item), []),
@@ -93,7 +108,7 @@ def message_data(row) -> dict:
         "status": row["status"],
         "error": row["reply_error"],
         "evidence": row["evidence"] if row["role"] == "ASSISTANT" else [],
-        "usage": usage,
+        "usage": stored_usage(row["artifacts"]),
     }
 
 

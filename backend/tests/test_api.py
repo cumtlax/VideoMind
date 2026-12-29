@@ -961,6 +961,7 @@ class ApiTests(unittest.TestCase):
         model.bind_tools.return_value.invoke.side_effect = [
             AIMessage(
                 content="不要公开的草稿",
+                usage_metadata={"input_tokens": 12, "output_tokens": 5, "total_tokens": 17},
                 tool_calls=[
                     {"id": "c1", "name": "get_video_content", "args": {"start_ms": 3000, "end_ms": 7000}}
                 ],
@@ -990,6 +991,9 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(events[-1]["trace_id"],response.headers["X-Trace-ID"])
         self.assertEqual(history[-1]["trace_id"],response.headers["X-Trace-ID"])
         self.assertEqual(history[-1]["steps"], events[:-1])
+        self.assertEqual(history[-1]["usage"], events[-1]["usage"])
+        self.assertEqual(history[-1]["usage"]["total_tokens"], 17)
+        self.assertIsNone(history[0]["usage"])
         self.assertEqual(history[-1]["tools"], [{"tool": "get_video_content", "action": None}])
         self.assertEqual(history[0]["tools"], [])
         self.assertEqual(

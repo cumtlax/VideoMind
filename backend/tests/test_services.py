@@ -7,10 +7,36 @@ from uuid import uuid4
 
 from backend.core.exceptions import ServiceError
 from backend.core.sse import cursor, event_id, stream_answer
-from backend.services import videos
+from backend.schemas.conversations import Message
+from backend.services import chat, conversations, videos
 
 
 class ServiceTests(unittest.TestCase):
+    def test_usage_in_history_and_events(self):
+        stored = {"calls": 3, "measured": 2, "inputs": 120, "outputs": 13, "limit": 96, "duration_ms": 789}
+        public = {"calls": 3, "measured": 2, "input_tokens": 120, "output_tokens": 13,
+                  "total_tokens": 133, "duration_ms": 789}
+        for value, expected in [
+            (stored, public),
+            (public, public),
+            ({k: v for k, v in stored.items() if k != "duration_ms"}, {**public, "duration_ms": 0}),
+            (None, None),
+            ({"calls": 1}, None),
+            ({**stored, "inputs": "bad"}, None),
+        ]:
+            with self.subTest(value=value):
+                row = {
+                    "id": uuid4(), "turn_id": uuid4(), "role": "ASSISTANT", "content": "视频总结",
+                    "status": "COMPLETED", "created_at": datetime.now(UTC), "reply_error": None,
+                    "evidence": [], "targets": {}, "task_id": None,
+                    "artifacts": [{"steps": []}] + ([{"usage": value}] if value else []),
+                }
+                space = Mock()
+                space.messages.return_value = [row.copy()]
+                item, = conversations.messages(space, uuid4(), 50, 0)
+                self.assertEqual(Message.model_validate(item).model_dump()["usage"], expected)
+                self.assertEqual(chat.message_data(row)["usage"], expected)
+
     def test_cancel_uses_checked_task_and_handles_conflict(self):
         video, task = uuid4(), uuid4()
         space = Mock()
