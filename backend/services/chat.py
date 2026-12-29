@@ -5,9 +5,11 @@ from uuid import UUID
 
 from filelock import Timeout
 from openai import APIError
+from pydantic import ValidationError
 from videomind.core.resources import CapacityTimeout
 from videomind.core.runtime import Usage
 from videomind.core.telemetry import observe_progress
+from videomind.generation.visualization import Visualization
 from videomind.service import ChatReply, ChatService
 from videomind.storage import cache
 from videomind.storage.accounts import Workspace
@@ -48,12 +50,25 @@ def stored_usage(artifacts) -> dict | None:
     return None
 
 
+def visualizations(artifacts):
+    """历史中不兼容的演示不影响其余消息和正文。"""
+    result = []
+    for item in artifacts:
+        if "visualization" in item:
+            try:
+                result.append(Visualization.model_validate(item["visualization"]).model_dump())
+            except ValidationError:
+                continue
+    return result
+
+
 def ask_response(reply: ChatReply) -> AskResponse:
     text, files = display(reply.text, reply.artifacts)
     return AskResponse(
         turn_id=reply.turn_id,
         answer=text,
         files=files,
+        visualizations=visualizations(reply.artifacts),
         status=reply.wait_status or "COMPLETED",
         wait_status=reply.wait_status,
         evidence=reply.evidence,
@@ -88,6 +103,8 @@ def event_type(row) -> str | None:
         return "message.completed"
     if row["role"] != "USER":
         return None
+    if any(item.get("upload") for item in row.get("artifacts", [])):
+        return "message.uploaded"
     return {
         "WAITING_FOR_VIDEO": "message.waiting",
         "READY_TO_RUN": "message.processing",
@@ -100,6 +117,7 @@ def message_data(row) -> dict:
     text, files = display(row["content"], row["artifacts"])
     return {
         "files": files,
+        "visualizations": visualizations(row["artifacts"]),
         "steps": next((item["steps"] for item in row["artifacts"] if "steps" in item), []),
         "message_id": str(row["id"]),
         "turn_id": str(row["turn_id"] or row["id"]),

@@ -14,6 +14,7 @@ from videomind.core.observability import span
 from videomind.storage import cache
 from videomind.storage.repositories import TaskRepository
 from videomind.video.online import canonical_url
+from videomind.video.transcription import ASR_VERSION
 from videomind.workflow.media import sidecar
 from videomind.workflow.queue import TaskPublisher
 
@@ -26,14 +27,14 @@ class TaskSubmission:
     message: str
 
 
-def submit_task(conversation_id, source, *, display_name=None):
+def submit_task(conversation_id, source, *, display_name=None, attachment=None):
     with span("video.submit", conversation_id=conversation_id) as meta:
-        result = _submit(conversation_id, source, display_name)
+        result = _submit(conversation_id, source, display_name, attachment)
         meta.update(task_id=result.task_id,video_id=result.video_id,reused=result.reused)
         return result
 
 
-def _submit(conversation_id, source, display_name):
+def _submit(conversation_id, source, display_name, attachment):
     if source.lower().startswith(("http://", "https://")):
         source = canonical_url(source)
         kind, title = "ONLINE", urlsplit(source).hostname
@@ -47,8 +48,10 @@ def _submit(conversation_id, source, display_name):
         track = sidecar(path)
         if track and track != path:
             identity.append((track.name, track.stat().st_size, track.stat().st_mtime_ns))
-    fingerprint = sha256(f"stage4-cue:{asr_model()}:{identity}".encode()).hexdigest()
-    video_id, task_id, reused = TaskRepository().register(conversation_id, source, kind, title, fingerprint)
+    fingerprint = sha256(f"stage4-cue:{ASR_VERSION}:{asr_model()}:{identity}".encode()).hexdigest()
+    video_id, task_id, reused = TaskRepository().register(
+        conversation_id, source, kind, title, fingerprint, attachment=attachment
+    )
     key = cache.digest(source) if kind == "ONLINE" else cache.local_key(path)
     cache.record(key, "任务", reused, video_id=video_id)
     if reused:

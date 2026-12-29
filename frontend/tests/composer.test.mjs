@@ -16,10 +16,17 @@ test('英文句末标点和抖音链接', () => {
     assert.equal(submission('Summarize ' + url + '.').source, url)
   }
 })
-test('纯链接和纯附件默认概括，文件可带问题', () => {
-  assert.match(submission(link).question, /概括/)
-  assert.match(submission('', file).question, /概括/)
+test('只发链接或文件时不生成默认问题', () => {
+  for (const url of [link, 'https://youtu.be/oBt53YbR9Kk', 'https://example.com/video.mp4']) {
+    assert.deepEqual(submission(url), { source: url, question: '' })
+  }
+  assert.deepEqual(submission(link + '。'), { source: link, question: '' })
+  assert.deepEqual(submission('', file), { source: file, question: '' })
+  assert.deepEqual(submission('  ', file), { source: file, question: '' })
+})
+test('文件可带问题，明确要求概括时仍提交问题', () => {
   assert.deepEqual(submission('讲了什么？', file), { source: file, question: '讲了什么？' })
+  assert.deepEqual(submission('请概括这个视频', file), { source: file, question: '请概括这个视频' })
 })
 test('普通提问和非视频参考资料保持原文', () => {
   for (const question of ['？', '继续', '对照 https://example.com 看看']) {

@@ -54,10 +54,12 @@ class Retriever:
         self.noise = {i for i, text in enumerate(self.normalized) if HESITATION.fullmatch(text)}
         self.english = mostly_english(cues)
         self.postings = defaultdict(list)
+        self.han_df = Counter()
         self.joins = defaultdict(list)
         self.vocab = []
         self.counts = []
         for i, text in enumerate(self.normalized):
+            self.han_df.update(set(re.findall("[一-鿿]", text)))
             if i and self.parents[i] == self.parents[i - 1]:
                 boundary = self.normalized[i - 1][-1:] + text[:1]
                 if re.fullmatch(r"[\u4e00-\u9fff]{2}", boundary):

@@ -12,12 +12,8 @@ export function submission(text: string, file?: File) {
   if (videos.length + Number(!!file) > 1) throw new Error('请每次发送一个视频，发送后可继续添加。')
   const link = videos[0] || (links.length === 1 && text === links[0] ? text : undefined)
   if (!link && !file) return { source: undefined, question: text }
-  const rest = link ? text.replace(link, '').trim() : text
-  const question =
-    !rest || /^[\s，。！？,.!?：:]+$/.test(rest)
-      ? '请概括这个视频的主要内容。'
-      : link
-        ? text.replace(link, '当前视频').replace(/这个视频\s*当前视频/g, '这个视频')
-        : text
+  const rest = link ? text.replace(link, '').trim() : text.trim()
+  if (!rest || /^[\s，。！？,.!?：:]+$/.test(rest)) return { source: file || link, question: '' }
+  const question = link ? text.replace(link, '当前视频').replace(/这个视频\s*当前视频/g, '这个视频') : text
   return { source: file || link, question }
 }

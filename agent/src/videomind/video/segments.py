@@ -15,6 +15,7 @@ from uuid import uuid4
 from videomind.storage import cache
 from videomind.video.media import Cue, stamp
 from videomind.video.transcription import (
+    ASR_VERSION,
     STEP,
     AudioRejected,
     BlockError,
@@ -50,7 +51,7 @@ class Segments:
         self.model_name = model_name
         self.remote = track is not None
         self.detect_speech = False
-        identity = json.dumps(["fun-asr-http-v2", duration, STEP, model_name, track])
+        identity = json.dumps(["fun-asr-http-v2", ASR_VERSION, duration, STEP, model_name, track])
         root = folder / ("segments-" + sha256(identity.encode()).hexdigest()[:24])
         root.mkdir(parents=True, exist_ok=True)
         # 手动刷新开启新一代分段，未完成的区间不能混入旧结果。

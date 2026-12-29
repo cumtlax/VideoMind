@@ -20,6 +20,8 @@ from videomind.video.vad import no_speech
 
 STEP = 90
 REQUEST_SECONDS = 30
+ASR_VERSION = "v2"  # 转写切句策略同时参与任务、分段和整轨缓存版本。
+TAIL_TOLERANCE_MS = 150
 PATH = "/api/v1/services/aigc/multimodal-generation/generation"
 
 
@@ -29,39 +31,72 @@ def timed_phrases(row, start, end, text):
     fallback = [(start, end, text)]
     if not isinstance(words, list) or not words:
         return fallback
-    groups = []
-    phrase = ""
-    first = last = start
-    for word in words:
+    # 只按服务端实际词边界切原文。保留英文空格，不能用字符比例推算时间。
+    offsets = [i for i, ch in enumerate(text) if not ch.isspace()]
+    compact = "".join(text.split())
+    aligned = []
+    cursor = 0
+    last = start
+    for i, word in enumerate(words):
         if not isinstance(word, dict):
             return fallback
         a, b = word.get("begin_time"), word.get("end_time")
-        if (
-            type(a) is not int
-            or type(b) is not int
-            or not start <= a / 1000 < b / 1000 <= end
+        if type(a) is not int or type(b) is not int:
+            return fallback
+        # 30 秒 MP3 实测末词可到 30096 ms。只裁剪与音轨末端相交的最后一个词。
+        if b / 1000 > end and (
+            i != len(words) - 1
+            or b > round(end * 1000) + TAIL_TOLERANCE_MS
+            or b > row.get("end_time", round(end * 1000))
         ):
             return fallback
-        a, b = a / 1000, b / 1000
-        if a < last or not isinstance(word.get("text"), str):
+        a, b = a / 1000, min(b / 1000, end)
+        if not last <= a < b or not isinstance(word.get("text"), str):
             return fallback
-        if phrase and (
-            a - last >= 1 or phrase.rstrip().endswith(("。", "！", "？", ".", "!", "?"))
-        ):
-            groups.append((first, last, phrase.strip()))
-            phrase = ""
-        if not phrase:
-            first = a
         punctuation = word.get("punctuation") or ""
         if not isinstance(punctuation, str):
             return fallback
-        phrase += word["text"] + punctuation
+        token = "".join((word["text"] + punctuation).split())
+        if not token or not compact.startswith(token, cursor):
+            return fallback
+        aligned.append((a, b, offsets[cursor]))
+        cursor += len(token)
         last = b
-    groups.append((first, last, phrase.strip()))
-    joined = "".join(t for _, _, t in groups)
-    if len(groups) < 2 or "".join(joined.split()) != "".join(text.split()):
+    if cursor != len(compact):
         return fallback
-    return groups
+
+    return _split_aligned(aligned, text) or fallback
+
+
+def _split_aligned(aligned, text):
+    groups = []
+    first = 0
+    commas = []
+    for i, (_, b, pos) in enumerate(aligned):
+        stop = aligned[i + 1][2] if i + 1 < len(aligned) else len(text)
+        word = text[pos:stop].rstrip()
+        if i + 1 < len(aligned):
+            pause = aligned[i + 1][0] - b
+            boundary = word.endswith(("。", "！", "？", "!", "?", "；", ";"))
+            if word.endswith(".") and text[stop - 1].isspace():
+                boundary = not re.fullmatch(r"(?:[A-Za-z]|Mr|Mrs|Dr|Ms|e\.g|i\.e)\.", word, re.IGNORECASE)
+            if word.endswith(("，", ",")):
+                commas.append(i)
+            if not boundary and pause < 1:
+                continue
+        # 保住完整句的主语和谓语，仅对超长句在自然分句处拆开，避免零碎尾句。
+        while b - aligned[first][0] > 10:
+            cuts = [j for j in commas if 3 <= aligned[j][1] - aligned[first][0] <= 9
+                    and b - aligned[j + 1][0] >= 3]
+            if not cuts:
+                break
+            cut = min(cuts, key=lambda j: abs(aligned[j][1] - aligned[first][0] - 6))
+            groups.append((aligned[first][0], aligned[cut][1], text[aligned[first][2]:aligned[cut+1][2]].strip()))
+            first = cut + 1
+        groups.append((aligned[first][0], b, text[aligned[first][2]:stop].strip()))
+        first = i + 1
+        commas.clear()
+    return groups if len(groups) > 1 else []
 
 
 def parse_response(response, duration):

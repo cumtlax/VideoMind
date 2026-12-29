@@ -12,7 +12,61 @@ import httpx
 from videomind.config import asr_model
 from videomind.video.media import read_srt
 from videomind.video.segments import Segments
-from videomind.video.transcription import request_block, transcribe
+from videomind.video.transcription import (
+    parse_response,
+    request_block,
+    timed_phrases,
+    transcribe,
+)
+
+
+class SentenceTimingTests(unittest.TestCase):
+    def setUp(self):
+        self.row = {
+            "sentence_id": 0, "sentence_end": True, "begin_time": 200, "end_time": 30096,
+            "text": "开始。结束！",
+            "words": [
+                {"begin_time": 200, "end_time": 15800, "text": "开始", "punctuation": "。"},
+                {"begin_time": 15920, "end_time": 30096, "text": "结束", "punctuation": "！"},
+            ],
+        }
+
+    def test_real_mp3_tail_clips_only_last_word_for_json_and_sse(self):
+        data = {"output": {"sentence": self.row}}
+        for response in [httpx.Response(200, json=data), stream("data:" + json.dumps(data) + "\n\n")]:
+            self.assertEqual(parse_response(response, 30), [(0.2, 15.8, "开始。"), (15.92, 30, "结束！")])
+
+    def test_bad_word_alignment_keeps_original_interval_and_text(self):
+        first, last = self.row["words"]
+        for words in (
+            [], [first], [first, dict(last, text="错")], [first, dict(last, begin_time=15700)],
+            [first, dict(last, begin_time=30001)], [first, dict(last, end_time=30200)],
+            [first, dict(last, begin_time=None)], [dict(first, end_time=30002), last],
+        ):
+            row = dict(self.row, words=words, end_time=30200)
+            with self.subTest(words=words):
+                self.assertEqual(timed_phrases(row, 0.2, 30, row["text"]), [(0.2, 30, row["text"])])
+
+    def test_english_spaces_decimal_and_pause(self):
+        text = "Use version 3.5. Run it now"
+        words = [
+            {"text": t, "begin_time": start, "end_time": start + 100}
+            for t, start in zip(["Use", "version", "3.", "5.", "Run", "it", "now"],
+                                [0, 200, 400, 600, 800, 1000, 2200], strict=True)
+        ]
+        self.assertEqual(timed_phrases({"words": words}, 0, 3, text),
+                         [(0, .7, "Use version 3.5."), (.8, 1.1, "Run it"), (2.2, 2.3, "now")])
+
+    def test_short_sentence_stays_together_long_clause_uses_word_boundary(self):
+        text = "打开门，进入。"
+        words = [
+            {"text": "打开门，", "begin_time": 10, "end_time": 5000},
+            {"text": "进入。", "begin_time": 5100, "end_time": 8000},
+        ]
+        self.assertEqual(timed_phrases({"words": words}, 0, 8, text), [(0, 8, text)])
+        words[1]["end_time"] = 12000
+        self.assertEqual(timed_phrases({"words": words}, 0, 12, text),
+                         [(.01, 5, "打开门，"), (5.1, 12, "进入。")])
 
 
 def event(i, start, end, text, final=True):

@@ -9,7 +9,7 @@ from videomind.storage import cache
 from videomind.video.captions import track_rank
 from videomind.video.media import read_srt
 from videomind.video.segments import Segments, duration_of
-from videomind.video.transcription import transcribe
+from videomind.video.transcription import ASR_VERSION, transcribe
 
 
 def cache_dir(video):
@@ -41,7 +41,7 @@ def subtitles(video, explicit=None, model_name="fun-asr-realtime", refresh=False
         return read_srt(sidecar), sidecar
     folder = workspace or cache_dir(video)
     embedded = folder / "embedded.srt"
-    speech = folder / f"cloud-v1-{model_name}.srt"
+    speech = folder / f"cloud-{ASR_VERSION}-{model_name}.srt"
     if not refresh:
         for cached in (embedded, speech):
             if cached.is_file():

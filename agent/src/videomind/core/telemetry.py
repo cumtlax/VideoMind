@@ -101,6 +101,8 @@ def tool_progress(call_id, name, action, ctx):
             fields["reason"] = "总结未通过原文核验，未发布草稿。"
         elif action == "summary":
             fields["reason"] = f"生成总结时出错（{type(exc).__name__}）。"
+        elif name == "create_visualization":
+            fields["reason"] = "演示参数或依据未通过检查。"
         elif name == "get_frames":
             if isinstance(exc, Timeout):
                 fields["reason"] = "等待画面缓存超时，请稍后重试。"

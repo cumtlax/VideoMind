@@ -19,6 +19,17 @@ from videomind.workflow.index import IndexService
 
 
 class RankingTests(unittest.TestCase):
+    def test_rare_action_can_outweigh_repeated_subject_within_candidates(self):
+        corpus = ["工人给他拿了水壶。", "工人拿扳手把螺丝拧紧。", "工人给他准备好工具。"]
+        corpus.extend(f"其他话题{i}" for i in range(12))
+        rows = [(uuid4(), "ASR", i * 1000, (i + 1) * 1000, text) for i, text in enumerate(corpus)]
+        nearest = [(rows[1][0], .921, len(rows)), (rows[0][0], .902, len(rows))]
+        with patch("videomind.rag.hybrid._semantic", return_value=nearest):
+            result = search(rows, "工人给他什么东西拧紧", expand=False)
+        self.assertEqual(result.ranks["BM25"][0], rows[0][0])
+        self.assertEqual(result.hits[0], rows[1])
+        self.assertFalse(search(rows, "工拿他拧", hybrid=False).hits)
+
     def test_rrf_rewards_shared_hit(self):
         self.assertEqual(fuse([1, 2], [3, 2])[0], 2)
 

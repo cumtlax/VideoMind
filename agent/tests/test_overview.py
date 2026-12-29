@@ -13,7 +13,7 @@ from videomind.context.tokens import ContextBudget
 from videomind.core.agent import VideoAgent
 from videomind.core.claims import check_numbers, quantities
 from videomind.core.runtime import MeteredModel, Usage
-from videomind.generation.overview import batches, reviewed_summary
+from videomind.generation.overview import batches, present, reviewed_summary
 from videomind.storage import cache
 from videomind.storage.models import SessionVideo
 from videomind.video.media import Cue
@@ -28,6 +28,19 @@ def verdict(ok):
 
 
 class OverviewTests(unittest.TestCase):
+    def test_direct_source_beats_preamble_and_coarse_source_shows_interval(self):
+        cues = {
+            "S1": Cue("S1", 30, 31, "接下来。"),
+            "S2": Cue("S2", 42.2, 45, "添加索引。"),
+            "S3": Cue("S3", 90.16, 120, "测试响应时间。"),
+        }
+        result = present({"claims": [
+            {"answer": "添加索引。", "sources": [{"id": "S1"}, {"id": "S2"}]},
+            {"answer": "测试响应时间。", "sources": [{"id": "S3"}]},
+        ]}, cues)
+        self.assertIn("00:00:42 · 00:01:30.160–00:02:00", result.brief)
+        self.assertNotIn("00:00:30", result.markdown)
+
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())) / "cache"
         self.enterContext(patch.object(cache, "ROOT", self.root))
@@ -215,7 +228,7 @@ class OverviewTests(unittest.TestCase):
             self.assertIn("缓存。", agent.ask("概括"))
         self.assertEqual(
             {t.name for t in model.bind_tools.call_args.args[0]},
-            {"load_video", "get_frames", "create_output"},
+            {"load_video", "get_frames", "create_output", "create_visualization"},
         )
         self.assertEqual(len(agent.evidence), 1)
 

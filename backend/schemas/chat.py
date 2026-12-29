@@ -2,6 +2,7 @@ from typing import Annotated
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, StringConstraints
+from videomind.generation.visualization import Visualization
 
 
 class AskRequest(BaseModel):
@@ -26,4 +27,5 @@ class AskResponse(BaseModel):
     wait_status: str | None = None
     evidence: list
     files: list[str]
+    visualizations: list[Visualization]
     usage: UsageResponse

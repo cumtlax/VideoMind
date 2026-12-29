@@ -580,6 +580,21 @@ class ApiTests(unittest.TestCase):
                 self.assertEqual(online.json()["source_type"], "ONLINE")
                 self.assertEqual(online.json()["status"], "PENDING")
 
+                route = f"/api/conversations/{conversation}/messages"
+                history = self.client.get(route, headers=self.a).json()
+                self.assertEqual([m["upload"] for m in history], ["LOCAL", "LOCAL", "ONLINE"])
+                self.assertEqual([m["content"] for m in history], [
+                    "redis.mp4", "renamed.mp4", "https://www.bilibili.com/video/BV1xG4y1F7nC?p=1",
+                ])
+                self.assertEqual(history[0]["task_ids"], [record["task_id"]])
+                self.assertEqual(history[2]["trace_id"], online.headers["X-Trace-ID"])
+                self.assertEqual(history[2]["upload_status"], "PENDING")
+                self.assertTrue(all(m["role"] == "USER" and not m["tools"] for m in history))
+                self.assertNotIn(str(stored[0]), str(history))
+                self.assertEqual(self.client.get(route, headers=self.b).status_code, 404)
+                self.assertEqual(self.client.get(route + "?limit=1&offset=1", headers=self.a).json(), history[1:2])
+                self.assertEqual(ChatService(UUID(conversation)).history(), [])
+
                 listing = self.client.get("/api/videos", headers=self.a)
                 self.assertEqual(listing.status_code, 200)
                 listed_ids = {row["video_id"] for row in listing.json()}
@@ -605,6 +620,20 @@ class ApiTests(unittest.TestCase):
                 ).status_code,
                 200,
             )
+
+    def test_old_web_task_shows_source_without_path_or_memory(self):
+        from videomind.core.observability import trace
+
+        cid = UUID(self.create(self.a))
+        repo = TaskRepository()
+        url = "https://www.youtube.com/watch?v=oBt53YbR9Kk"
+        with trace():
+            repo.register(cid, "private/path/file.mp4", "LOCAL", "讲座", "old")
+            repo.register(cid, url, "ONLINE", "视频", "old")
+        history = self.client.get(f"/api/conversations/{cid}/messages", headers=self.a).json()
+        self.assertEqual([row["content"] for row in history], ["讲座", url])
+        self.assertNotIn("private/path", str(history))
+        self.assertEqual(ChatService(cid).history(), [])
 
     def test_link_reuse_and_cancellation_are_bound_to_the_requested_task(self):
         first, second = self.create(self.a), self.create(self.a)
@@ -870,6 +899,47 @@ class ApiTests(unittest.TestCase):
             )
         self.assertEqual(r.status_code, 409)
         self.assertFalse(MemoryStore(UUID(key)).turns())
+
+    def test_visualization_stream_history_and_owner(self):
+        import json
+        from unittest.mock import Mock
+
+        from langchain_core.messages import AIMessage
+        from videomind.storage.repositories import PartRepository, SegmentRepository
+
+        from backend.services.chat import message_data
+
+        key = self.create(self.a)
+        cid = UUID(key)
+        repo = TaskRepository()
+        vid, task, _ = repo.register(cid, "window.mp4", "LOCAL", "滑动窗口", "fixture")
+        part = PartRepository().create(task, vid, 0, 0, 9000, status="READY")
+        SegmentRepository().create(vid, "SUBTITLE", 0, 9000, "用滑动窗口找最短子数组。", part_id=part)
+        repo.update(task, status="READY", total_parts=1, completed_parts=1)
+        spec = {"kind": "sliding_window", "title": "滑动窗口", "values": [2, 3, 1, 2, 4, 3], "target": 7}
+        model = Mock()
+        model.bind_tools.return_value.invoke.side_effect = [
+            AIMessage(content="", tool_calls=[{"name": "get_video_content", "args": {}, "id": "a"}]),
+            AIMessage(content="", tool_calls=[{"name": "create_visualization", "id": "b",
+                                               "args": {"spec": spec, "source_ids": ["S0001"]}}]),
+        ]
+        model.invoke.return_value = AIMessage(content='{"supported":true}')
+        route = f"/api/conversations/{key}/messages"
+        with patch.object(ChatService, "_ensure_model", return_value=model):
+            response = self.client.post(route, headers={**self.a, "Accept": "text/event-stream"},
+                                        json={"content": "生成演示图，这样方便我理解算法的流程"})
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        self.assertTrue(any(e.get("tool") == "create_visualization" for e in events))
+        self.assertEqual(events[-1]["visualizations"], [dict(spec, steps=[])])
+        self.assertEqual(events[-1]["evidence"][0]["video_id"], str(vid))
+        question, reply = self.client.get(route, headers=self.a).json()
+        self.assertEqual(question["visualizations"], [])
+        self.assertEqual(reply["visualizations"], events[-1]["visualizations"])
+        self.assertEqual(self.client.get(route, headers=self.b).status_code, 404)
+        event = message_data({**reply, "reply_error": None, "artifacts": [
+            {"visualization": {"kind": "unknown"}}, {"visualization": spec},
+        ]})
+        self.assertEqual(event["visualizations"], reply["visualizations"])
 
     def test_chat_generates_and_restores_note(self):
         from unittest.mock import Mock

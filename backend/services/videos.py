@@ -1,4 +1,4 @@
-from pathlib import Path
+from pathlib import PureWindowsPath
 from typing import BinaryIO
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -24,9 +24,13 @@ def info(row, *, message=None) -> VideoInfo:
     return VideoInfo(**row, progress=percent(row["total_parts"], row["completed_parts"]), message=message)
 
 
-def submit_source(space: Workspace, conversation_id: UUID, source: str, *, display_name=None):
+def submit_source(space: Workspace, conversation_id: UUID, source: str, *, filename=None):
     try:
-        result: TaskSubmission = submit_task(conversation_id, source, display_name=display_name)
+        result: TaskSubmission = submit_task(
+            conversation_id, source,
+            display_name=PureWindowsPath(filename).stem.strip()[:120] if filename else None,
+            attachment=filename or (source if source.startswith("https://") else None),
+        )
     except DatabaseError:
         raise
     except (OSError, ValueError):
@@ -46,8 +50,9 @@ def upload_video(
             path = save_upload(file, filename, owner)
         except ValueError as exc:
             raise ServiceError(400, str(exc)) from None
-        title = Path(filename or "视频").stem.strip()[:120] or "视频"
-        return submit_source(space, conversation_id, str(path), display_name=title)
+        # 浏览器可能附带 Windows 风格路径，即使服务端运行在 Linux。
+        name = PureWindowsPath(filename or "视频").name
+        return submit_source(space, conversation_id, str(path), filename=name)
 
 
 def submit_url(space: Workspace, body: URLSource):

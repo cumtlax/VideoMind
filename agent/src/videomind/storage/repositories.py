@@ -218,7 +218,7 @@ class TaskRepository:
             ).rowcount:
                 raise ValueError("视频不在当前会话中")
 
-    def register(self, conversation_id, source, kind, title, fingerprint):
+    def register(self, conversation_id, source, kind, title, fingerprint, *, attachment=None):
         """锁定会话，原子登记来源、关联、投递标记和当前选择。"""
         with connection() as db, db.transaction():
             owner = db.execute(
@@ -251,6 +251,16 @@ class TaskRepository:
                     VALUES(%s,%s,%s,'PENDING','PREPARING',%s,%s)
                 """,
                     (task_id, video_id, conversation_id, fingerprint, trace_id()),
+                )
+            # 每次发送都保留自己的文件名和时间。单独的 USER 行不参与问答记忆。
+            if attachment and owner[0]:
+                mid = uuid4()
+                db.execute(
+                    """INSERT INTO messages(id,turn_id,conversation_id,video_id,task_id,role,content,
+                           artifacts,created_at,updated_at)
+                       VALUES(%s,%s,%s,%s,%s,'USER',%s,%s,clock_timestamp(),clock_timestamp())""",
+                    (mid, mid, conversation_id, video_id, task_id, attachment,
+                     Jsonb([{"upload": kind, "trace_id": trace_id()}])),
                 )
             db.execute(
                 "UPDATE conversations SET current_video_id=%s,updated_at=now() WHERE id=%s",

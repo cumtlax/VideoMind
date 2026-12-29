@@ -1,8 +1,9 @@
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, StringConstraints
+from videomind.generation.visualization import Visualization
 
 from .chat import UsageResponse
 
@@ -23,10 +24,13 @@ class Conversation(BaseModel):
 
 
 class Message(BaseModel):
+    upload: Literal["LOCAL", "ONLINE"] | None = None
+    upload_status: str | None = None
     trace_id: str | None = None
     usage: UsageResponse | None = None
     evidence: list
     files: list[str]
+    visualizations: list[Visualization]
     tools: list[dict]
     steps: list[dict]
     task_ids: list[UUID]

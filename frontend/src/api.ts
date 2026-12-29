@@ -1,3 +1,5 @@
+import type { Visualization } from './visualization'
+
 export type Evidence = { video_id: string; start_ms: number; end_ms: number; type: string }
 export type Tool = { tool: string; action?: string | null }
 export type Step = { item?:number; sampled_ms?:number[]; frames_left?:number; reason?:string; call_id?:string; at_ms?:number; duration_ms?:number; status?:string; count?:number; stage: string; tool?: string; action?: string | null; batch?: number; total?: number }
@@ -14,9 +16,13 @@ export type Video = {
   total_parts: number
 }
 export type User = { id: string; username: string }
+export type VideoSubmission = { video_id: string; task_id: string; status: string }
 export type Token = { access_token: string; token_type: string; expires_in: number }
 export type Conversation = { id: string; title: string | null; created_at: string; updated_at: string }
 export type StoredMessage = {
+  upload?: 'LOCAL' | 'ONLINE' | null
+  upload_status?: string | null
+  visualizations?: Visualization[]
   trace_id?: string | null
   usage?: Usage | null
   id: string
@@ -40,6 +46,7 @@ export type Usage = {
   duration_ms: number
 }
 export type AskResponse = {
+  visualizations?: Visualization[]
   turn_id: string
   answer: string
   status: string
@@ -110,7 +117,7 @@ export const api = {
   add(cid: string, source: File | string, traceId: string) {
     const headers = { "X-Trace-ID": traceId }
     if (typeof source === 'string')
-      return request<{ video_id: string }>('/api/videos/url', {
+      return request<VideoSubmission>('/api/videos/url', {
         method: 'POST',
         headers,
         body: JSON.stringify({ conversation_id: cid, url: source }),
@@ -118,7 +125,7 @@ export const api = {
     const form = new FormData()
     form.append('conversation_id', cid)
     form.append('file', source)
-    return request<{ video_id: string }>('/api/videos/upload', { method: 'POST', headers, body: form })
+    return request<VideoSubmission>('/api/videos/upload', { method: 'POST', headers, body: form })
   },
   logout() {
     return request('/api/media/session', { method: 'DELETE' })

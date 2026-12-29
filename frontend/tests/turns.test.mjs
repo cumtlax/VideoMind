@@ -20,6 +20,47 @@ const video = {
   total_parts: 4,
 }
 
+const sent = {
+  id: 'upload-1',
+  turn_id: 'upload-1',
+  role: 'USER',
+  status: 'COMPLETED',
+  content: 'https://www.bilibili.com/video/BV1xG4y1F7nC?p=1',
+  upload: 'ONLINE',
+  upload_status: 'PENDING',
+  task_ids: ['real'],
+  trace_id: 'send-1',
+  steps: [], tools: [], files: [],
+}
+
+test('只发链接或文件时保留用户气泡和独立的助手回执', () => {
+  const file = { ...sent, id: 'file', turn_id: 'file', trace_id: 'send-2',
+    content: '我的视频.mp4', upload: 'LOCAL', task_ids: ['other'], upload_status: 'READY' }
+  const rows = conversationRows([sent, file], [video])
+  assert.deepEqual(rows.map(r => r.role), ['USER', 'ASSISTANT', 'USER', 'ASSISTANT'])
+  assert.deepEqual(rows[0].attachment, { kind: 'ONLINE', name: sent.content })
+  assert.equal(rows[1].content, '视频正在解析，请稍后。')
+  assert.deepEqual(rows[2].attachment, { kind: 'LOCAL', name: '我的视频.mp4' })
+  assert.equal(rows[3].content, '视频已解析完成。')
+  const refreshed = conversationRows([sent], [{ ...video, status: 'READY' }])
+  assert.equal(refreshed[1].content, '视频已解析完成。')
+  assert.equal(refreshed[0].id, sent.id)
+})
+
+test('同次提交的附件跟随问题，待答和最终回复都不重复回执', () => {
+  const pending = { ...q, trace_id: sent.trace_id }
+  const [user, waiting] = conversationRows([sent, pending], [video])
+  assert.equal(user.content, q.content)
+  assert.equal(user.attachment.name, sent.content)
+  assert.equal(waiting.id, 'pending-q')
+  const reply = { id: 'reply', role: 'ASSISTANT', turn_id: 't', trace_id: sent.trace_id, content: '回答' }
+  const final = conversationRows([sent, { ...q, status: 'COMPLETED' }, reply], [video])
+  assert.equal(final.length, 2)
+  assert.equal(final[0].attachment.name, sent.content)
+  assert.equal(final[1].content, '回答')
+  assert.equal(conversationRows([sent, q], [video]).length, 4)
+})
+
 test('待答记录在助手一侧，跟随原任务而非当前选中的视频', () => {
   const [user, bot] = conversationRows(
     [q],

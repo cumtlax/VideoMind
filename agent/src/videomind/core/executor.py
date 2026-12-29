@@ -8,6 +8,7 @@ from filelock import Timeout
 from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from openai import OpenAIError
+from pydantic import ValidationError
 
 from videomind.context.session import VideoNotice
 from videomind.core.evidence import PrefetchedEvidence
@@ -270,6 +271,12 @@ class ToolExecutor:
                         ctx.summary_slots[target.id] = reason
                     ctx.summaries.append(f"{title}：{reason}")
                     continue
+                if name == "create_visualization":
+                    ctx.notice = "暂时无法生成可靠的演示，请说明要演示的步骤或示例数据。"
+                    if isinstance(exc, ValidationError):
+                        result = "演示参数无效，请按工具格式修改后重试：" + str(exc.errors()[0]["msg"])[:150]
+                        messages.append(ToolMessage(content=result, tool_call_id=call["id"], id=result_id))
+                        continue
                 result = "工具未完成，请核对参数和权限。" + (
                     str(exc)[:240] if type(exc) is ValueError else ""
                 )

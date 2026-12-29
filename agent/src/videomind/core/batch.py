@@ -177,7 +177,7 @@ class BatchRunner:
                 self._supplement,
                 self.evidence,
             )
-        return combine_items(
+        text = combine_items(
             self.model,
             self.parent.question,
             self.prefix,
@@ -186,3 +186,6 @@ class BatchRunner:
             self.results,
             self.evidence,
         )
+        for agent, _ in self.results:
+            self.parent.visualizations.extend(agent.context.visualizations)
+        return text

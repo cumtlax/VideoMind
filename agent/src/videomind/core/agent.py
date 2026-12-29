@@ -34,6 +34,7 @@ SYSTEM_PROMPT = """你是 VideoMind 视频分析助手。简洁回答，优先�
 明确的视频编号或标题优先，否则延续当前视频(*)和最近主题。比较不切换当前视频。选片不要用清单代替推荐，直接返回 {"recommend":"编号","topic":"标题中匹配需求的连续原文"}。
 
 工具
+需要绘制示意图、动态演示算法或流程时调用 create_visualization，普通问答、总结、查看原片画面无需生成演示。结合视频或“这个算法”等指代时，先检索主题依据再传 source_ids。未给示例可自拟小数组；其他过程用 flow。不要以抽帧代替绘图，不要输出脚本或用 Markdown 模拟动画。演示及其步骤视作同一任务。
 仅查询清单、进度、切换时用 load_video 的 list/status/switch，finish=true。还需分析时 finish=false。时长与越界用 duration，video_id 为编号或 all，seconds 检查时间点，compare_to 指定比较对象。已给数字的计算可直接推理。
 查事实用 search_video，指定时间段用 get_video_content（原片毫秒）。命中后结合邻近资料，有依据即回答。画面细节、屏幕文字用 get_frames（秒），优先指定的一帧。同屏多目标、转场或内容不完整可用 neighbors=true 取邻帧，时间范围只选范围内的帧。未指定时间先定位相关内容再取帧，口述只提到主题但缺具体细节时，核对同期画面后再答。抽样未找到不等于不存在。检索到的画面描述只用于定位，抽帧返回模型描述和 OCR，不声称亲眼看到原图。
 跨片推荐时须分别给出选择及理由，不要仅罗列摘要。全片概括首先调用 create_output(type="summary")，每个目标各调用一次。限制字数或仅正文时 compact=true，仅明确要求部分资料时 partial=true。不要用局部搜索代替全片。仅明确要求笔记才先取证再调用 type="note" 并提供 content，不编造文件路径。
@@ -153,11 +154,11 @@ class VideoAgent:
                 result = executor.execute(reply.tool_calls, turns)
                 if result is not None:
                     return result
-                if ctx.summaries:
+                if ctx.summaries or ctx.visualizations:
                     break
                 client = executor.after_calls(reply.tool_calls, turns, client)
             else:
-                if ctx.files or ctx.summaries:
+                if ctx.files or ctx.summaries or ctx.visualizations:
                     break
                 try:
                     previous = self._previous(memory, delivered)
@@ -223,7 +224,7 @@ class VideoAgent:
 
     def _finish(self, question, *, interrupted=False):
         ctx = self.context
-        if not ctx.files and not ctx.summaries:
+        if not ctx.files and not ctx.summaries and not ctx.visualizations:
             recovered = (
                 self._repair(question)
                 if ctx.subtask or len(ctx.touched) > 1 or interrupted

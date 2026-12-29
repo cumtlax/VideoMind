@@ -83,11 +83,23 @@ class Workspace:
             rows = cur.execute(
                 """SELECT m.id,m.turn_id,m.role,m.content,m.status,m.created_at,m.evidence,m.artifacts,
                           m.task_id, m.required_coverage->'tasks' AS targets,
-                          m.required_coverage->>'trace_id' AS trace_id
+                          m.required_coverage->>'trace_id' AS trace_id, t.status AS upload_status
                    FROM messages m JOIN conversations c ON c.id=m.conversation_id
-                   WHERE c.user_id=%s AND c.id=%s AND m.role IN ('USER','ASSISTANT')
-                   ORDER BY m.created_at DESC,m.id DESC LIMIT %s OFFSET %s""",
-                (self.owner, conversation_id, limit, offset),
+                   LEFT JOIN video_tasks t ON t.id=m.task_id AND t.conversation_id=c.id
+                   WHERE c.user_id=%(owner)s AND c.id=%(cid)s AND m.role IN ('USER','ASSISTANT')
+                   UNION ALL
+                   -- 旧版网页只登记任务。用原任务时间补显一次，避免回写历史和暴露本地路径。
+                   SELECT t.id,t.id,'USER',CASE WHEN v.source_type='ONLINE' THEN v.source ELSE v.title END,
+                          'COMPLETED',t.created_at,'[]'::jsonb,jsonb_build_array(jsonb_build_object('upload',v.source_type)),
+                          t.id,NULL,replace(t.trace_id::text,'-',''),t.status
+                   FROM video_tasks t JOIN conversations c ON c.id=t.conversation_id
+                   JOIN videos v ON v.id=t.video_id AND v.owner_id=c.user_id
+                   WHERE c.user_id=%(owner)s AND c.id=%(cid)s AND t.trace_id IS NOT NULL
+                     AND NOT EXISTS (SELECT FROM messages x WHERE x.conversation_id=c.id AND x.task_id=t.id
+                                     AND x.artifacts->0->>'upload' IS NOT NULL
+                                     AND x.artifacts->0->>'trace_id'=replace(t.trace_id::text,'-',''))
+                   ORDER BY created_at DESC,id DESC LIMIT %(limit)s OFFSET %(offset)s""",
+                {"owner": self.owner, "cid": conversation_id, "limit": limit, "offset": offset},
             ).fetchall()
         return rows[::-1]
 

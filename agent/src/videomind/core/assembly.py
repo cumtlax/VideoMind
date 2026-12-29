@@ -125,6 +125,11 @@ def synthesize(model, question, facts):
 
 
 def render_outputs(ctx, question):
+    extras = [f"已生成 {p}" for p in ctx.files]
+    for item in ctx.visualizations:
+        label = "Illustrative example" if english(question) else "动态示例"
+        title = " ".join(item["title"].split())
+        extras.append(f"{label} · {title}")
     if ctx.summary_slots:
         lines = []
         en = english(question)
@@ -137,9 +142,9 @@ def render_outputs(ctx, question):
             heading = f"{label} · {title[:36]}{'…' if len(title) > 36 else ''}"
             lines.append(f"## {heading}\n\n{body}" if "\n\n" in body else f"{heading}\n{body}")
         if lines:
-            return "\n\n".join([*lines, *(f"已生成 {p}" for p in ctx.files)])
+            return "\n\n".join([*lines, *extras])
     return (
-        "\n".join([*ctx.summaries, *(f"已生成 {p}" for p in ctx.files)])
+        "\n".join([*ctx.summaries, *extras])
         or ctx.notice
         or (
             "Unable to verify this item."
@@ -219,6 +224,8 @@ def combine_items(model, question, prefix, items, first, results, evidence):
         uncertain -= partial
         uncertain.update(review_items(model, prefix, items, answers, cache))
     for i, (agent, _) in enumerate(results, first):
+        if i in uncertain or i in revised or i in partial:
+            agent.context.visualizations.clear()
         if i not in uncertain:
             evidence.extend(dict(ref, item=i) for ref in agent.evidence)
     return integrate_answers(answers, first, len(items), english(question), uncertain)

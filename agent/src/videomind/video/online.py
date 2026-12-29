@@ -14,6 +14,7 @@ from videomind.video.captions import caption_tracks, choose_track, page_caption
 from videomind.video.media import extract, read_srt
 from videomind.video.prepare import subtitles
 from videomind.video.segments import Segments, duration_of
+from videomind.video.transcription import ASR_VERSION
 
 
 def canonical_url(url):
@@ -120,7 +121,7 @@ class OnlineVideo:
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", language):
             raise ValueError("字幕语言需要语言代码，如 zh、en 或 auto")
         caption = self.folder / f"captions-{language}.srt"
-        speech = self.folder / f"cloud-v1-{language}-{model}.srt"
+        speech = self.folder / f"cloud-{ASR_VERSION}-{language}-{model}.srt"
         if not self.refresh:
             cached = [p for p in (caption, speech) if p.is_file()]
             for path in sorted(cached, key=lambda p: p.stat().st_mtime_ns, reverse=True):

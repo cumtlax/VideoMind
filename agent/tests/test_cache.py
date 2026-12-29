@@ -39,6 +39,17 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(online.frames([1]), {1: self.jpg})
         self.assertEqual(cache.usage()[self.key]["counts"]["ASR 分段"], [1, 0])
 
+    def test_sentence_cache_does_not_reuse_coarse_transcripts(self):
+        folder = cache_dir(self.video)
+        with patch("videomind.video.segments.ASR_VERSION", "older"):
+            old = Segments(self.video, folder, 90, "fun-asr-realtime")
+            (old.folder / "0.json").write_text('{"range":[0,90],"cues":[]}')
+        current = Segments(self.video, folder, 90, "fun-asr-realtime")
+        self.assertIsNone(current.cached(0))
+        self.assertEqual(old.cached(0), ())
+        for version in ("v1", "v2"):
+            self.assertTrue(cache.managed("videos", f"cloud-{version}-fun-asr-realtime.srt"))
+
     def test_ttl_protects_recent_active_models_unknown_and_temp(self):
         cache.layout()
         model = cache.ROOT / "models" / "model.bin"

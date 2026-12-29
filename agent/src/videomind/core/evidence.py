@@ -16,7 +16,7 @@ from videomind.core.runtime import MeteredModel, invoke_at, supports_fast
 from videomind.core.telemetry import report
 from videomind.storage.database import DatabaseError
 from videomind.utils import english, parse
-from videomind.video.media import stamp
+from videomind.video.media import replay_mark, stamp
 
 
 def clean_answer(text):
@@ -382,8 +382,9 @@ def check_answer(model, question, data, ctx, previous="", *, complete=False):
     if data.get("show_times") is True and "location" not in data:
 
         def marks(refs):
-            times = sorted({r["start_ms"] // 1000 for r in refs})
-            return " (" + ", ".join(stamp(t).split(".")[0] for t in times) + ")"
+            times = sorted({(r["start_ms"], r["end_ms"]) for r in refs})
+            labels = dict.fromkeys(replay_mark(a / 1000, b / 1000) for a, b in times)
+            return " (" + ", ".join(labels) + ")"
 
         if not analysis and len(checks) > 1 and ctx.subtask:
             answer = "\n".join(c["answer"] + marks(c["sources"]) for c in checks)

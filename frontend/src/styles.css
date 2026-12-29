@@ -435,6 +435,26 @@ pre {
   background: #e7f4ee;
   border-radius: 16px 4px 16px 16px;
 }
+.sent-video {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 0;
+  color: var(--ink);
+  justify-content: flex-start;
+}
+.sent-video svg {
+  align-self: flex-start;
+  margin-top: 0.32em;
+}
+a.sent-video {
+  color: var(--main);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.sent-video + div {
+  margin-top: 6px;
+}
 details {
   margin-top: 10px;
 }

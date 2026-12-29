@@ -11,6 +11,13 @@ def stamp(seconds):
     return f"{ms//3600000:02}:{ms//60000%60:02}:{ms//1000%60:02}.{ms%1000:03}"
 
 
+def replay_mark(start, end):
+    """短句从句首回看；长段只给出证据覆盖区间，不推测句内位置。"""
+    if end - start <= 5:
+        return stamp(start).split(".")[0]
+    return stamp(start).removesuffix(".000") + "–" + stamp(end).removesuffix(".000")
+
+
 def seconds(value):
     h, m, s = value.replace(",", ".").split(":")
     return int(h)*3600 + int(m)*60 + float(s)

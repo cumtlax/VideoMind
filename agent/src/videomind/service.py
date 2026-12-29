@@ -56,6 +56,7 @@ def generate_answer(agent: VideoAgent, question: str, history: History):
     artifacts = [
         *agent.tool_log,
         *({"file": str(p)} for p in ctx.files),
+        *({"visualization": spec} for spec in ctx.visualizations),
         {"steps": ctx.steps, "trace_id": trace_id()},
         {"usage": asdict(agent.model.usage)},
     ]

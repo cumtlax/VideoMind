@@ -39,6 +39,7 @@ const labels: Record<string, string> = {
   duration: '正在核对视频时长',
   load_video: '正在查询或切换视频',
   create_output: '正在生成内容',
+  create_visualization: '正在生成动态演示',
 }
 function label(s: Step) {
   const name = s.action || s.tool || s.stage

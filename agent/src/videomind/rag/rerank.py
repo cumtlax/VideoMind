@@ -20,6 +20,13 @@ def rerank(index, candidates, lexical, dense, keys, query, *, lexical_weight=1.0
     bm_max = max(lexical.values(), default=1)
     positions = {i: rank for rank, i in enumerate(candidates)}
     peak = max(dense.values(), default=0)
+    # 口语中的助词或倒装会打断双字词。只在已召回的候选内补充稀有单字信号，
+    # 不用单字扩大召回或绕过语义阈值。
+    han = sorted({ch for ch in query if ch in index.han_df})
+    char_weights = {
+        ch: math.log((len(index.cues) + 1) / (index.han_df[ch] + 0.5)) ** 2 for ch in han
+    } if len(han) >= 4 and not index.english else {}
+    char_total = sum(char_weights.values()) or 1
 
     def score(i):
         text = index.normalized[i]
@@ -28,9 +35,11 @@ def rerank(index, candidates, lexical, dense, keys, query, *, lexical_weight=1.0
         coverage = sum(w for k, w in weights.items() if k in direct) / total
         support = sum(w for k, w in weights.items() if k in nearby) / total
         semantic = max(0, 1 - (peak - dense[i]) / 0.06) if i in dense else 0
-        return (0.32 / (1 + positions[i] / 5) + 0.26 * semantic
+        chars = sum(w for ch, w in char_weights.items() if ch in text) / char_total
+        base = (0.32 / (1 + positions[i] / 5) + 0.26 * semantic
                 + lexical_weight * (0.20 * lexical.get(i, 0) / bm_max + 0.16 * coverage
                 + 0.06 * support) + 0.15 * (query in text))
+        return 0.65 * base + 0.35 * chars if char_weights else base
     ranked = sorted(candidates, key=score, reverse=True)
     # 完全相同的字幕优先只留一处，但不丢失只剩重复行的结果。
     selected, duplicates, texts = [], [], set()

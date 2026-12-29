@@ -8,6 +8,7 @@ import {
   X,
   Expand,
   Film,
+  Link2,
   RotateCw,
 } from 'lucide-vue-next'
 import { api, type StoredMessage, type Video, type Step, type Usage } from './api'
@@ -15,6 +16,7 @@ import { ask, listen } from './events'
 import { submission } from './composer'
 import Activity from './Activity.vue'
 import MarkdownText from './MarkdownText.vue'
+import VisualizationPlayer from './VisualizationPlayer.vue'
 import { conversationRows, progressText } from './turns'
 import VideoProgress from './VideoProgress.vue'
 
@@ -180,16 +182,17 @@ async function send() {
   draft.value = ''
   attachment.value = undefined
   liveUsage.value = null
-  steps.value = [{ stage: file ? 'uploading' : source ? 'submitting' : 'sending' }]
-  asking.value = file ? file.name + '\n' + question : text
+  steps.value = question ? [{ stage: file ? 'uploading' : source ? 'submitting' : 'sending' }] : []
+  asking.value = file ? [file.name, question].filter(Boolean).join('\n') : text
   bottom()
   let submitted = false
   try {
     if (source) {
       const record = await api.add(cid, source, traceId)
-      submittedId.value = record.video_id
       submitted = true
       if (stopped()) return
+      if (!question) return
+      submittedId.value = record.video_id
       void refreshVideos().catch(fail)
       steps.value.push({ stage: 'sending' })
     }
@@ -203,14 +206,17 @@ async function send() {
     })
     liveUsage.value = reply.usage
   } catch (e) {
-    if (!prompt && !draft.value) draft.value = submitted ? question : text
+    if (!draft.value) draft.value = submitted ? question : text
     if (!submitted) attachment.value = file
     fail(e)
   } finally {
     if (!stopped()) {
+      // 保留发送中的气泡，直到历史记录接替它，避免上传成功后短暂消失。
+      const loaded = history()
+      void refreshVideos().catch(fail)
+      await loaded.catch(fail)
       asking.value = ''
       submittedId.value = ''
-      await Promise.all([history(), refreshVideos()]).catch(fail)
       bottom()
     }
   }
@@ -271,7 +277,7 @@ onBeforeUnmount(() => controller.abort())
           <h2>{{ active ? '想了解视频的哪一部分？' : '今天想分析什么视频？' }}</h2>
           <p>
             {{
-              active ? '输入问题，或选择下方的操作开始。' : '把视频拖到输入框，或把链接和问题一起发给我。'
+              active ? '在下方输入你的问题。' : '把视频拖到输入框，或者直接粘贴视频链接。'
             }}
           </p>
         </div>
@@ -287,7 +293,22 @@ onBeforeUnmount(() => controller.abort())
             :source="m.content"
             :summary="m.tools?.some((t) => t.action === 'summary')"
           />
+          <div v-else-if="m.attachment" class="bubble">
+            <a v-if="m.attachment.kind === 'ONLINE' && /^https?:\/\//i.test(m.attachment.name)"
+              class="sent-video" :href="m.attachment.name" target="_blank" rel="noopener noreferrer">
+              <Link2 aria-hidden="true" /><span>{{ m.attachment.name }}</span>
+            </a>
+            <span v-else class="sent-video"><Film aria-hidden="true" /><span>{{ m.attachment.name }}</span></span>
+            <div v-if="m.content">{{ m.content }}</div>
+          </div>
           <div v-else class="bubble">{{ m.content }}</div>
+          <template v-if="m.role === 'ASSISTANT' && m.status === 'COMPLETED'">
+            <VisualizationPlayer
+              v-for="(spec, i) in m.visualizations"
+              :key="i"
+              :spec="spec"
+            />
+          </template>
           <Activity
             v-if="m.role === 'ASSISTANT' && (m.steps?.length || m.tools?.length || m.usage)"
             :key="m.status"
@@ -311,7 +332,8 @@ onBeforeUnmount(() => controller.abort())
             <div class="bubble" v-if="submittedId">
               {{ submittedVideo ? progressText(submittedVideo) : '已提交视频，正在获取解析进度。' }}
             </div>
-            <Activity live :steps="steps" :usage="liveUsage" />
+            <Activity v-if="steps.length" live :steps="steps" :usage="liveUsage" />
+            <div v-else class="bubble" role="status">正在提交视频…</div>
           </article>
         </template>
       </div>
@@ -348,7 +370,7 @@ onBeforeUnmount(() => controller.abort())
           rows="2"
           aria-label="输入问题"
           maxlength="12000"
-          :placeholder="attachment ? '输入问题，留空将概括视频' : '输入问题、粘贴链接或拖入视频'"
+          :placeholder="attachment ? '可以附上问题，留空仅解析视频' : '输入问题、粘贴链接或拖入视频'"
           @keydown="key"
         ></textarea>
         <footer>

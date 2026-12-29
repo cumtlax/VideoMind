@@ -182,6 +182,7 @@ class ToolContext:
     visible: set | None = None
     refs: dict = field(default_factory=dict)
     files: list = field(default_factory=list)
+    visualizations: list[dict] = field(default_factory=list)
     steps: list = field(default_factory=list)
     summaries: list = field(default_factory=list)
     summary_slots: dict = field(default_factory=dict)
@@ -294,6 +295,9 @@ class ToolContext:
                 if name == "load_video":
                     if args["action"] == "switch":
                         current = str(self.select(target).id)
+                elif name == "create_visualization":
+                    if target or args.get("source_ids") or self.pinned is not None:
+                        self.need(self.select(target), "any")
                 elif name == "create_output":
                     self.prepare_output(self.select(target), args["type"], args["partial"])
                 elif name == "get_frames":

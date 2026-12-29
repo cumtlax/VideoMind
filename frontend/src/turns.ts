@@ -47,16 +47,52 @@ function pendingText(m: StoredMessage, videos: Video[]) {
   return '正在等待视频资料，准备好后我会自动回答。'
 }
 
-// 待答任务暂存在问题行。视图始终把进度放到助手一侧，真实回复到达后替换占位。
-export function conversationRows(messages: StoredMessage[], videos: Video[]): StoredMessage[] {
+function receipt(m: StoredMessage, videos: Video[]) {
+  const status = videos.find(v => v.task_id === m.task_ids?.[0])?.status ?? m.upload_status
+  if (status === 'READY') return '视频已解析完成。'
+  if (status === 'FAILED') return '视频解析失败，请检查视频来源后重新提交。'
+  if (status === 'CANCELLED') return '视频解析已取消。'
+  return '视频正在解析，请稍后。'
+}
+
+export type ChatRow = StoredMessage & { attachment?: { kind: 'LOCAL' | 'ONLINE'; name: string } }
+
+// 同一次发送的附件和问答共用追踪编号。仅在当前会话的显示层合并，不拿链接参与问答。
+export function conversationRows(messages: StoredMessage[], videos: Video[]): ChatRow[] {
   const answers = new Map(
     messages.filter((m) => m.role === 'ASSISTANT' && m.turn_id).map((m) => [m.turn_id, m]),
   )
   const questions = new Set(messages.filter((m) => m.role === 'USER').map((m) => m.turn_id))
-  return messages.flatMap((m): StoredMessage[] => {
+  const attachments = new Map<string, StoredMessage>()
+  const paired = new Set<string>()
+  const byTrace = new Map<string, StoredMessage>()
+  for (const m of messages) {
+    if (m.role !== 'USER') continue
+    if (m.upload) {
+      if (m.trace_id) byTrace.set(m.trace_id, m)
+      continue
+    }
+    const trace = m.trace_id || (m.turn_id && answers.get(m.turn_id)?.trace_id)
+    const upload = trace && byTrace.get(trace)
+    if (upload) {
+      attachments.set(m.id, upload)
+      paired.add(upload.id)
+      byTrace.delete(trace)
+    }
+  }
+  return messages.flatMap((m): ChatRow[] => {
+    if (m.role === 'USER' && m.upload) {
+      if (paired.has(m.id)) return []
+      return [
+        { ...m, attachment: { kind: m.upload, name: m.content }, content: '' },
+        { ...m, id: 'receipt-' + m.id, role: 'ASSISTANT', content: receipt(m, videos), upload: null },
+      ]
+    }
     if (!m.turn_id) return [m]
     if (m.role === 'ASSISTANT') return questions.has(m.turn_id) ? [] : [m]
-    const question = { ...m, steps: [], tools: [] }
+    const question: ChatRow = { ...m, steps: [], tools: [] }
+    const upload = attachments.get(m.id)
+    if (upload?.upload) question.attachment = { kind: upload.upload, name: upload.content }
     const reply = answers.get(m.turn_id)
     if (reply) return [question, reply]
     if (!['WAITING_FOR_VIDEO', 'READY_TO_RUN', 'RUNNING', 'FAILED'].includes(m.status)) return [question]

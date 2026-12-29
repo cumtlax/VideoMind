@@ -38,5 +38,5 @@ class CliTests(unittest.TestCase):
         tools = build_tools(ToolContext(uuid4()))
         self.assertEqual(
             [t.name for t in tools],
-            ["load_video", "search_video", "get_video_content", "get_frames", "create_output"],
+            ["load_video", "search_video", "get_video_content", "get_frames", "create_output", "create_visualization"],
         )

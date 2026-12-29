@@ -18,6 +18,7 @@ from videomind.context.session import (
 )
 from videomind.core.runtime import MeteredModel
 from videomind.generation.overview import reviewed_summary, write_note
+from videomind.generation.visualization import Visualization, prepare_visualization
 from videomind.storage.repositories import (
     SegmentRepository,
     TaskRepository,
@@ -234,4 +235,14 @@ def build_tools(ctx: ToolContext):
             raise ValueError("总结期间视频任务已变更，请重试")
         return ctx.record_summary(row, summary, records, compact=compact)
 
-    return [load_video, search_video, get_video_content, get_frames, create_output]
+    @tool
+    def create_visualization(
+        spec: Visualization, video_id: str = "", source_ids: list[str] | None = None
+    ) -> str:
+        """生成聊天内可播放的示意动画。spec 给出 kind、title，以及以下对应输入。
+        sliding_window 求和至少为 target 的最短正整数子数组，binary_search 查升序数组，均传 values 和 target。
+        bubble_sort 升序冒泡只传 values。数组最多10个小整数。其他流程用 flow，传 steps 数组，每步含 label 和 detail。
+        结合视频时先取证，提供 video_id 和本轮来源 source_ids，如 ["S0001"]。独立示例省略二者。不要输出代码。"""
+        return prepare_visualization(ctx, spec, video_id, source_ids or [])
+
+    return [load_video, search_video, get_video_content, get_frames, create_output, create_visualization]
