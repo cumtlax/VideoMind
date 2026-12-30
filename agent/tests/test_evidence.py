@@ -61,6 +61,182 @@ class EvidenceTests(unittest.TestCase):
         self.records = self.enterContext(patch("videomind.context.session.SegmentRepository.evidence"))
         self.records.return_value = [(uuid4(), "SUBTITLE", 0, 8000, "最多20个连接，不允许重试。")]
 
+    def followup(self, question, *replies, prior="怎么设置？", answer="还没能确认。"):
+        memory = Mock(previous_question=prior, visible=set())
+        memory.build.return_value = ([
+            HumanMessage(content=prior, id="vm-q-0"),
+            AIMessage(content=answer, id="vm-a-0"),
+        ], "")
+        self.model.invoke.side_effect = [
+            r if isinstance(r, AIMessage) else AIMessage(content=json.dumps(r, ensure_ascii=False))
+            for r in replies
+        ]
+        self.agent = VideoAgent(MeteredModel(self.model, Usage()), self.ctx)
+        return self.agent.ask(question, memory=memory)
+
+    def test_feedback_is_about_assistant_even_if_model_requests_frames(self):
+        attempted = AIMessage(content="", tool_calls=[{
+            "name": "get_frames", "id": "f1", "args": {"timestamps": [3]},
+        }])
+        result = self.followup(
+            "你漏答了什么？", {"mode": "feedback", "query": "连接池怎么设置？"}, attempted,
+            AIMessage(content="上轮没有解释设置步骤。"),
+            {"addresses_feedback": True, "attributes_to_video": False},
+        )
+        self.assertEqual(result, "上轮没有解释设置步骤。")
+        self.assertFalse(self.agent.tool_log)
+        self.calls.assert_not_called()
+        self.records.assert_not_called()
+        review_data = json.loads(self.model.invoke.call_args.args[0][-1].content)
+        self.assertEqual(review_data["previous_reply"], "还没能确认。")
+        self.assertEqual(review_data["previous_question"], "怎么设置？")
+
+    def test_response_to_question_mark_can_clarify_without_video(self):
+        self.assertEqual(self.followup("？", {"mode": "feedback"}, {"chat": "要解释哪一步？"},
+                                       {"addresses_feedback": True, "attributes_to_video": False}), "要解释哪一步？")
+        payload = json.loads(self.model.invoke.call_args.args[0][-1].content)
+        self.assertEqual(payload["previous_reply"], "还没能确认。")
+        self.records.assert_not_called()
+
+    def test_feedback_keeps_the_earlier_named_subject_after_a_clarification(self):
+        memory = Mock(previous_question="？", visible=set())
+        memory.build.return_value = ([
+            HumanMessage(content="这个工具是什么？", id="vm-q-1"),
+            AIMessage(content="这是连接池。", id="vm-a-1"),
+            HumanMessage(content="？", id="vm-q-0"),
+            AIMessage(content="哪一步需要解释？", id="vm-a-0"),
+        ], "")
+        self.model.invoke.side_effect = [
+            AIMessage(content='{"mode":"feedback","query":"工具的用法"}'),
+            AIMessage(content="我换个说法，连接池用来复用连接。"),
+            AIMessage(content='{"addresses_feedback":true,"attributes_to_video":false}'),
+        ]
+        agent = VideoAgent(MeteredModel(self.model, Usage()), self.ctx)
+        text = agent.ask("你怎么不回答？", memory=memory)
+        sent = self.model.invoke.call_args_list[1].args[0]
+        self.assertIn("这是连接池。", [m.content for m in sent if m.id == "vm-a-1"])
+        self.assertIn("连接池", text)
+        self.assertFalse(agent.evidence)
+        self.records.assert_not_called()
+
+    def test_feedback_rejects_attributing_general_steps_to_video(self):
+        text = self.followup(
+            "为什么一直没讲？", {"mode": "feedback"},
+            AIMessage(content="视频中的原始步骤是先压测。"),
+            {"addresses_feedback": True, "attributes_to_video": True},
+            AIMessage(content="我的通用建议是先压测。"),
+            {"addresses_feedback": True, "attributes_to_video": False},
+        )
+        self.assertEqual(text, "我的通用建议是先压测。")
+        self.records.assert_not_called()
+
+    def test_fact_followup_does_not_inherit_previous_judgment(self):
+        self.calls.side_effect = [
+            AIMessage(content='{"opinion":"我不推荐。"}'),
+            reply("最多20个连接", "S0001"),
+        ]
+        with patch("videomind.context.session.search", return_value=Mock(
+                hits=self.records.return_value, status="ok", ranks={})):
+            text = self.followup("视频里设了几个连接？", {"mode": "fact", "query": "连接数"},
+                                 verdict("supported"), prior="你赞成吗？", answer="我不推荐。")
+        self.assertEqual(text, "最多20个连接")
+        self.records.assert_called_once()
+
+    def test_advice_review_does_not_accept_invented_video_fact(self):
+        data = {"claims": [{"answer": "上限是99个连接", "sources": [{"id": "S0001"}]}],
+                "advice": "建议先从5个开始。"}
+        with patch("videomind.context.session.search", return_value=Mock(
+                hits=self.records.return_value, status="ok", ranks={})):
+            text = self.followup("给我建议", {"mode": "advice", "query": "连接数"}, data, data, data)
+        self.assertNotIn("99", text)
+        self.assertFalse(self.agent.evidence)
+        self.records.assert_called_once()
+
+    def test_general_advice_after_failed_citations_cannot_reuse_unverified_details(self):
+        invalid = {"claims": [{"answer": "允许999个连接", "sources": [{"id": "S0001"}]}],
+                   "advice": "直接照搬。"}
+        with patch("videomind.context.session.search", return_value=Mock(
+                hits=self.records.return_value, status="ok", ranks={})):
+            result = self.followup(
+                "我想自己配，给点建议", {"mode": "advice", "query": "连接池"},
+                invalid, invalid, {"advice": "通用建议：先测峰值并发。"}, {"facts": True, "analysis": True},
+            )
+        self.assertEqual(result, "通用建议：先测峰值并发。")
+        self.assertFalse(self.agent.evidence)
+        final_prompt = str(self.model.invoke.call_args_list[-2].args[0])
+        self.assertNotIn("999", final_prompt)
+        self.assertNotIn("最多20个连接", final_prompt)
+        self.assertEqual(json.loads(self.model.invoke.call_args.args[0][-1].content)["claims"], [])
+
+    def test_conditional_opinion_only_on_verified_recovery_without_video_claims(self):
+        invalid = {"claims": [], "opinion": "片中允许999次。"}
+        with patch("videomind.context.session.search", return_value=Mock(
+                hits=self.records.return_value, status="ok", ranks={})):
+            text = self.followup(
+                "这样对吗？", {"mode": "opinion", "query": "重试"}, invalid, invalid,
+                {"opinion": "如果你指的是无限重试，我不赞成，因为故障可能被放大。"},
+                {"facts": True, "analysis": True},
+            )
+        self.assertIn("条件性评价", text)
+        self.assertNotIn("999", text)
+        self.assertFalse(self.agent.evidence)
+        with self.assertRaises(ValueError):
+            check_answer(self.model, "这样对吗？", {"opinion": "无依据。"}, self.ctx, mode="opinion")
+        self.model.invoke.side_effect = [AIMessage(content='{"facts":false,"analysis":true}')]
+        with self.assertRaises(ValueError):
+            check_answer(self.model, "这样对吗？", {"opinion": "视频中如此。"}, self.ctx, mode="opinion", final=True)
+
+    def test_independent_explanation_needs_no_retrieval(self):
+        text = self.followup("复用连接是什么意思", {"mode": "knowledge"},
+                             {"knowledge": "重复使用已建立的连接。"}, {"facts": True, "analysis": True})
+        self.assertIn("重复使用", text)
+        self.records.assert_not_called()
+
+    def test_advice_has_separate_basis_and_practical_steps(self):
+        data = {"claims": [{"answer": "上限是20个连接。", "sources": [{"id": "S0001"}]}],
+                "advice": "建议先从5个连接开始压测。"}
+        with patch("videomind.context.session.search", return_value=Mock(
+                hits=self.records.return_value, status="ok", ranks={})):
+            text = self.followup(
+                "我也想试试，怎么配置？", {"mode": "advice", "query": "连接池"},
+                data, {"facts": True, "analysis": True},
+            )
+        self.assertIn("视频依据", text)
+        self.assertIn("建议先从5个连接", text)
+        self.assertEqual([a["tool"] for a in self.agent.tool_log], ["search_video"])
+        self.assertEqual(len(self.agent.evidence), 1)
+        self.assertNotIn("5个", str(json.loads(self.model.invoke.call_args.args[0][-1].content)["claims"]))
+
+    def test_opinion_requires_verdict_and_not_just_a_caption(self):
+        claims = [{"answer": "不允许重试。", "sources": [{"id": "S0001"}]}]
+        with patch("videomind.context.session.search", return_value=Mock(
+                hits=self.records.return_value, status="ok", ranks={})):
+            text = self.followup(
+                "这种设计合理吗？", {"mode": "opinion", "query": "重试"}, {"claims": claims},
+                {"claims": claims, "opinion": "视频中不允许重试。"},
+                {"facts": True, "analysis": False, "reason": "缺少直接判断"},
+                {"claims": [{"answer": "虚构999次", "sources": [{"id": "S0999"}]}],
+                 "opinion": "我赞成，能避免放大流量。"},
+                {"facts": True, "analysis": True},
+            )
+        self.assertEqual(text, "我赞成，能避免放大流量。")
+        payload = json.loads(self.model.invoke.call_args.args[0][-1].content)
+        self.assertEqual(payload["claims"][0]["answer"], "不允许重试。")
+        self.assertEqual(len(self.agent.evidence), 1)
+        self.records.assert_called_once()
+
+    def test_only_visual_questions_can_fall_back_to_a_frame(self):
+        from videomind.core.planner import TurnPlan
+        self.ctx.touched.add(self.rows[0].id)
+        with patch.object(self.agent, "_recover_frame", return_value="画面") as recover:
+            for mode in ("chat", "feedback", "standard", "opinion", "advice", "knowledge", "fact"):
+                self.agent.plan = TurnPlan(mode)
+                self.assertNotEqual(self.agent._finish("同一问题"), "画面")
+            recover.assert_not_called()
+            self.agent.plan = TurnPlan("visual")
+            self.assertEqual(self.agent._finish("同一问题"), "画面")
+            recover.assert_called_once()
+
     def test_chat_bypass_rejected_then_grounded(self):
         self.calls.side_effect = [
             AIMessage(content='{"chat":"999个连接"}'),

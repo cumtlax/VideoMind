@@ -135,6 +135,10 @@ class PendingTests(unittest.TestCase):
         self.start.usage_metadata = {"input_tokens":1000,"output_tokens":12,"total_tokens":1012}
         self.reply.response_metadata = {"token_usage":{"prompt_tokens":200,"completion_tokens":21}}
         self.chat.model.invoke.return_value.usage_metadata = {"input_tokens":50,"output_tokens":3,"total_tokens":53}
+        planned = AIMessage(content='{"mode":"standard"}',
+                            usage_metadata={"input_tokens": 40, "output_tokens": 4, "total_tokens": 44})
+        self.chat.model.invoke.side_effect = [planned, self.chat.model.invoke.return_value,
+                                              AIMessage(content='{"mode":"standard"}')]
         self.invoke.side_effect = [self.start,self.reply,self.end]
         with redirect_stderr(StringIO()) as log:
             answer = self.cli.ask("前十秒讲了什么")
@@ -142,10 +146,10 @@ class PendingTests(unittest.TestCase):
         self.assertNotIn("主模型调用",answer)
         self.assertNotIn("主模型调用", self.cli.command("/history"))
         first, second = [line for line in log.getvalue().splitlines() if "[本轮]" in line]
-        self.assertIn("主模型调用 3/",first)
-        self.assertIn("输入 1,250 · 输出 36 · 合计 1,286 tokens",first)
+        self.assertIn("主模型调用 4/",first)
+        self.assertIn("输入 1,290 · 输出 40 · 合计 1,330 tokens",first)
         self.assertIn("未收到 Token 用量",second)
-        self.assertNotIn("1,286",second)
+        self.assertNotIn("1,330",second)
 
     def test_review_receives_only_previous_question_in_scope(self):
         self.chat.store.save(self.video, "先前的疑问", "更早的旧回答", [])
@@ -172,7 +176,7 @@ class PendingTests(unittest.TestCase):
         self.invoke.side_effect=[self.start,TimeoutError("timeout")]
         with redirect_stderr(StringIO()) as log,self.assertRaises(TimeoutError):
             self.cli.ask("前十秒讲了什么")
-        self.assertIn("仅统计已返回用量的 1/2 次",log.getvalue())
+        self.assertIn("仅统计已返回用量的 1/3 次",log.getvalue())
         self.assertIn("合计 17 tokens",log.getvalue())
 
     def test_background_usage_delivered_once_after_restart(self):

@@ -104,8 +104,8 @@ def duration_answer(row, seconds=None, *, en=False):
     return f"《{row.title}》时长 {length}，{point} {relation}。"
 
 
-def with_neighbors(ranked, candidates):
-    """保留命中顺序，优先补齐问句后的回答和断句，最多返回 14 条。"""
+def with_neighbors(ranked, candidates, *, limit=14):
+    """保留命中顺序，在给定条数内优先补齐问句后的回答和断句。"""
     known = {item[0] for item in ranked}
     speech = [r for r in candidates if r[1] in ("ASR", "SUBTITLE")]
     positions = {r[0]: i for i, r in enumerate(speech)}
@@ -139,7 +139,7 @@ def with_neighbors(ranked, candidates):
                 if row[0] not in extra or priority < extra[row[0]][0]:
                     extra[row[0]] = (priority, row)
     extras = sorted(extra.values(), key=lambda pair: pair[0])
-    return [*ranked, *(row for _, row in extras[:max(0, 14 - len(ranked))])]
+    return [*ranked, *(row for _, row in extras[:max(0, limit - len(ranked))])]
 
 
 def balance_sources(hits, candidates, query):
@@ -208,6 +208,7 @@ class ToolContext:
     notice: str = ""
     touched: set = field(default_factory=set)
     expand_context: bool = False
+    discussion: bool = False
     timelines: dict = field(default_factory=dict)
     subtask: bool = False
     pinned: dict | None = None
@@ -542,6 +543,11 @@ class ToolContext:
                     hits = sorted(with_neighbors(hits, candidates), key=lambda r: r[2])
                     lines.append("仅命中附近片段，必要时补查指定区间，不要将最早命中当作起点。")
                 limit = len(hits)
+            elif self.discussion:
+                # 延伸请求只有一次预取，避免将标题和生成描述当作场景证据。
+                limit = 20
+                spoken = [r for r in hits if r[1] in {"ASR", "SUBTITLE", "OCR"}]
+                hits = with_neighbors(spoken, candidates, limit=limit)
             elif self.expand_context and hits:
                 # 候选已按会话、任务和请求区间过滤。原始排名优先，额外额度只补附近字幕。
                 hits = with_neighbors(hits[:limit], candidates)
@@ -559,7 +565,9 @@ class ToolContext:
             # 检索的生成描述只能作定位，真正的画面证据仍完整保留。
             self.seen[key] = Cue(key, start / 1000, end / 1000, content[:width])
             self.record(row, key, kind, start, end, sid)
-            if not locate or kind not in ("ASR", "SUBTITLE"):
+            if self.discussion:
+                lines.append(kind)
+            elif not locate or kind not in ("ASR", "SUBTITLE"):
                 lines.append(kind if compact else f"{kind} segment_id={sid}")
             lines.append(self.seen[key].render())
         if repeated:

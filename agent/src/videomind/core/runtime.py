@@ -158,9 +158,11 @@ class MeteredModel:
                 raise ModelDeadline("本轮模型时间预算已耗尽")
             u.calls += 1
             step = u.calls
-        # 只在已验证的直连服务上对简单分类和读工具子任务切换模式。
+        # 仅对已验证的直连服务切换模式，生成和独立核验分别计量。
         fast = (self.fast and self.schema > 0) or (
-            stage in {"plan", "consistency", "gaps", "fact_check", "repair_facts", "query_rewrite", "correct", "repair", "frame_retry"}
+            stage in {"plan", "intent", "conversation", "discuss", "chat_review", "analysis_review",
+                      "summary", "summary_review", "consistency", "gaps",
+                      "fact_check", "repair_facts", "query_rewrite", "correct", "repair", "frame_retry"}
             and supports_fast(model)
         )
         start = perf_counter()
@@ -175,8 +177,12 @@ class MeteredModel:
             tools_enabled=bool(self.schema),
         ) as event:
             options = {"extra_body": {"thinking": {"type": "disabled"}}} if fast else {}
+            if fast and stage in {"discuss", "intent"}:
+                options["response_format"] = {"type": "json_object"}
             if stage == "query_rewrite":
                 options.update(max_tokens=160, timeout=6, temperature=0)
+            if stage == "intent":
+                options.update(timeout=8, temperature=0)
             seconds = min(setting("MODEL_CALL_SECONDS", 30, 1), options.get("timeout", float("inf")))
             reply = _bounded_call(model, messages, options, min(start + seconds, u.deadline), event)
             with u.lock:
