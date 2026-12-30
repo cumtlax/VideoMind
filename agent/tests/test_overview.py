@@ -4,6 +4,7 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
@@ -13,7 +14,12 @@ from videomind.context.tokens import ContextBudget
 from videomind.core.agent import VideoAgent
 from videomind.core.claims import check_numbers, quantities
 from videomind.core.runtime import MeteredModel, Usage
-from videomind.generation.overview import batches, present, reviewed_summary
+from videomind.generation.overview import (
+    batches,
+    present,
+    reviewed_summary,
+    summary_history,
+)
 from videomind.storage import cache
 from videomind.storage.models import SessionVideo
 from videomind.video.media import Cue
@@ -38,7 +44,7 @@ class OverviewTests(unittest.TestCase):
             {"answer": "添加索引。", "sources": [{"id": "S1"}, {"id": "S2"}]},
             {"answer": "测试响应时间。", "sources": [{"id": "S3"}]},
         ]}, cues)
-        self.assertIn("00:00:42 · 00:01:30.160–00:02:00", result.brief)
+        self.assertIn("00:00:42 · 00:01:30–00:02:00", result.brief)
         self.assertNotIn("00:00:30", result.markdown)
 
     def setUp(self):
@@ -101,6 +107,65 @@ class OverviewTests(unittest.TestCase):
         self.assertIn("第 1/2", fake.invoke.call_args.args[0][1].content)
         self.assertIn(cache.digest(str(self.video)), cache.keys_for(self.video, "missing", "LOCAL"))
         self.assertEqual(len(cache.inventory(cache.folder("videos", cache.digest(str(self.video))))[0]), 3)
+
+    def test_repeated_summary_reuses_draft_and_reviews_only_new_wording(self):
+        fake = Mock()
+        fake.invoke.side_effect = [
+            draft("S0001"), verdict(True), draft("S0001", text="重点是缓存。"), verdict(True), verdict(True)
+        ]
+        def run(history=()):
+            return reviewed_summary(fake, self.rows, "视频讲了什么", video_id=self.video, history=history)
+
+        first = run()
+        second = run([("视频讲了什么", first.markdown), ("缓存是什么", "旧回答")])
+        self.assertNotEqual(first.brief, second.brief)
+        self.assertIn("重点是缓存", second.brief)
+        self.assertEqual(first.claims[0]["sources"], second.claims[0]["sources"])
+        rewrite = json.loads(fake.invoke.call_args_list[2].args[0][1].content)
+        self.assertEqual(rewrite["recent"][-1][0], "缓存是什么")
+        self.assertEqual(list(rewrite["evidence"]), ["S0001"])
+        self.assertNotIn("旧回答", fake.invoke.call_args_list[3].args[0][1].content)
+        self.assertEqual(run().brief, first.brief)
+        self.assertEqual(fake.invoke.call_count, 5)
+        self.assertEqual(len(list(self.root.rglob("summary-*.json"))), 1)
+
+    def test_rewrite_cannot_replace_cached_facts_or_skip_review(self):
+        for failure in ([draft("S0002")], [draft("S0001", text="不相关。"), verdict(False)], [TimeoutError()]):
+            fake = Mock()
+            fake.invoke.side_effect = [draft("S0001"), *failure, verdict(True)]
+            result = reviewed_summary(fake, self.rows, "总结", history=[("总结", "旧稿")])
+            self.assertEqual(result.brief.splitlines()[0], "缓存。")
+            self.assertEqual(fake.invoke.call_count, 2 + len(failure))
+
+    def test_summary_history_is_task_scoped_and_includes_followup(self):
+        row = SimpleNamespace(id=self.video, task_id=uuid4())
+        def turn(q, task=row.task_id, invalid=False):
+            return SimpleNamespace(scope=[row.id], question=q, answer="旧稿", invalidated=invalid,
+                                   evidence=[{"task_id": str(task)}])
+        history = [turn("总结", uuid4()), turn("总结", invalid=True), turn("人物是谁")]
+        self.assertFalse(summary_history(history, row, "总结"))
+        self.assertEqual(summary_history([turn("总结"), *history], row, "总结"),
+                         (("总结", "旧稿"), ("人物是谁", "旧稿")))
+
+    def test_verbatim_or_rejected_rewrite_falls_back_to_verified_timeline(self):
+        for reviews in ([verdict(True)], [verdict(False), verdict(True)]):
+            video = uuid4()
+            fake = Mock()
+            fake.invoke.side_effect = [draft("S0001"), verdict(True), draft("S0001"), *reviews]
+            first = reviewed_summary(fake, self.rows, "总结", video_id=video)
+            repeat = reviewed_summary(fake, self.rows, "总结", video_id=video,
+                                      history=[("总结", "## 视频标题\n\n" + first.markdown)])
+            self.assertNotEqual(first.markdown, repeat.markdown)
+            self.assertIn("00:00:01", repeat.markdown)
+            self.assertEqual(first.brief, repeat.brief)
+            self.assertEqual(first.claims, repeat.claims)
+
+    def test_low_budget_prefers_review_over_optional_rewrite(self):
+        fake = Mock()
+        fake.invoke.side_effect = [draft("S0001"), verdict(True)]
+        result = reviewed_summary(MeteredModel(fake, Usage(2)), self.rows, "总结", history=[("总结", "旧稿")])
+        self.assertIn("缓存。", result.brief)
+        self.assertEqual(fake.invoke.call_count, 2)
 
     def test_review_repairs_only_near_citations(self):
         model = Mock()

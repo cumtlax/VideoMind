@@ -15,7 +15,7 @@ def replay_mark(start, end):
     """短句从句首回看；长段只给出证据覆盖区间，不推测句内位置。"""
     if end - start <= 5:
         return stamp(start).split(".")[0]
-    return stamp(start).removesuffix(".000") + "–" + stamp(end).removesuffix(".000")
+    return stamp(start).split(".")[0] + "–" + stamp(end).split(".")[0]
 
 
 def seconds(value):

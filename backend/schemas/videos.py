@@ -24,6 +24,7 @@ class VideoListItem(BaseModel):
     error_message: str | None
     created_at: datetime
     updated_at: datetime
+    parse_ms: int | None = None
 
 
 class VideoInfo(VideoListItem):

@@ -156,8 +156,33 @@ def _versions(text):
     }
 
 
+_CN_DIGITS = str.maketrans("零一二三四五六七八九", "0123456789")
+_CN_UNIT = re.compile(r"([零一二三四五六七八九])(?=\s*(?:[Dd维]|次\s*方))")
+_LIST_NUMBER = re.compile(r"(?m)(^|\s)\d{1,2}\s*[.、)）]\s*(?!\d)")
+# 算法/数学说明里的下标、递推式和复杂度记号不应被当作普通数量核对。
+_MATH_INDEX = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\s*\[[^\[\]\n]{0,32}\])+")
+_MATH_BIG_O = re.compile(r"\bO\s*\([^()\n]{1,24}\)")
+_MATH_POLY = re.compile(r"\b[A-Za-z]\s*\(\s*[A-Za-z]\s*[+\-]\s*\d+\s*\)\s*/\s*\d+")
+_MATH_ARITH = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[A-Za-z]|M)\s*(?:[+\-*/]\s*(?:[A-Za-z]|M|\d+))+(?:\s*/\s*\d+)?"
+)
+
+
+def _math_mask(text):
+    """去掉纯公式/代码记号，避免把 i+1、dp[i][j]=...+2、O(n²) 当作事实数字。"""
+    text = normalize("NFKC", text)
+    text = _MATH_POLY.sub(" M ", text)
+    text = _MATH_INDEX.sub(" M ", text)
+    text = _MATH_BIG_O.sub(" M ", text)
+    text = re.sub(r"[=＝]\s*[^。；;，,\n]*M[^。；;，,\n]*", " M ", text)
+    return _MATH_ARITH.sub(" M ", text)
+
+
 def quantities(text):
-    text = TIME.sub(" ", LABEL.sub(" ", normalize("NFKC", text).replace("−", "-")))
+    raw = normalize("NFKC", text).replace("−", "-")
+    raw = _LIST_NUMBER.sub(r"\1", raw)
+    raw = _CN_UNIT.sub(lambda m: m.group(1).translate(_CN_DIGITS), raw)
+    text = TIME.sub(" ", LABEL.sub(" ", raw))
     units = {"": 1, "万": 10000, "亿": 100000000}
     return {
         (Decimal(n.replace(",", "")) * units[scale.strip()], bool(percent))
@@ -165,11 +190,71 @@ def quantities(text):
     }
 
 
+# 型号/参数量写法与 ASR 常见合并（千问31.7b 实为 Qwen3-1.7B，2.53B 实为 2.5 3B）。
+# 仅用于型号与尺度 token，普通数值仍走 quantities 的严格核对。
+TECH = re.compile(
+    r"(?:(?P<model>(?:千问|通义千问|qwen|chatgpt|gpt|llama|gemini|claude|gemma|deepseek-r?|glm|mistral)"
+    r"(?:[\s_-]*\d+(?:\.\d+)?){0,2}\s*[bmk]?)"
+    r"|(?P<size>(?<![\w.])\d+(?:\.\d+)?(?:\s+\d+(?:\.\d+)?)?\s*[bmk]))"
+    r"(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _tech_tokens(text):
+    """剥离型号/参数量写法，返回清理后的文本和 (数字串, 单位) 签名。"""
+    text = normalize("NFKC", text)
+    signatures = []
+
+    def strip(match):
+        raw = match.group(0)
+        digits = re.sub(r"\D", "", raw)
+        tail = re.search(r"[a-zA-Z]$", raw)
+        if digits:
+            signatures.append((digits, tail.group(0).lower() if tail else ""))
+        return " "
+
+    return TECH.sub(strip, text), signatures
+
+
+def _tech_match(signature, quote_signature):
+    digits, unit = signature
+    other_digits, other_unit = quote_signature
+    if unit and not other_unit:
+        return False
+    if not unit and not other_unit:
+        # 都没有单位（如版本号）时必须完全一致，防止 Qwen3 被 Qwen3.5 证明。
+        return digits == other_digits
+    # 至少一侧带 B/M/K 单位时，只要求数字串是引文数字串的连续子序列：
+    # 1.7b → 31.7b（ASR 合并），2.5 3B → 2.53B（空格丢失）。
+    return digits in other_digits
+
+
 def check_numbers(answer, quotes):
-    if _versions(answer) - set().union(*(_versions(q) for q in quotes)):
-        raise ValueError("模型版本与引文不符，请核对型号")
-    supported = set()
+    versions_answer = _versions(answer)
+    versions_quotes = set().union(*(_versions(q) for q in quotes))
+    missing_versions = versions_answer - versions_quotes
+    clean_answer, answer_signatures = _tech_tokens(answer)
+    clean_quotes, quote_signatures = [], []
     for quote in quotes:
-        supported.update(quantities(quote))
-    if quantities(answer) - supported:
+        cleaned, signatures = _tech_tokens(quote)
+        clean_quotes.append(cleaned)
+        quote_signatures.extend(signatures)
+
+    def covered(signature):
+        return any(_tech_match(signature, quote) for quote in quote_signatures)
+
+    if missing_versions and not (answer_signatures and all(covered(s) for s in answer_signatures)):
+        raise ValueError("模型版本与引文不符，请核对型号")
+    validated = {number for _, number, _ in versions_answer & versions_quotes}
+    for signature in answer_signatures:
+        digits, unit = signature
+        if digits in validated and not unit:
+            continue
+        if not covered(signature):
+            raise ValueError("型号或参数量与引文不一致，请核对型号及数字")
+    supported = set()
+    for quote in clean_quotes:
+        supported.update(quantities(_math_mask(quote)))
+    if quantities(_math_mask(clean_answer)) - supported:
         raise ValueError("结论中的数字或百分比缺少对应引文，请核实数值或省略无法证实的数字")

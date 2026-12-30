@@ -57,18 +57,16 @@ class AgentTests(unittest.TestCase):
             {"name": "load_video", "args": {"action": "switch", "video_id": "2"}},
             {"name": "get_frames", "args": {"timestamps": [1.5, 3]}},
             {"name": "create_output", "args": {"type": "summary"}},
-            {"name": "create_output", "args": {"type": "note", "video_id": "1", "content": "草稿"}},
             {"name": "search_video", "args": {"query": "缓存", "video_ids": ["1", "2"], "start_ms": 10}},
         ]
         with (
             patch.dict(os.environ, DASHSCOPE_VISION_ENABLED="true"),
             patch.object(TaskRepository, "select_video") as switch,
             patch("videomind.core.tools.frame_evidence") as frames,
-            patch("videomind.core.tools.write_note") as note,
             patch("videomind.core.tools.reviewed_summary") as summary,
         ):
             self.ctx.remaining_targets(calls, self.tools)
-        for fn in (switch, frames, note, summary, self.records):
+        for fn in (switch, frames, summary, self.records):
             fn.assert_not_called()
         self.assertEqual(self.ctx.current_video_id, self.a.id)
         self.assertEqual(self.ctx.frames_left, 4)
@@ -84,10 +82,7 @@ class AgentTests(unittest.TestCase):
         )
         self.assertEqual(
             self.ctx.needs[str(self.a.id)],
-            [
-                {"mode": "any", "start": None, "end": None},
-                {"mode": "range", "start": 10, "end": 11},
-            ],
+            [{"mode": "range", "start": 10, "end": 11}],
         )
 
     def test_frame_planning_matches_direct_validation(self):
@@ -284,7 +279,7 @@ class AgentTests(unittest.TestCase):
             AIMessage(content='{"verdict":"supported"}'),
         ]
         generate = self.tools["create_output"]
-        self.assertEqual(set(generate.args["type"]["enum"]), {"summary", "note"})
+        self.assertNotIn("note", str(generate.args["type"]))
         self.assertEqual(
             generate.invoke({"type": "summary"}),
             "## 缓存\n\n缓存\n\n> **关键时间点**  `00:00:00`",
@@ -303,22 +298,14 @@ class AgentTests(unittest.TestCase):
         self.assertTrue(self.ctx.output_keys)
 
     def test_outputs(self):
-        folder = self.enterContext(TemporaryDirectory())
-        self.enterContext(chdir(folder))
         self.ctx.model = Mock()
         self.ctx.model.invoke.side_effect = [
             AIMessage(content='{"claims":[{"answer":"空值缓存 60 秒。","sources":[{"id":"S0001"}]}]}'),
             AIMessage(content='{"verdict":"supported"}'),
-            AIMessage(content='{"verdict":"supported"}'),
         ]
-        generate = self.tools["create_output"]
-        with self.assertRaises(ValueError):
-            generate.invoke({"type": "note", "content": "无依据"})
-        self.assertIn("60 秒", generate.invoke({"type": "summary"}))
-        generate.invoke({"type": "note", "title": "../缓存", "content": "空值缓存 60 秒。"})
-        (note,) = self.ctx.files
-        self.assertEqual(note.parent, Path("outputs/notes").resolve())
-        self.assertIn("00:00:03", note.read_text(encoding="utf-8"))
+        result = self.tools["create_output"].invoke({"type": "summary"})
+        self.assertIn("60 秒", result)
+        self.assertFalse(self.ctx.files)
 
     def test_frame_permissions_and_budget(self):
         self.ctx.vision = True

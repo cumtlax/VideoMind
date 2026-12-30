@@ -1321,13 +1321,8 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(self.agent.evidence)
         self.model.invoke.assert_not_called()
 
-    def test_rejected_note_not_written(self):
-        with TemporaryDirectory() as tmp:
-            self.ctx.output_dir = Path(tmp)
-            self.ctx.model = self.model
-            self.ctx.read(self.rows[0])
-            self.model.invoke.return_value = verdict("unsupported")
-            note = next(t for t in build_tools(self.ctx) if t.name == "create_output")
-            with self.assertRaises(ValueError):
-                note.invoke({"type": "note", "content": "允许重试"})
-            self.assertFalse(list(Path(tmp).rglob("*.md")))
+    def test_note_output_type_is_removed(self):
+        note = next(t for t in build_tools(self.ctx) if t.name == "create_output")
+        self.assertNotIn("note", str(note.args["type"]))
+        with self.assertRaises(ValueError):
+            note.invoke({"type": "note", "content": "允许重试"})

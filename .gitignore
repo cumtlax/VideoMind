@@ -12,6 +12,7 @@ __pycache__/
 *.webm
 .frames/
 .videomind/
+.workbuddy/
 dialogs.sqlite3*
 .openidea/
 *cookies*.txt

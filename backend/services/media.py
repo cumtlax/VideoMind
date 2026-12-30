@@ -9,18 +9,11 @@ from videomind.storage.repositories import TaskRepository
 from ..core.exceptions import ServiceError
 from ..core.files import ALLOWED_EXTENSIONS
 
-OUTPUTS = Path("outputs")
-
-
 def display(text, artifacts):
-    names = []
     for item in artifacts:
         if raw := item.get("file"):
-            path = Path(raw)
-            text = text.replace(raw, "Markdown 笔记" if path.suffix == ".md" else "历史文件（已停用）")
-            if path.suffix == ".md":
-                names.append(path.name)
-    return text, names
+            text = text.replace(raw, "历史文件（已停用）")
+    return text
 
 
 def checked_file(path, root):
@@ -32,15 +25,6 @@ def checked_file(path, root):
     ):
         raise ServiceError(404, "文件不存在")
     return Path(path)
-
-
-def artifact(space: Workspace, conversation_id: UUID, turn_id: UUID, name: str) -> Path:
-    for item in space.files(conversation_id, turn_id):
-        if item.get("file"):
-            path = Path(item["file"])
-            if path.name == name and path.suffix == ".md":
-                return checked_file(path, OUTPUTS / "notes")
-    raise ServiceError(404, "文件不存在")
 
 
 def select(space: Workspace, conversation_id: UUID, video_id: UUID):

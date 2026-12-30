@@ -1,16 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onBeforeUnmount, ref } from 'vue'
-import {
-  ArrowUp,
-  FileText,
-  Plus,
-  Download,
-  X,
-  Expand,
-  Film,
-  Link2,
-  RotateCw,
-} from 'lucide-vue-next'
+import { ArrowUp, Plus, X, Film, Link2, RotateCw } from 'lucide-vue-next'
 import { api, type StoredMessage, type Video, type Step, type Usage } from './api'
 import { ask, listen } from './events'
 import { submission } from './composer'
@@ -23,7 +13,7 @@ import VideoProgress from './VideoProgress.vue'
 const steps = ref<Step[]>([])
 const liveUsage = ref<Usage | null>(null)
 const { cid } = defineProps<{ cid: string }>()
-const emit = defineEmits(['expired'])
+const emit = defineEmits(['expired', 'ready'])
 const videos = ref<Video[]>([]),
   messages = ref<StoredMessage[]>([])
 const selected = ref(''),
@@ -31,20 +21,25 @@ const selected = ref(''),
   attachment = ref<File>(),
   dragging = ref(false)
 const error = ref(''),
-  busy = ref(''),
+  switching = ref(false),
+  loaded = ref(false),
+  videosLoaded = ref(false),
+  ready = ref(false),
   asking = ref(''),
   more = ref(false)
+
+function markReady() {
+  if (loaded.value && videosLoaded.value && !ready.value) {
+    ready.value = true
+    emit('ready')
+  }
+}
 const picker = ref<HTMLInputElement>(),
   input = ref<HTMLTextAreaElement>()
-const preview = ref<HTMLDialogElement>(),
-  feed = ref<HTMLElement>(),
+const feed = ref<HTMLElement>(),
   panel = ref<HTMLElement>()
 const controller = new AbortController()
 const active = computed(() => videos.value.find((v) => v.id === selected.value))
-const files = computed(() =>
-  messages.value.flatMap((m) => m.files.map((name) => ({ name, turn: m.turn_id! }))).reverse(),
-)
-const output = ref({ name: '', text: '' })
 const rows = computed(() => conversationRows(messages.value, videos.value))
 const submittedId = ref('')
 const submittedVideo = computed(() => videos.value.find((v) => v.id === submittedId.value))
@@ -102,7 +97,9 @@ async function refreshVideos() {
   if (version !== videoVersion || stopped()) return
   videos.value = list
   const current = list.find((v) => v.current) || list.at(-1)
-  if (!busy.value) selected.value = current?.id ?? ''
+  if (!switching.value) selected.value = current?.id ?? ''
+  videosLoaded.value = true
+  markReady()
 }
 function retry() {
   error.value = ''
@@ -110,24 +107,49 @@ function retry() {
 }
 function refresh(video = true) {
   if (stopped()) return
-  if (!asking.value) void history().catch(fail)
+  if (!asking.value)
+    void history()
+      .then(() => {
+        if (!stopped()) {
+          loaded.value = true
+          markReady()
+        }
+      })
+      .catch(fail)
   if (video) void refreshVideos().catch(fail)
 }
 async function choose(id: string) {
-  if (busy.value || asking.value || selected.value === id) return
-  busy.value = '切换视频'
+  // 回答生成期间也允许切换：未完成的那轮回答保存时不会覆盖这里的新选择。
+  if (switching.value || selected.value === id) return
+  // 先本机高亮目标视频，再等接口确认，避免列表闪动与延迟感；失败时回退。
+  const previous = selected.value
+  selected.value = id
+  switching.value = true
   try {
     await api.select(cid, id)
-    if (!stopped()) selected.value = id
   } catch (e) {
+    if (!stopped() && selected.value === id) selected.value = previous
     fail(e)
   } finally {
-    busy.value = ''
+    switching.value = false
+  }
+}
+// 双击打开原始视频：在线视频打开平台原页，本地上传视频在新标签页播放。
+async function openOriginal(v: Video) {
+  const tab = window.open('about:blank', '_blank')
+  try {
+    const { external } = await api.play(cid, v.id)
+    const url = external || api.streamUrl(cid, v.id)
+    if (tab) tab.location.href = url
+    else window.open(url, '_blank', 'noopener,noreferrer')
+  } catch (e) {
+    tab?.close()
+    fail(e)
   }
 }
 function attach(files: FileList | null) {
   dragging.value = false
-  if (!files?.length || asking.value || busy.value) return
+  if (!files?.length || asking.value) return
   if (files.length !== 1 || attachment.value) {
     error.value = '一次只能添加一个视频，请先发送或移除已有附件。'
     return
@@ -148,7 +170,7 @@ function picked() {
 function drag(event: DragEvent) {
   if (!event.dataTransfer?.types.includes('Files')) return
   event.preventDefault()
-  dragging.value = !asking.value && !busy.value
+  dragging.value = !asking.value
 }
 function leave(event: DragEvent) {
   if (
@@ -166,7 +188,7 @@ function drop(event: DragEvent) {
 async function send() {
   const text = draft.value.trim()
   const file = attachment.value
-  if ((!text && !file) || asking.value || busy.value) return
+  if ((!text && !file) || asking.value) return
   error.value = ''
   let request
   try {
@@ -228,23 +250,6 @@ function key(e: KeyboardEvent) {
     if (!e.repeat) void send()
   }
 }
-async function view(turn: string, name: string) {
-  try {
-    const text = await api.file(cid, turn, name)
-    if (stopped()) return
-    output.value = { name, text }
-    preview.value?.showModal()
-  } catch (e) {
-    fail(e)
-  }
-}
-function download() {
-  const a = document.createElement('a')
-  a.href = URL.createObjectURL(new Blob([output.value.text], { type: 'application/octet-stream' }))
-  a.download = output.value.name
-  a.click()
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000)
-}
 onMounted(() => {
   refresh()
   void listen(
@@ -272,7 +277,7 @@ onBeforeUnmount(() => controller.abort())
     <section class="chat">
       <div class="feed" ref="feed" tabindex="-1" role="log" aria-label="会话消息">
         <button v-if="more" @click="history(true).catch(fail)">查看更早的消息</button>
-        <div v-if="!rows.length && !asking" class="welcome">
+        <div v-if="loaded && !rows.length && !asking" class="welcome">
           <span class="logo"></span>
           <h2>{{ active ? '想了解视频的哪一部分？' : '今天想分析什么视频？' }}</h2>
           <p>
@@ -313,14 +318,10 @@ onBeforeUnmount(() => controller.abort())
             v-if="m.role === 'ASSISTANT' && (m.steps?.length || m.tools?.length || m.usage)"
             :key="m.status"
             :steps="m.steps"
-            :trace-id="m.trace_id"
             :usage="m.usage"
             :tools="m.tools"
             :live="m.status === 'RUNNING'"
           />
-          <button v-for="name in m.files" :key="name" class="tag" @click="view(m.turn_id!, name)">
-            <Expand />打开笔记
-          </button>
         </article>
         <template v-if="asking">
           <article class="mine">
@@ -378,7 +379,7 @@ onBeforeUnmount(() => controller.abort())
             type="button"
             title="添加视频附件"
             aria-label="添加视频附件"
-            :disabled="!!busy || !!asking || !!attachment"
+            :disabled="!!asking || !!attachment"
             @click="picker?.click()"
           >
             <Plus />
@@ -386,7 +387,7 @@ onBeforeUnmount(() => controller.abort())
           <button
             class="primary"
             aria-label="发送问题"
-            :disabled="(!draft.trim() && !attachment) || !!asking || !!busy"
+            :disabled="(!draft.trim() && !attachment) || !!asking"
           >
             <ArrowUp />
           </button>
@@ -397,38 +398,27 @@ onBeforeUnmount(() => controller.abort())
       <h3>
         <Film />会话视频 <small>{{ videos.length }}</small>
       </h3>
-      <p v-if="!videos.length">在聊天中发送视频后，可在这里查看解析进度。</p>
-      <p v-if="busy" role="status">{{ busy }}…</p>
+      <p v-if="loaded && !videos.length">在聊天中发送视频后，可在这里查看解析进度。</p>
       <ul class="video-list">
-        <li v-for="(v, i) in videos" :key="v.id" :class="{ current: v.id === selected }">
+        <li
+          v-for="(v, i) in videos"
+          :key="v.id"
+          :class="{ current: v.id === selected }"
+          :title="v.title + '（单击切换，双击打开原视频）'"
+          @click="choose(v.id)"
+          @dblclick="openOriginal(v)"
+        >
           <button
             class="asset"
             :aria-pressed="v.id === selected"
-            :disabled="!!busy || !!asking"
             :title="v.title"
-            @click="choose(v.id)"
           >
             <span>{{ i + 1 }}. {{ v.title }}</span
             ><small v-if="v.duration_ms">{{ clock(v.duration_ms) }}</small>
           </button>
-          <VideoProgress :video="v" />
+          <VideoProgress :video="v" @changed="refreshVideos().catch(fail)" />
         </li>
       </ul>
-      <h3>
-        <FileText />视频笔记 <small>{{ files.length }}</small>
-      </h3>
-      <p v-if="!files.length">生成的 Markdown 笔记会显示在这里。</p>
-      <button v-for="(f, i) in files" :key="f.name" class="asset" @click="view(f.turn, f.name)">
-        <FileText /><span>视频笔记 {{ files.length - i }}</span
-        ><Expand />
-      </button>
     </section>
   </div>
-  <dialog class="preview" ref="preview" @close="output = { name: '', text: '' }">
-    <footer>
-      <strong>Markdown 笔记</strong><button @click="download"><Download />下载</button
-      ><button aria-label="关闭预览" @click="preview?.close()"><X /></button>
-    </footer>
-    <div class="note-body"><MarkdownText :source="output.text" /></div>
-  </dialog>
 </template>

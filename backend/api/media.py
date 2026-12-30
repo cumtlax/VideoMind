@@ -10,21 +10,6 @@ from ..services import media
 router = APIRouter(prefix="/api/media", tags=["播放与生成文件"])
 
 
-@router.get("/{conversation_id}/files/{turn_id}/{name}")
-def artifact(conversation_id: UUID, turn_id: UUID, name: str, space: Owned):
-    path = media.artifact(space, conversation_id, turn_id, name)
-    return FileResponse(
-        path,
-        media_type="text/plain",
-        filename=path.name,
-        headers={
-            "X-Content-Type-Options": "nosniff",
-            "Cache-Control": "private, no-store",
-            "Content-Security-Policy": "sandbox; default-src 'none'",
-        },
-    )
-
-
 @router.post("/{conversation_id}/{video_id}/select")
 def select(conversation_id: UUID, video_id: UUID, space: Owned):
     media.select(space, conversation_id, video_id)

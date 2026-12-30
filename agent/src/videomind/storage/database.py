@@ -238,7 +238,7 @@ def _schema_sql(schema: str):
             video_id UUID NOT NULL REFERENCES {videos}(id) ON DELETE CASCADE,
             conversation_id UUID REFERENCES {conversations}(id) ON DELETE SET NULL,
             status TEXT NOT NULL CHECK (status IN
-                ('PENDING', 'PROCESSING', 'PARTIAL', 'RETRYING', 'READY', 'FAILED', 'CANCELLED')),
+                ('PENDING', 'PROCESSING', 'PARTIAL', 'RETRYING', 'PAUSED', 'READY', 'FAILED', 'CANCELLED')),
             current_stage TEXT,
             target_start_ms BIGINT CHECK (target_start_ms IS NULL OR target_start_ms >= 0),
             target_end_ms BIGINT CHECK (target_end_ms IS NULL OR target_end_ms >= target_start_ms),
@@ -255,6 +255,9 @@ def _schema_sql(schema: str):
             updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
         );
         ALTER TABLE {video_tasks} ADD COLUMN IF NOT EXISTS trace_id UUID;
+        ALTER TABLE {video_tasks} DROP CONSTRAINT IF EXISTS video_tasks_status_check;
+        ALTER TABLE {video_tasks} ADD CONSTRAINT video_tasks_status_check CHECK (status IN
+            ('PENDING', 'PROCESSING', 'PARTIAL', 'RETRYING', 'PAUSED', 'READY', 'FAILED', 'CANCELLED'));
         CREATE INDEX IF NOT EXISTS video_tasks_video_status
             ON {video_tasks}(video_id, status, updated_at DESC);
         CREATE INDEX IF NOT EXISTS video_tasks_delivery

@@ -837,43 +837,10 @@ class ApiTests(unittest.TestCase):
             self.client.post(base + "/play", headers=self.a)
             self.assertEqual(self.client.get(f"/api/media/{key}/{v2}/stream").status_code, 404)
 
-    def test_generated_files_are_bound_to_turn_and_owner(self):
-        from unittest.mock import Mock
-
-        from langchain_core.messages import AIMessage
-        from videomind.generation.overview import write_note
-
+    def test_note_file_route_is_removed(self):
         key = self.create(self.a)
-        store = MemoryStore(UUID(key))
-        with tempfile.TemporaryDirectory() as tmp, patch("backend.services.media.OUTPUTS", Path(tmp)):
-            model = Mock()
-            model.invoke.return_value = AIMessage(content='{"verdict":"supported"}')
-            note = write_note(
-                model,
-                "笔记",
-                Path(tmp) / "notes",
-                "查找",
-                "笔记",
-                "使用二分查找",
-                [{"type": "ASR", "start_ms": 3000, "excerpt": "使用二分查找"}],
-            )
-            turn = store.save(
-                None, "生成", "已生成 " + str(note), [], artifacts=[{"file": str(note)}]
-            )
-            url = f"/api/conversations/{key}/messages"
-            res = self.client.get(url, headers=self.a)
-            self.assertNotIn(str(tmp), res.text)
-            self.assertEqual(res.json()[-1]["files"], [note.name])
-            route = f"/api/media/{key}/files/{turn}/{note.name}"
-            self.assertEqual(self.client.get(route, headers=self.b).status_code, 404)
-            res = self.client.get(route, headers=self.a)
-            self.assertEqual(res.content, note.read_bytes())
-            self.assertIn("text/plain", res.headers["content-type"])
-            other = self.create(self.a)
-            self.assertEqual(
-                self.client.get(f"/api/media/{other}/files/{turn}/{note.name}", headers=self.a).status_code,
-                404,
-            )
+        res = self.client.get(f"/api/media/{key}/files/turn/note.md", headers=self.a)
+        self.assertEqual(res.status_code, 404)
 
     def test_user_limit_covers_json_and_stream_without_leaking_capacity(self):
         admission = self.client.app.state.admission
@@ -940,52 +907,6 @@ class ApiTests(unittest.TestCase):
             {"visualization": {"kind": "unknown"}}, {"visualization": spec},
         ]})
         self.assertEqual(event["visualizations"], reply["visualizations"])
-
-    def test_chat_generates_and_restores_note(self):
-        from unittest.mock import Mock
-
-        from langchain_core.messages import AIMessage
-        from videomind.context.session import ToolContext
-        from videomind.workflow.pipeline import VideoWorkflow
-
-        key = self.create(self.a)
-        fixture = Path("agent/tests/fixtures/demo.srt").resolve()
-        vid, task, _ = TaskRepository().register(UUID(key), str(fixture), "LOCAL", "缓存", "fixture")
-        VideoWorkflow(indexer=False).run(fixture, video_id=vid, task_id=task)
-
-        def tool(name, **args):
-            return AIMessage(content="", tool_calls=[{"id": uuid4().hex, "name": name, "args": args}])
-
-        model = Mock()
-        model.bind_tools.return_value.invoke.side_effect = [
-            tool("get_video_content", start_ms=3000, end_ms=7000),
-            tool("create_output", type="note", content="空值缓存 60 秒。"),
-            AIMessage(content=""),
-        ]
-        model.invoke.return_value = AIMessage(content='{"verdict":"supported"}')
-        route = f"/api/conversations/{key}/messages"
-        with (
-            tempfile.TemporaryDirectory() as folder,
-            patch("backend.services.media.OUTPUTS", Path(folder)),
-            patch.object(ChatService, "_ensure_model", return_value=model),
-            patch.object(
-                ChatService,
-                "context",
-                side_effect=lambda: ToolContext(UUID(key), vid, output_dir=Path(folder)),
-            ),
-        ):
-            result = self.client.post(route, headers=self.a, json={"content": "生成笔记"})
-            self.assertEqual(result.status_code, 200, result.text)
-            reply = result.json()
-            self.assertNotIn(folder, reply["answer"])
-            saved = self.client.get(route, headers=self.a).json()[-1]
-            self.assertEqual(saved["files"], reply["files"])
-            self.assertEqual(reply["turn_id"], saved["turn_id"])
-            (name,) = saved["files"]
-            self.assertTrue(name.endswith(".md"))
-            link = f"/api/media/{key}/files/{reply['turn_id']}/{name}"
-            self.assertEqual(self.client.get(link, headers=self.a).status_code, 200)
-            self.assertEqual(saved["evidence"][0]["start_ms"], 3000)
 
     def test_http_trace_id_and_cors(self):
         identifier = uuid4().hex

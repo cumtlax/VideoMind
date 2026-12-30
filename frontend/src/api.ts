@@ -14,6 +14,7 @@ export type Video = {
   duration_ms: number | null
   completed_parts: number
   total_parts: number
+  parse_ms?: number | null
 }
 export type User = { id: string; username: string }
 export type VideoSubmission = { video_id: string; task_id: string; status: string }
@@ -28,7 +29,6 @@ export type StoredMessage = {
   id: string
   turn_id: string | null
   evidence: Evidence[]
-  files: string[]
   tools: Tool[]
   steps: Step[]
   task_ids?: string[]
@@ -52,7 +52,6 @@ export type AskResponse = {
   status: string
   wait_status: string | null
   evidence: Evidence[]
-  files: string[]
   usage: Usage
 }
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
@@ -78,7 +77,6 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`)
   const response = await fetch(`${API_BASE}${path}`, { ...init, headers })
   if (response.status === 204) return undefined as T
-  if (response.ok && path.includes('/files/')) return (await response.text()) as T
   const body = await response.json().catch(() => ({}))
   if (!response.ok) {
     if (response.status === 422 && path.startsWith('/api/auth/'))
@@ -111,8 +109,21 @@ export const api = {
   select(cid: string, id: string) {
     return request('/api/media/' + cid + '/' + id + '/select', { method: 'POST' })
   },
-  file(cid: string, turn: string, name: string) {
-    return request<string>('/api/media/' + cid + '/files/' + turn + '/' + encodeURIComponent(name))
+  pauseVideo(id: string, taskId?: string) {
+    const query = taskId ? '?task_id=' + encodeURIComponent(taskId) : ''
+    return request('/api/videos/' + id + '/pause' + query, { method: 'POST' })
+  },
+  resumeVideo(id: string, taskId?: string) {
+    const query = taskId ? '?task_id=' + encodeURIComponent(taskId) : ''
+    return request('/api/videos/' + id + '/resume' + query, { method: 'POST' })
+  },
+  play(cid: string, id: string) {
+    return request<{ external: string | null }>('/api/media/' + cid + '/' + id + '/play', {
+      method: 'POST',
+    })
+  },
+  streamUrl(cid: string, id: string) {
+    return `${API_BASE}/api/media/${cid}/${id}/stream`
   },
   add(cid: string, source: File | string, traceId: string) {
     const headers = { "X-Trace-ID": traceId }

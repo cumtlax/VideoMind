@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,6 +21,12 @@ from videomind.storage.repositories import (
 from videomind.utils import english
 from videomind.video.media import Cue, stamp
 from videomind.workflow.coverage import AwaitVideo, require, require_all
+
+# 只问“当前/目前分析的是哪个视频”时回答当前选中项，不必列出全部会话视频。
+CURRENT_VIDEO_QUESTION = re.compile(
+    r"(?:当前|目前|现在|正在|选中)[^，。！？?？\n]{0,12}(?:哪个|哪一个?|哪段|什么)[^，。！？?？\n]{0,4}视频"
+    r"|^(?:当前|目前|现在)的?视频(?:是|指)?(?:什么|哪个|哪个视频)?[？?]?$"
+)
 
 
 def progress(row):
@@ -197,6 +204,7 @@ class ToolContext:
     visualizations: list[dict] = field(default_factory=list)
     steps: list = field(default_factory=list)
     summaries: list = field(default_factory=list)
+    visible_turns: tuple = ()
     summary_slots: dict = field(default_factory=dict)
     frames_left: int = 4
     batch_frames: int = 16
@@ -292,9 +300,9 @@ class ToolContext:
         return times
 
     def prepare_output(self, row, kind, partial):
-        if self.ranges(row) and kind != "note":
+        if self.ranges(row):
             raise ValueError("区间问题请读取指定区间原文进行回答")
-        self.need(row, "any" if partial or kind == "note" else "full")
+        self.need(row, "any" if partial else "full")
 
     def remaining_targets(self, calls, tools):
         """复用工具的准备步骤，仅收集依赖，不执行副作用。"""
@@ -371,6 +379,14 @@ class ToolContext:
         en = english(self.question)
         if not rows:
             return "No videos in this conversation." if en else "当前会话还没有视频。"
+        if CURRENT_VIDEO_QUESTION.search((self.question or "").strip()):
+            current = next((row for row in rows if row.id == self.current_video_id), rows[-1])
+            number = rows.index(current) + 1
+            title = " ".join(current.title.split())
+            duration = f"（{stamp(current.duration_ms / 1000).split('.')[0]}）" if current.duration_ms else ""
+            if en:
+                return f"Currently analyzing video {number}: {title}."
+            return f"当前分析的是视频 {number}《{title}》{duration}。"
         ready = sum(row.status == "READY" for row in rows)
         labels = {
             "PENDING": ("排队中", "Queued"),

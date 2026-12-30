@@ -26,6 +26,5 @@ class AskResponse(BaseModel):
     status: str
     wait_status: str | None = None
     evidence: list
-    files: list[str]
     visualizations: list[Visualization]
     usage: UsageResponse

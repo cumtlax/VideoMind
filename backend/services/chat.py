@@ -63,11 +63,10 @@ def visualizations(artifacts):
 
 
 def ask_response(reply: ChatReply) -> AskResponse:
-    text, files = display(reply.text, reply.artifacts)
+    text = display(reply.text, reply.artifacts)
     return AskResponse(
         turn_id=reply.turn_id,
         answer=text,
-        files=files,
         visualizations=visualizations(reply.artifacts),
         status=reply.wait_status or "COMPLETED",
         wait_status=reply.wait_status,
@@ -114,9 +113,8 @@ def event_type(row) -> str | None:
 
 
 def message_data(row) -> dict:
-    text, files = display(row["content"], row["artifacts"])
+    text = display(row["content"], row["artifacts"])
     return {
-        "files": files,
         "visualizations": visualizations(row["artifacts"]),
         "steps": next((item["steps"] for item in row["artifacts"] if "steps" in item), []),
         "message_id": str(row["id"]),

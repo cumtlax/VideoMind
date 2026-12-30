@@ -23,6 +23,10 @@ const register = ref(false),
   busy = ref(false),
   show = ref(false),
   drawer = ref(false)
+// 有登录令牌时先保持空白启动态，避免刷新瞬间先闪一下登录页再跳工作台。
+const restoring = ref(Boolean(localStorage.getItem('videomind.access_token')))
+// 首个会话的历史消息和视频列表都就绪前，用白色遮罩盖住工作台中间帧。
+const booted = ref(false)
 const chats = ref<Conversation[]>([]),
   current = ref(''),
   query = ref('')
@@ -114,6 +118,8 @@ function logout(expired = false) {
   chats.value = []
   editing.value = current.value = query.value = title.value = password.value = ''
   show.value = drawer.value = register.value = false
+  restoring.value = false
+  booted.value = false
   error.value = expired ? '登录已过期，请重新登录。' : ''
 }
 function fail(e: unknown) {
@@ -162,21 +168,25 @@ async function enter(resume = false) {
     const [account, list] = await Promise.all([api.me(), api.conversations()])
     user.value = account
     chats.value = list
+    booted.value = false
     if (list[0]) open(list[0].id)
   } catch (e) {
     if (resume && (e as { status: number }).status === 401) logout(true)
     else fail(e)
   } finally {
     busy.value = false
+    restoring.value = false
   }
 }
 onMounted(() => {
   if (localStorage.getItem('videomind.access_token')) void enter(true)
+  else restoring.value = false
 })
 </script>
 
 <template>
-  <main v-if="!user" class="auth-page">
+  <main v-if="restoring" class="boot" aria-busy="true"></main>
+  <main v-else-if="!user" class="auth-page">
     <section class="login-box">
       <div class="poster">
         <strong class="wordmark"><span class="logo"></span>VideoMind</strong>
@@ -240,6 +250,7 @@ onMounted(() => {
     </section>
   </main>
   <main v-else class="workspace">
+    <div v-if="active && !booted" class="boot-mask" aria-busy="true"></div>
     <button v-if="drawer" class="shade" aria-label="收起侧栏" @click="drawer = false"></button>
     <aside :class="{ drawer }">
       <strong class="wordmark"
@@ -325,7 +336,7 @@ onMounted(() => {
         ><button class="mobile" aria-label="新建会话" @click="create"><Plus /></button>
       </header>
       <p v-if="error" role="alert">{{ error }}</p>
-      <Studio v-if="active" :key="active.id" :cid="active.id" @expired="logout(true)" />
+      <Studio v-if="active" :key="active.id" :cid="active.id" @expired="logout(true)" @ready="booted = true" />
       <div v-else class="welcome">
         <span class="logo"></span>
         <h2>开始你的第一次对话</h2>

@@ -15,7 +15,7 @@ from videomind.cli.app import VideoMindCLI
 from videomind.context.session import ToolContext
 from videomind.core.evidence import clean_answer
 from videomind.core.tools import build_tools
-from videomind.generation.overview import reviewed_summary, write_note
+from videomind.generation.overview import reviewed_summary
 from videomind.storage.models import SessionVideo
 from videomind.video.captions import CaptionLinks, caption_tracks, choose_track
 from videomind.video.media import Cue
@@ -91,19 +91,6 @@ class LanguageTests(unittest.TestCase):
             self.assertIn(label, result.brief)
             self.assertIn(answer, result.brief)
             self.assertEqual(result.claims[0]["sources"][0]["quote"], original.text)
-        model.invoke.side_effect = [ok]
-        path = write_note(
-            model,
-            "笔记",
-            Path(self.enterContext(TemporaryDirectory())),
-            "视频",
-            "笔记",
-            "怎么做",
-            [{"start_ms": 0, "excerpt": original.text}],
-        )
-        text = path.read_text("utf8")
-        self.assertIn("笔记", text)
-        self.assertIn("怎么做", text)
 
     def test_titles_and_ocr(self):
         row = SessionVideo(

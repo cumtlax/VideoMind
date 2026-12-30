@@ -35,3 +35,13 @@ test('禁用原始 HTML 和外部图片，普通网页链接可以打开', () =>
   assert.match(html, /&lt;img/)
   assert.match(html, /href="https:\/\/example.com" target="_blank" rel="noopener noreferrer"/)
 })
+
+test('多行纯文本自动按列表展示，单行和已有 Markdown 不受影响', () => {
+  const lines = '第一句结论。\n第二句说明。\n第三句补充。'
+  const html = renderMarkdown(lines)
+  assert.match(html, /<ul>\s*<li>第一句结论。<\/li>/)
+  assert.equal(html.match(/<li>/g).length, 3)
+  assert.doesNotMatch(renderMarkdown('只用一句话。'), /<li>/)
+  assert.match(renderMarkdown('- 已有列表\n- 第二项'), /<li>已有列表<\/li>/)
+  assert.doesNotMatch(renderMarkdown('第一段\n\n第二段\n\n第三段'), /<ul>/)
+})

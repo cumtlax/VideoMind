@@ -24,6 +24,15 @@ function legacySummary(source: string) {
   }).join('\n\n')
 }
 
+// 后端多条结论按行拼接，模型不一定主动写列表。连续 3 行以上、无 Markdown 标记的纯文本按列表展示。
+function plainLines(source: string) {
+  if (!source || source.includes('`')) return source
+  const lines = source.split(/\r?\n/)
+  if (lines.length < 3 || lines.some((line) => !line.trim())) return source
+  if (lines.some((line) => /^\s*(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|>|\||```)/.test(line))) return source
+  return lines.map((line) => '- ' + line.trim()).join('\n')
+}
+
 export function renderMarkdown(source: string, summary = false) {
-  return md.render(summary ? legacySummary(source) : source)
+  return md.render(summary ? legacySummary(source) : plainLines(source))
 }

@@ -1,12 +1,15 @@
+from contextlib import suppress
 from pathlib import PureWindowsPath
 from typing import BinaryIO
 from urllib.parse import urlsplit
 from uuid import UUID
 
+import pika
 from videomind.storage import cache
 from videomind.storage.accounts import Workspace
 from videomind.storage.database import DatabaseError
 from videomind.video.online import canonical_url
+from videomind.workflow.queue import TaskPublisher
 from videomind.workflow.tasks import TaskSubmission, submit_task
 
 from ..core.exceptions import ServiceError
@@ -91,8 +94,40 @@ def cancel(space: Workspace, video_id: UUID, task_id: UUID | None):
     row = space.video_task(video_id, task_id)
     if not row:
         raise ServiceError(404, "视频不存在")
-    if row["status"] in {"PENDING", "RETRYING", "PARTIAL"}:
+    if row["status"] in {"PENDING", "RETRYING", "PARTIAL", "PAUSED"}:
         if space.cancel_video(video_id, row["task_id"]):
             return
         raise ServiceError(409, "任务状态已变化，请刷新后重试")
     raise ServiceError(409, "当前任务不能取消，请保留已完成资料或重新提交")
+
+
+def pause(space: Workspace, video_id: UUID, task_id: UUID | None):
+    row = space.video_task(video_id, task_id)
+    if not row:
+        raise ServiceError(404, "视频不存在")
+    if row["status"] not in {"PENDING", "PROCESSING", "PARTIAL", "RETRYING"}:
+        raise ServiceError(409, "当前任务不能暂停")
+    if not space.pause_video(video_id, row["task_id"]):
+        raise ServiceError(409, "任务状态已变化，请刷新后重试")
+    return info(space.video_task(video_id, row["task_id"]))
+
+
+def resume(space: Workspace, video_id: UUID, task_id: UUID | None):
+    row = space.video_task(video_id, task_id)
+    if not row:
+        raise ServiceError(404, "视频不存在")
+    if row["status"] != "PAUSED":
+        raise ServiceError(409, "当前任务不在暂停状态")
+    if not space.resume_video(video_id, row["task_id"]):
+        raise ServiceError(409, "任务状态已变化，请刷新后重试")
+    publisher = None
+    try:
+        publisher = TaskPublisher()
+        publisher.submit(row["task_id"])
+    except (pika.exceptions.AMQPError, OSError, ValueError):
+        pass
+    finally:
+        if publisher:
+            with suppress(pika.exceptions.AMQPError, OSError):
+                publisher.queue.close()
+    return info(space.video_task(video_id, row["task_id"]))

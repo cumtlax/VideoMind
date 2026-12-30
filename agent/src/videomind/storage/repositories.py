@@ -83,7 +83,7 @@ class TaskRepository:
         with connection() as db:
             rows = db.execute("""SELECT DISTINCT v.id,v.source,v.source_type FROM videos v
                 JOIN video_tasks t ON v.id=t.video_id
-                WHERE t.status IN ('PENDING','PROCESSING','PARTIAL','RETRYING')
+                WHERE t.status IN ('PENDING','PROCESSING','PARTIAL','RETRYING','PAUSED')
                 OR EXISTS (SELECT FROM messages m WHERE m.task_id=t.id AND
                     m.status IN ('WAITING_FOR_VIDEO','READY_TO_RUN','RUNNING'))""").fetchall()
         return set().union(*(cache.keys_for(*row) for row in rows))
@@ -194,7 +194,8 @@ class TaskRepository:
                        t.total_parts,t.completed_parts,t.error_message,
                        ARRAY(SELECT ARRAY[p.start_ms,p.end_ms] FROM video_parts p
                              WHERE p.task_id=t.id AND p.status='READY' ORDER BY p.start_ms),
-                       v.source_type,c.current_video_id=v.id
+                       v.source_type,c.current_video_id=v.id,
+                       CASE WHEN t.started_at IS NULL THEN NULL WHEN t.finished_at IS NOT NULL THEN round(extract(epoch FROM (t.finished_at-t.started_at))*1000)::bigint WHEN t.status='PAUSED' THEN round(extract(epoch FROM (t.updated_at-t.started_at))*1000)::bigint ELSE NULL END AS parse_ms
                 FROM latest t JOIN videos v ON v.id=t.video_id
                 JOIN conversations c ON c.id=t.conversation_id
                 JOIN users u ON u.id=c.user_id
@@ -242,7 +243,7 @@ class TaskRepository:
             """,
                 (video_id, conversation_id),
             ).fetchone()
-            reuse = previous and previous[1] not in ("FAILED", "CANCELLED") and previous[2] == fingerprint
+            reuse = previous and previous[1] not in ("FAILED", "CANCELLED", "PAUSED") and previous[2] == fingerprint
             task_id = previous[0] if reuse else uuid4()
             if not reuse:
                 db.execute(
@@ -299,7 +300,7 @@ class TaskRepository:
         )
         with connection() as db:
             db.execute(
-                f"UPDATE video_tasks SET {assignments},updated_at=now() WHERE id=%s AND status<>'CANCELLED'",
+                f"UPDATE video_tasks SET {assignments},updated_at=now() WHERE id=%s AND status NOT IN ('CANCELLED','PAUSED')",
                 (*fields.values(), task_id),
             )
 

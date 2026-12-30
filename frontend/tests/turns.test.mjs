@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { conversationRows } from '../src/turns.ts'
+import { conversationRows, evidenceChips } from '../src/turns.ts'
 
 const q = {
   id: 'q',
@@ -99,4 +99,20 @@ test('自动抽帧时展示视觉处理进度', () => {
   const frames = { ...video, current_stage: 'ANALYZING_FRAMES' }
   const [, reply] = conversationRows([q], [frames])
   assert.match(reply.content, /正在分析画面与文字.*2 \/ 4/)
+})
+
+test('回答证据转换为带类型与起点的引用条', () => {
+  const videos = [{ id: 'v1' }, { id: 'v2' }]
+  const chips = evidenceChips(
+    [
+      { video_id: 'v1', type: 'ASR', start_ms: 133000, end_ms: 140500 },
+      { video_id: 'v2', type: 'FRAME', start_ms: 65000, end_ms: 65000 },
+      { video_id: 'unknown', type: 'OCR', start_ms: 3661000, end_ms: 3662000 },
+    ],
+    videos,
+  )
+  assert.deepEqual(chips[0], { label: '语音', time: '02:13', detail: '视频 1 · 语音 02:13–02:20' })
+  assert.deepEqual(chips[1], { label: '画面', time: '01:05', detail: '视频 2 · 画面 01:05' })
+  assert.equal(chips[2].detail, '视频 · 画面文字 01:01:01–01:01:02')
+  assert.deepEqual(evidenceChips(undefined, videos), [])
 })

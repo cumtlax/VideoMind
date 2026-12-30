@@ -35,11 +35,22 @@ const html = computed(() => renderMarkdown(props.source, props.summary))
 .prose li + li { margin-top: 0.48em }
 .prose li::marker { color: var(--main); font-weight: 600 }
 .prose :is(p, li) { text-wrap: pretty }
+.prose > p:first-child {
+  color: var(--ink);
+}
 .prose blockquote {
-  border-inline-start: 3px solid #a6cfbd;
-  padding-inline-start: 0.85em;
-  color: #526960;
-  font-size: 0.91em;
+  border-inline-start: 3px solid #7fbfa5;
+  border-radius: 0 8px 8px 0;
+  background: var(--wash);
+  padding: 0.55em 0.9em;
+  color: #405e56;
+  font-size: 0.93em;
+}
+.prose :is(ul, ol) {
+  padding-inline-start: 1.4em;
+}
+.prose li + li {
+  margin-top: 0.35em;
 }
 .prose a {
   display: inline;

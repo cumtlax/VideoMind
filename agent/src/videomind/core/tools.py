@@ -17,7 +17,7 @@ from videomind.context.session import (
     progress,
 )
 from videomind.core.runtime import MeteredModel
-from videomind.generation.overview import reviewed_summary, write_note
+from videomind.generation.overview import reviewed_summary, summary_history
 from videomind.generation.visualization import Visualization, prepare_visualization
 from videomind.storage.repositories import (
     SegmentRepository,
@@ -174,33 +174,16 @@ def build_tools(ctx: ToolContext):
 
     @tool
     def create_output(
-        type: Literal["summary", "note"],
+        type: Literal["summary"] = "summary",
         video_id: str = "",
-        title: str = "",
-        content: str = "",
         partial: bool = False,
         compact: bool = False,
         focus: str = "",
     ) -> str:
-        """summary 自动读取全片字幕、转写及无人声区间的画面资料，按用户的范围、格式和引用要求汇总并复核。多视频分别概括时 focus 仅填当前视频的主题或格式要求，不能重复其他视频的问题。无需提前读取字幕。要求一句话、限定字数或仅正文时 compact=true，隐藏标题和时间点。partial 仅用于明确要求总结已解析部分。note 写 Markdown 笔记。"""
+        """summary 自动读取全片字幕、转写及无人声区间的画面资料，按用户的范围、格式和引用要求汇总并复核。多视频分别概括时 focus 仅填当前视频的主题或格式要求，不能重复其他视频的问题。无需提前读取字幕。要求一句话、限定字数或仅正文时 compact=true，隐藏标题和时间点。partial 仅用于明确要求总结已解析部分。"""
         row = ctx.select(video_id)
         ctx.touched.add(row.id)
         ctx.prepare_output(row, type, partial)
-        if type == "note":
-            refs = ctx.note_sources(row)
-            path = write_note(
-                ctx.model,
-                ctx.question,
-                ctx.output_dir / "notes",
-                row.title,
-                title,
-                content,
-                list(refs.values()),
-            )
-            ctx.output_keys.update(refs)
-            ctx.files.append(path.resolve())
-            return "已生成 Markdown 笔记，程序会显示实际路径。"
-
         records = SegmentRepository().transcript(ctx.conversation_id, row.task_id, include_visual=True)
         if not records:
             return "暂无可用字幕、转写或画面资料，无法生成。"
@@ -231,6 +214,7 @@ def build_tools(ctx: ToolContext):
             request,
             video_id=row.id if isinstance(ctx.model, MeteredModel) else None,
             scope=(str(ctx.conversation_id), str(row.task_id), row.status),
+            history=summary_history(ctx.visible_turns, row, ctx.question) if not ctx.summary_slots else (),
         )
         if ctx.select(str(row.id)).task_id != row.task_id:
             raise ValueError("总结期间视频任务已变更，请重试")

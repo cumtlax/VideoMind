@@ -29,7 +29,6 @@ class Message(BaseModel):
     trace_id: str | None = None
     usage: UsageResponse | None = None
     evidence: list
-    files: list[str]
     visualizations: list[Visualization]
     tools: list[dict]
     steps: list[dict]
@@ -53,3 +52,4 @@ class Video(BaseModel):
     current_stage: str | None
     total_parts: int
     completed_parts: int
+    parse_ms: int | None = None

@@ -117,15 +117,6 @@ class Workspace:
                 (self.owner, self.owner, conversation_id, video_id),
             ).fetchone()
 
-    def files(self, conversation_id, turn_id):
-        with connection() as db:
-            row = db.execute(
-                """SELECT m.artifacts FROM messages m JOIN conversations c ON c.id=m.conversation_id
-                   WHERE c.user_id=%s AND c.id=%s AND m.turn_id=%s AND m.role='ASSISTANT'""",
-                (self.owner, conversation_id, turn_id),
-            ).fetchone()
-        return row[0] if row else []
-
     def owns_conversation(self, conversation_id: UUID) -> bool:
         return self.get(conversation_id) is not None
 
@@ -134,7 +125,8 @@ class Workspace:
             return cur.execute(
                 """SELECT v.id AS video_id,v.source_type,v.title,
                           v.duration_ms,t.id AS task_id,t.status,t.current_stage,t.total_parts,
-                          t.completed_parts,t.error_message,t.created_at,t.updated_at
+                          t.completed_parts,t.error_message,t.created_at,t.updated_at,
+                          CASE WHEN t.started_at IS NULL THEN NULL WHEN t.finished_at IS NOT NULL THEN round(extract(epoch FROM (t.finished_at-t.started_at))*1000)::bigint WHEN t.status='PAUSED' THEN round(extract(epoch FROM (t.updated_at-t.started_at))*1000)::bigint ELSE NULL END AS parse_ms
                    FROM videos v JOIN video_tasks t ON t.video_id=v.id
                    JOIN conversations c ON c.id=t.conversation_id
                    WHERE v.id=%s AND c.user_id=%s AND v.owner_id=%s
@@ -149,7 +141,8 @@ class Workspace:
                 """WITH latest AS (
                        SELECT DISTINCT ON (v.id) v.id AS video_id,v.title,v.source_type,
                               v.duration_ms,t.id AS task_id,t.status,t.current_stage,
-                              t.total_parts,t.completed_parts,t.error_message,t.created_at,t.updated_at
+                              t.total_parts,t.completed_parts,t.error_message,t.created_at,t.updated_at,
+                              CASE WHEN t.started_at IS NULL THEN NULL WHEN t.finished_at IS NOT NULL THEN round(extract(epoch FROM (t.finished_at-t.started_at))*1000)::bigint WHEN t.status='PAUSED' THEN round(extract(epoch FROM (t.updated_at-t.started_at))*1000)::bigint ELSE NULL END AS parse_ms
                        FROM videos v JOIN video_tasks t ON t.video_id=v.id
                        JOIN conversations c ON c.id=t.conversation_id
                        WHERE v.owner_id=%s AND c.user_id=%s
@@ -166,7 +159,34 @@ class Workspace:
                    FROM videos v, conversations c
                    WHERE t.id=%s AND t.video_id=%s AND v.id=t.video_id AND c.id=t.conversation_id
                      AND v.owner_id=%s AND c.user_id=%s
-                     AND t.status IN ('PENDING','RETRYING','PARTIAL')""",
+                     AND t.status IN ('PENDING','RETRYING','PARTIAL','PAUSED')""",
+                (task_id, video_id, self.owner, self.owner),
+            )
+            return updated.rowcount == 1
+
+    def pause_video(self, video_id: UUID, task_id: UUID) -> bool:
+        with connection() as db:
+            updated = db.execute(
+                """UPDATE video_tasks t SET status='PAUSED', current_stage='PAUSED',
+                          updated_at=now()
+                   FROM videos v, conversations c
+                   WHERE t.id=%s AND t.video_id=%s AND v.id=t.video_id AND c.id=t.conversation_id
+                     AND v.owner_id=%s AND c.user_id=%s
+                     AND t.status IN ('PENDING','PROCESSING','PARTIAL','RETRYING')""",
+                (task_id, video_id, self.owner, self.owner),
+            )
+            return updated.rowcount == 1
+
+    def resume_video(self, video_id: UUID, task_id: UUID) -> bool:
+        with connection() as db:
+            updated = db.execute(
+                """UPDATE video_tasks t SET status='PENDING', current_stage='PREPARING',
+                          delivery_state='PENDING', next_retry_at=NULL, error_message=NULL,
+                          updated_at=now()
+                   FROM videos v, conversations c
+                   WHERE t.id=%s AND t.video_id=%s AND v.id=t.video_id AND c.id=t.conversation_id
+                     AND v.owner_id=%s AND c.user_id=%s
+                     AND t.status='PAUSED'""",
                 (task_id, video_id, self.owner, self.owner),
             )
             return updated.rowcount == 1

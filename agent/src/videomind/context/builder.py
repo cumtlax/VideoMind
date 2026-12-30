@@ -100,6 +100,7 @@ class History:
         self.store, self.policy, self.model = store, policy, model
         self.version = store.version()
         self.visible = set()
+        self.visible_turns = ()
         self.previous_question = ""
         self.auto_attempted = False
         self.before = None
@@ -108,6 +109,7 @@ class History:
         scope = sorted(set(scope))
         policy = self.policy
         self.visible.clear()
+        self.visible_turns = ()
         self.previous_question = ""
         if not policy.enabled() or (manual and policy.mode == "off"):
             return [], "上下文压缩或历史注入已关闭。"
@@ -181,6 +183,7 @@ class History:
                 count += 1
             if count == MAX_RECALL:
                 break
+        self.visible_turns = tuple(t for t in turns if str(t.id) in self.visible)
         if self.model.context.trace:
             cost = sum(message_cost(m) for m in result)
             note = f"{note} 历史估算 {cost} tokens，摘要覆盖 {len(covered)} 轮，回查 {count} 轮。"

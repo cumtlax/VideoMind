@@ -58,7 +58,7 @@ def messages(space: Workspace, conversation_id: UUID, limit: int, offset: int):
                     row["content"] = "在线视频"
         else:
             row.pop("upload_status", None)
-        row["content"], row["files"] = display(row["content"], artifacts)
+        row["content"] = display(row["content"], artifacts)
         row["usage"] = stored_usage(artifacts)
         row["visualizations"] = visualizations(artifacts)
         execution = next((item for item in artifacts if "steps" in item), {})

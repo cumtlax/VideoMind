@@ -161,7 +161,7 @@ class MeteredModel:
         # 仅对已验证的直连服务切换模式，生成和独立核验分别计量。
         fast = (self.fast and self.schema > 0) or (
             stage in {"plan", "intent", "conversation", "discuss", "chat_review", "analysis_review",
-                      "summary", "summary_review", "consistency", "gaps",
+                      "summary", "summary_rewrite", "summary_review", "consistency", "gaps",
                       "fact_check", "repair_facts", "query_rewrite", "correct", "repair", "frame_retry"}
             and supports_fast(model)
         )

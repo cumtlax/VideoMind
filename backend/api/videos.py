@@ -48,3 +48,13 @@ def video(video_id: UUID, space: Owned, task_id: UUID | None = None):
 @router.delete("/{video_id}", status_code=204)
 def cancel(video_id: UUID, space: Owned, task_id: UUID | None = None):
     return video_service.cancel(space, video_id, task_id)
+
+
+@router.post("/{video_id}/pause", response_model=VideoInfo)
+def pause(video_id: UUID, space: Owned, task_id: UUID | None = None):
+    return video_service.pause(space, video_id, task_id)
+
+
+@router.post("/{video_id}/resume", response_model=VideoInfo)
+def resume(video_id: UUID, space: Owned, task_id: UUID | None = None):
+    return video_service.resume(space, video_id, task_id)

@@ -133,11 +133,15 @@ class VideoWorkflow:
                     by_part.setdefault(first, []).append(cue)
                     for i in range(first, (round(cue.end * 1000)-1)//self.PART_MS+1):
                         coverage.setdefault(i, []).append(cue)
-        def stopped():
+        def stop_reason():
             if not isinstance(self.tasks, TaskRepository):
-                return False
+                return None
             task = self.tasks.progress(task_id)
-            return not task or task.status == "CANCELLED"
+            if not task:
+                return "CANCELLED"
+            if task.status in ("CANCELLED", "PAUSED"):
+                return task.status
+            return None
 
         workers = min(4, setting("ASR_CONCURRENCY", 2, 1)) if stream and not cues.remote else 1
         queue = {}
@@ -161,8 +165,8 @@ class VideoWorkflow:
         try:
             for number, retry in schedule():
                 start, end = ranges[number]
-                if stopped():
-                    return WorkflowResult(task_id, video_id, "CANCELLED", len(ranges), completed, count, indexed)
+                if reason := stop_reason():
+                    return WorkflowResult(task_id, video_id, reason, len(ranges), completed, count, indexed)
                 existing = self.parts.get(task_id, number) if hasattr(self.parts, "get") else None
                 if existing and existing[4] == "READY":
                     completed += 1
@@ -188,8 +192,8 @@ class VideoWorkflow:
                             rows = transcribe(number)
                     else:
                         rows = by_part.get(number, [])
-                    if stream and stopped():
-                        return WorkflowResult(task_id, video_id, "CANCELLED", len(ranges), completed, count, indexed)
+                    if stream and (reason := stop_reason()):
+                        return WorkflowResult(task_id, video_id, reason, len(ranges), completed, count, indexed)
                     drafts = self.analyzer.transcript_segments(rows)
                     if visual:
                         # 外部字幕可能跨越 90 秒边界，上一段延续过来的字幕也算覆盖。
@@ -197,8 +201,8 @@ class VideoWorkflow:
                         if times:
                             self.tasks.update(task_id, current_stage="ANALYZING_FRAMES")
                             samples = visual_segments(video, times)
-                            if stopped():
-                                return WorkflowResult(task_id, video_id, "CANCELLED", len(ranges), completed, count, indexed)
+                            if reason := stop_reason():
+                                return WorkflowResult(task_id, video_id, reason, len(ranges), completed, count, indexed)
                             drafts.extend(samples)
                     if number == 0 and isinstance(self.tasks, TaskRepository):
                         title = info.metadata.get("title") or getattr(info.source, "stem", None)
@@ -259,6 +263,8 @@ class VideoWorkflow:
             raise BlockError(f"第 {number + 1} 段补偿失败（共 {len(failures)} 段）：{reason}")
         if isinstance(self.segments, SegmentRepository):
             count = self.segments.count_for_task(task_id)
+        if reason := stop_reason():
+            return WorkflowResult(task_id, video_id, reason, len(ranges), completed, count, indexed)
         self.tasks.update(
             task_id,
             status="READY",

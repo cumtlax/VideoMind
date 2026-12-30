@@ -19,6 +19,7 @@ class SessionVideo:
     coverage: list
     source_type: str
     current: bool
+    parse_ms: int | None = None
 
 
 @dataclass(frozen=True)
