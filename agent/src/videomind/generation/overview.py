@@ -135,7 +135,7 @@ def merge_messages(question, groups, evidence, available):
 
 
 def verify(raw, seen):
-    data = parse(raw)
+    data = parse(raw, singleton=True)
     items = data.get("claims", [data])
     if isinstance(items, list):
         for claim in items:
@@ -174,7 +174,7 @@ class _Drafts:
             [
                 self.scope,
                 os.getenv("MODEL"),
-                os.getenv("BASE_URL"),
+                os.getenv("DASHSCOPE_WORKSPACE_ID"),
                 [m.content for m in messages],
                 [(c.id, c.start, c.end, c.text) for c in refs.values()],
             ],

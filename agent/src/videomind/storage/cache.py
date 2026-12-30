@@ -203,7 +203,7 @@ def managed(kind, relative):
         return bool(re.fullmatch(r"frame-\d+\.jpg|vision-[a-f0-9]{64}\.json", relative))
     return bool(
         re.fullmatch(
-            r"summary-[a-f0-9]{24}\.json|embedded\.srt|captions-[\w-]+\.srt|cloud-v[123]-[\w-]+\.srt|scenes\.json|frame-[\d.]+\.jpg"
+            r"asr-[a-f0-9]{64}\.json|summary-[a-f0-9]{24}\.json|embedded\.srt|captions-[\w-]+\.srt|cloud-v[123]-[\w-]+\.srt|scenes\.json|frame-[\d.]+\.jpg"
             r"|segments-[a-f0-9]{24}/(?:generation|[a-f0-9]{1,32}/(?:\d+\.json|block-\d+-\d+(?:-\d+)?\.json|complete\.srt))",
             relative,
         )

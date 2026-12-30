@@ -12,6 +12,8 @@ from pydantic import ValidationError
 
 from videomind.context.session import VideoNotice
 from videomind.core.evidence import PrefetchedEvidence
+from videomind.core.resources import CapacityTimeout
+from videomind.core.runtime import service_error
 from videomind.core.telemetry import measure, tool_progress
 from videomind.generation.overview import SummaryValidationError
 from videomind.workflow.coverage import AwaitVideo
@@ -58,6 +60,23 @@ class ToolExecutor:
         self.read_rounds = 0
         self.evidence_rounds = 0
         self.reads_closed = False
+        self.frame_failures = 0
+        self.no_progress = 0
+
+    def _signature(self, name, args):
+        schema = getattr(self.by_name[name], "args_schema", None)
+        if name in EVIDENCE_TOOLS and isinstance(schema, type) and hasattr(schema, "model_validate"):
+            args = schema.model_validate(args).model_dump()
+            if name == "search_video":
+                args["query"] = args["query"].strip()
+                keys = args.pop("video_ids") or [""]
+            else:
+                keys = [args.pop("video_id")]
+            targets = [self.context.select(k) for k in dict.fromkeys(keys)]
+            args["tasks"] = [(str(r.id), str(r.task_id)) for r in targets]
+            if name == "get_frames":
+                args["timestamps"] = list(dict.fromkeys(args["timestamps"]))
+        return (self.context.current_video_id, name, json.dumps(args, sort_keys=True))
 
     def prefetch(self, request, turns):
         ctx = self.context
@@ -85,6 +104,10 @@ class ToolExecutor:
 
     def after_calls(self, calls, turns, client):
         ctx = self.context
+        if self.no_progress >= 2 or self.frame_failures >= 2:
+            turns.append(HumanMessage(content="请只依据已有资料回答，无法核实的部分说明缺失；字幕不能证明画面。"))
+            self.reads_closed = True
+            return ctx.model
         if any(c["name"] == "get_frames" for c in calls) and any(k.startswith("F") for k in ctx.seen):
             turns.append(
                 HumanMessage(
@@ -137,7 +160,7 @@ class ToolExecutor:
                     for k in ctx.seen.keys() - before
                     if k in ctx.refs
                 }
-                if name == "create_output" and args.get("type") == "summary":
+                if name == "create_output" and args.get("type", "summary") == "summary":
                     event["summary_refs"] = {
                         k: {**ctx.refs[k], "text": text} for k, text in ctx.summary_quotes.items()
                     }
@@ -148,7 +171,7 @@ class ToolExecutor:
         requests = [
             c["args"]
             for c in calls
-            if c["name"] == "create_output" and c["args"].get("type") == "summary"
+            if c["name"] == "create_output" and c["args"].get("type", "summary") == "summary"
         ]
         if len(requests) > 1:
             targets = {}
@@ -165,21 +188,17 @@ class ToolExecutor:
         reads_closed = self.reads_closed
         ctx = self.context
         summaries = set()
+        initially_seen = len(ctx.seen)
         self._prepare_summaries(calls)
         for index, call in enumerate(calls):
             name, args = call["name"], call["args"]
             if self.trace:
                 self.trace("工具", name)
-            signature = (
-                ctx.current_video_id,
-                name,
-                json.dumps(args, sort_keys=True),
-            )
             result_id = uuid4().hex
             target = None
             before = set(ctx.seen)
             try:
-                if name == "create_output" and args.get("type") == "summary":
+                if name == "create_output" and args.get("type", "summary") == "summary":
                     video_key = args.get("video_id") or ""
                     if not isinstance(video_key, str):
                         raise ValueError("请使用字符串形式的视频编号")
@@ -191,8 +210,17 @@ class ToolExecutor:
                     if key in summaries:
                         continue
                     summaries.add(key)
-                if name not in self.by_name or signature in executed:
-                    raise ValueError("工具不可用或已执行，请换用其他参数或结束")
+                if name not in self.by_name:
+                    raise ValueError("工具不可用")
+                if name == "get_frames" and self.frame_failures >= 2:
+                    messages.append(ToolMessage(content="画面服务暂不可用，请依据已读取的资料回答。",
+                                                tool_call_id=call["id"], id=result_id))
+                    continue
+                signature = self._signature(name, args)
+                if signature in executed:
+                    messages.append(ToolMessage(content="相同请求已执行，请参考之前的结果，不再重试。",
+                                                tool_call_id=call["id"], id=result_id))
+                    continue
                 # 字幕读取达到上限后，抽帧仍受独立预算约束。
                 if reads_closed and name in READ_TOOLS:
                     messages.append(
@@ -208,7 +236,7 @@ class ToolExecutor:
                 result, summary_count = self._invoke(result_id, call, action, before)
                 if (
                     name == "create_output"
-                    and args.get("type") == "summary"
+                    and args.get("type", "summary") == "summary"
                     and len(ctx.summaries) == summary_count
                 ):
                     if len(calls) == 1:
@@ -228,10 +256,16 @@ class ToolExecutor:
                     and (args.get("finish") is True or (action == "duration" and not ctx.touched))
                 ):
                     return result
-            except OpenAIError as exc:
+            except (OpenAIError, CapacityTimeout) as exc:
+                if name == "create_output" and ctx.summary_slots and target:
+                    ctx.summary_slots[target.id] = "该视频的摘要请求失败，请稍后重试。"
+                    self.tool_log.append({"tool": name, "action": "summary", "result": ctx.summary_slots[target.id]})
+                    continue
                 if name != "get_frames":
                     raise
-                ctx.notice = f"视觉服务请求失败（{type(exc).__name__}），请检查服务配置或稍后重试。"
+                self.frame_failures += 2 if getattr(exc, "status_code", None) in (401, 403, 404, 429) else 1
+                ctx.notice = ("视觉请求繁忙，请稍后重试。" if isinstance(exc, CapacityTimeout)
+                              else service_error(exc, "视觉模型"))
                 if len(calls) == 1 and not ctx.pinned and not ctx.seen:
                     return ctx.notice
                 result = ctx.notice
@@ -250,6 +284,7 @@ class ToolExecutor:
                 ValueError,
             ) as exc:
                 if name == "get_frames":
+                    self.frame_failures += 1
                     ctx.notice = (
                         "等待画面缓存超时，请稍后重试。"
                         if isinstance(exc, Timeout)
@@ -257,7 +292,7 @@ class ToolExecutor:
                         if isinstance(exc, subprocess.TimeoutExpired)
                         else "未能读取指定画面，请检查视频来源、时间点和视觉服务配置。"
                     )
-                if name == "create_output" and args.get("type") == "summary":
+                if name == "create_output" and args.get("type", "summary") == "summary":
                     reason = (
                         "总结原文复核未通过，暂时无法提供可靠概括。"
                         if isinstance(exc, SummaryValidationError)
@@ -283,4 +318,6 @@ class ToolExecutor:
                 if self.trace:
                     self.trace("工具失败", name, type(exc).__name__)
             messages.append(ToolMessage(content=result, tool_call_id=call["id"], id=result_id))
+        if all(c["name"] in EVIDENCE_TOOLS for c in calls):
+            self.no_progress = self.no_progress + 1 if len(ctx.seen) == initially_seen else 0
         return None

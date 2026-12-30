@@ -22,7 +22,6 @@ from videomind.video.transcription import (
     recognize,
     request_block,
 )
-from videomind.video.vad import no_speech
 
 
 def duration_of(value):
@@ -50,7 +49,6 @@ class Segments:
         self.count = math.ceil(duration / STEP)
         self.model_name = model_name
         self.remote = track is not None
-        self.detect_speech = False
         identity = json.dumps(["fun-asr-http-v2", ASR_VERSION, duration, STEP, model_name, track])
         root = folder / ("segments-" + sha256(identity.encode()).hexdigest()[:24])
         root.mkdir(parents=True, exist_ok=True)
@@ -133,7 +131,7 @@ class Segments:
                     return rows
             except (ValueError, KeyError, OSError, TypeError, AttributeError):
                 pass
-        if self.detect_speech and no_speech(pcm, rate):
+        if not any(pcm):
             logging.getLogger(__name__).info(
                 "%s 未检测到人声，跳过语音转写", stamp(self.bounds(number)[0] + offset / rate)
             )
@@ -145,7 +143,7 @@ class Segments:
             split = True
         if not split or samples <= chunk:
             try:
-                rows = request_block(pcm, rate, self.model_name)
+                rows = request_block(pcm, rate, self.model_name, folder=self.folder.parent.parent)
                 split = False
             except AudioRejected as exc:
                 position = stamp(self.bounds(number)[0] + offset / rate)

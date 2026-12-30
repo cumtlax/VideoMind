@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
 from videomind.storage.repositories import SegmentRepository, VideoRepository
@@ -57,7 +58,7 @@ def visual_segments(video, times):
                         metadata={"origin": origin, "sample": "no_speech"},
                     )
                 )
-    if {r.start_ms for r in drafts if r.segment_type == "FRAME_DESCRIPTION"} != {
+    if {r.start_ms for r in drafts} != {
         round(t * 1000) for t in times
     }:
         raise ValueError("未能取得全部采样画面，请检查视频来源或视觉服务")
@@ -80,6 +81,10 @@ class ContentAnalyzer:
             for cue in cues
             if cue.text.strip()
         ]
+
+
+class ScreenText(str):
+    """纯 OCR 观察。保留字符串接口，但不能升级为视觉描述。"""
 
 
 def frame_evidence(row, times):
@@ -111,6 +116,12 @@ def frame_evidence(row, times):
             ]
             ids = segments.write_batch(row.id, part, records)
             if ids:
-                IndexService().index(ids, [r[3] for r in records])
-        label = "OCR 连接失败，画面文字未经独立核实" if ocr is None else ocr or "未识别到文字"
+                try:
+                    IndexService().index(ids, [r[3] for r in records])
+                except (ValueError, RuntimeError, OSError) as exc:
+                    logging.getLogger(__name__).warning("画面向量暂不可用，保留原始证据 (%s)", type(exc).__name__)
+        if not description:
+            yield t, ScreenText(ocr)
+            continue
+        label = "文字识别不可用，画面文字未经独立核实" if ocr is None else ocr or "未识别到文字"
         yield t, f"画面描述：{description}  OCR：{label}"

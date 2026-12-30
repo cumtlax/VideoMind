@@ -180,6 +180,10 @@ def _math_mask(text):
 
 def quantities(text):
     raw = normalize("NFKC", text).replace("−", "-")
+    # ASR 的中文负号与公式中的减号等价，不允许负数为同值正数作证。
+    raw = re.sub(r"负\s*([零一二三四五六七八九])(?![零一二三四五六七八九十百千万亿])",
+                 lambda m: "-" + m[1].translate(_CN_DIGITS), raw)
+    raw = re.sub(r"负\s*(?=\d)", "-", raw)
     raw = _LIST_NUMBER.sub(r"\1", raw)
     raw = _CN_UNIT.sub(lambda m: m.group(1).translate(_CN_DIGITS), raw)
     text = TIME.sub(" ", LABEL.sub(" ", raw))

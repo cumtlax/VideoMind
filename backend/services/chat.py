@@ -7,7 +7,7 @@ from filelock import Timeout
 from openai import APIError
 from pydantic import ValidationError
 from videomind.core.resources import CapacityTimeout
-from videomind.core.runtime import Usage
+from videomind.core.runtime import Usage, service_error
 from videomind.core.telemetry import observe_progress
 from videomind.generation.visualization import Visualization
 from videomind.service import ChatReply, ChatService
@@ -92,7 +92,9 @@ def run_answer(conversation_id: UUID, body: AskRequest, progress=None):
         raise
     except ValueError:
         raise ServiceError(400, "回答未能完成，请检查模型配置或重新提问") from None
-    except (APIError, OSError, RuntimeError) as exc:
+    except APIError as exc:
+        raise ServiceError(503, service_error(exc)) from None
+    except (OSError, RuntimeError) as exc:
         raise ServiceError(503, f"暂时无法完成回答（{type(exc).__name__}）") from None
     return ask_response(reply)
 

@@ -91,7 +91,7 @@ def main():
     work = root / "evaluation" / "question-cache"
     work.mkdir(parents=True, exist_ok=True)
     tasks = list(jobs(videos, plan, lambda path, t: cache.local_frame(path, t, extract)))
-    model = os.getenv("VIDEOMIND_EXAM_MODEL") or os.getenv("DASHSCOPE_VLM_MODEL") or "qwen3-vl-plus"
+    model = os.getenv("VIDEOMIND_EXAM_MODEL") or os.getenv("DASHSCOPE_VLM_MODEL") or "qwen4-max"
     print(f"{model} · {len(videos)} 个视频 · {len(tasks)} 批 · {work}", flush=True)
     if args.check:
         return

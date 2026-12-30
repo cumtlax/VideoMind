@@ -1,6 +1,6 @@
 # VideoMind 容器版
 
-在仓库根目录执行命令。使用 Docker Desktop 的 Linux 容器和 Docker Compose v2 或更新版本。容器内已经安装 Python、uv、Node.js、FFmpeg 和 FFprobe。首次构建要能访问镜像仓库、Debian、PyPI 和 npm。首次缺少 E5 时还需要访问 Hugging Face。
+在仓库根目录执行命令。使用 Docker Desktop 的 Linux 容器和 Docker Compose v2 或更新版本。容器内已经安装 Python、uv、Node.js、FFmpeg 和 FFprobe。首次构建要能访问镜像仓库、Debian、PyPI 和 npm。
 
 ## 启动
 
@@ -14,8 +14,8 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 
 |字段|用途|
 |---|---|
-|API_KEY、BASE_URL、MODEL|主模型。容器中的 localhost 指向容器自己，宿主机上的兼容接口可使用 host.docker.internal|
-|DASHSCOPE_API_KEY|百炼 ASR、视觉与 OCR，按实际调用计费|
+|MODEL|默认 deepseek-v4.1-flash，Agent 使用北京地域的百炼兼容接口|
+|DASHSCOPE_API_KEY|北京地域统一密钥，问答、向量、重排、音频与画面按实际调用计费|
 |VIDEOMIND_JWT_SECRET|独立随机密钥，至少 32 字节|
 |RABBITMQ_DEFAULT_USER、RABBITMQ_DEFAULT_PASS|容器内新队列的初始账号和密码，用户名不要用 guest|
 |VIDEOMIND_DOCKER_DB_PASSWORD|容器版 PostgreSQL 应用角色的初始密码，与本地数据库分开|
@@ -35,7 +35,7 @@ docker compose -f compose.stack.yaml up -d --build --wait
 
 ## 服务与存储
 
-整套部署使用独立项目 videomind-stack。Vue 由 Nginx 提供静态文件，FastAPI 和 Worker 复用同一个应用镜像，以非 root 用户运行。只有网关映射到 127.0.0.1。bootstrap 负责建表、校验模型及预热分词表，正常完成后显示 Exited (0)。仅 bootstrap 以只读方式挂载本地 .videomind/models，已校验的 E5 和 VAD 权重可复用，不读取旧视频缓存。
+整套部署使用独立项目 videomind-stack。Vue 由 Nginx 提供静态文件，FastAPI 和 Worker 复用同一个应用镜像，以非 root 用户运行。只有网关映射到 127.0.0.1。bootstrap 负责建表及预热分词表，正常完成后显示 Exited (0)。已有视频可执行 `docker compose -f compose.stack.yaml exec api python main.py --reindex` 补建云端向量。
 
 |项目卷|内容|
 |---|---|
@@ -59,4 +59,4 @@ docker compose -f compose.stack.yaml down
 
 最后一条停止并移除容器和项目网络，保留四个数据卷。不要给 down 加 -v。再次执行启动命令即可恢复。更新代码时建议先等待活动任务完成，再执行 down 和启动命令。已有安装升级前请备份数据库、runtime 和 notes。只想运行原本的本地开发环境时，仍使用根目录的 docker compose up -d rabbitmq 和 uv run --locked python -m scripts.serve。
 
-若 bootstrap 下载模型失败，可将 E5 的 tokenizer.json 和 model_quantized.onnx 放在宿主机 .videomind/models/multilingual-e5-small 下重试，启动时会检查固定哈希。若网关提示未就绪，请先检查 bootstrap 的退出码，再核对 API 和 Worker 日志。默认配置面向本机使用，公网发布前另行配置 TLS 和访问策略。
+若网关提示未就绪，请先检查 bootstrap 的退出码，再核对 API 和 Worker 日志。默认配置面向本机使用，公网发布前另行配置 TLS 和访问策略。

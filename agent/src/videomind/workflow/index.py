@@ -1,8 +1,8 @@
-"""按段增量建立 E5 索引，支持已有资料离线补建。"""
+"""按段增量建立百炼索引，支持已有资料增量补建。"""
 
 from hashlib import sha256
 
-from videomind.rag.e5 import MODEL, encode
+from videomind.rag.embedding import BATCH, DIM, encode, model_id
 from videomind.storage.repositories import VectorRepository
 
 
@@ -17,13 +17,13 @@ class IndexService:
         }
         if not items:
             return 0
-        existing = self.vectors.hashes(list(items), MODEL)
+        existing = self.vectors.hashes(list(items), model_id(), DIM)
         missing = [sid for sid, (_, digest) in items.items() if existing.get(sid) != digest]
-        for start in range(0, len(missing), 64):
-            ids = missing[start : start + 64]
+        for start in range(0, len(missing), BATCH):
+            ids = missing[start : start + BATCH]
             matrix = encode([items[sid][0] for sid in ids])
             self.vectors.write_batch(
-                MODEL, [(sid, items[sid][1], v) for sid, v in zip(ids, matrix, strict=True)]
+                model_id(), [(sid, items[sid][1], v) for sid, v in zip(ids, matrix, strict=True)]
             )
         return len(missing)
 

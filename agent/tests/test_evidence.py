@@ -62,7 +62,7 @@ class EvidenceTests(unittest.TestCase):
         self.records.return_value = [(uuid4(), "SUBTITLE", 0, 8000, "最多20个连接，不允许重试。")]
 
     def followup(self, question, *replies, prior="怎么设置？", answer="还没能确认。"):
-        memory = Mock(previous_question=prior, visible=set())
+        memory = Mock(previous_question=prior, visible=set(), visible_turns=())
         memory.build.return_value = ([
             HumanMessage(content=prior, id="vm-q-0"),
             AIMessage(content=answer, id="vm-a-0"),
@@ -186,6 +186,133 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_answer(self.model, "这样对吗？", {"opinion": "视频中如此。"}, self.ctx, mode="opinion", final=True)
 
+    def test_knowledge_skips_tools_and_video_history_even_with_stray_query(self):
+        answer = self.followup(
+            "介绍一下它", {"mode": "knowledge", "query": "误填", "subject": "数据库产品"},
+            AIMessage(content="**数据库产品**用于管理数据。"), answer="无关的片中故事",
+        )
+        self.assertIn("**数据库产品**", answer)
+        messages = self.model.invoke.call_args.args[0]
+        self.assertNotIn("无关的片中故事", str(messages))
+        self.assertNotIn("连接池", str(messages))
+        self.assertIn("数据库产品", str(messages))
+        self.assertEqual(self.model.invoke.call_count, 2)
+        self.model.bind_tools.assert_not_called()
+        self.records.assert_not_called()
+        self.assertFalse(self.agent.evidence)
+
+    def test_plain_response_rejects_internal_citations_and_retries_once(self):
+        bad = AIMessage(content='[{"answer":"虚构","sources":[{"id":"S0001"}]}]')
+        answer = self.followup("什么是数据库", [{"mode": "knowledge"}], bad, bad)
+        self.assertIn("可读", answer)
+        self.assertNotIn("视频", answer)
+        self.assertEqual(self.model.invoke.call_count, 3)
+
+    def test_explicit_targets_override_a_one_video_summary(self):
+        self.records.side_effect = [
+            [(uuid4(), "ASR", 0, 1200, t)] for t in ("连接复用。", "等待超时。")
+        ]
+        answer = self.followup(
+            "分别概括视频1和视频2。", {"mode":"summary", "video":1, "compact":True},
+            {"answer":"连接复用。","sources":[{"id":"S0001"}]}, {"verdict":"supported"},
+            {"answer":"等待超时。","sources":[{"id":"S0001"}]}, {"verdict":"supported"},
+        )
+        self.assertIn("视频 1 · 连接池\n连接复用。", answer)
+        self.assertIn("视频 2 · 超时\n等待超时。", answer)
+        self.assertEqual([r["task_id"] for r in self.agent.evidence], [str(r.task_id) for r in self.rows])
+
+    def test_bound_comparison_keys_must_cover_exact_set(self):
+        from videomind.core.planner import plan_comparison
+
+        for data, expected in [
+            ({"1":"开头", "2":"结尾"}, {1:"开头", 2:"结尾"}),
+            ({"1":"只有一片"}, {}),
+            ({"1":"开头","2":"结尾","3":"多余"}, {}),
+        ]:
+            self.model.invoke.return_value = AIMessage(content=json.dumps(data))
+            bound = MeteredModel(self.model, Usage())
+            self.assertEqual(plan_comparison(bound, "对比", self.rows, (1,2), bound=True), expected)
+
+    def test_missing_video_prevents_cross_video_synthesis(self):
+        from videomind.core.assembly import combine_videos
+
+        row = self.rows[0]
+        evidence = [{"video_id":str(row.id), "task_id":str(row.task_id)}]
+        results = [(Mock(evidence=evidence), text) for text in ("第一部", "错配的第二部")]
+        with patch("videomind.core.assembly.missing_facts", return_value={}), patch(
+            "videomind.core.assembly.synthesize"
+        ) as combine:
+            answer = combine_videos(self.model, self.ctx, self.rows, {1:"甲",2:"乙"}, results, Mock(), [])
+        self.assertIn("第一部", answer)
+        self.assertNotIn("错配的第二部", answer)
+        self.assertIn("暂不做跨片归纳", answer)
+        combine.assert_not_called()
+
+    def test_invalid_comparison_never_silently_selects_current(self):
+        answer = self.followup("比较视频1和视频7", {"mode":"compare","targets":[1,2]})
+        self.assertIn("有效的视频编号", answer)
+        self.assertFalse(self.agent.tool_log)
+
+    def test_single_video_summary_executes_once_and_reviews(self):
+        answer = self.followup(
+            "介绍当前视频", {"mode":"summary", "compact":True},
+            {"answer":"最多20个连接。","sources":[{"id":"S0001"}]}, {"verdict":"supported"},
+        )
+        self.assertEqual(answer, "最多20个连接。")
+        self.assertEqual([e["tool"] for e in self.agent.tool_log], ["create_output"])
+        self.assertTrue(self.agent.evidence)
+        self.assertEqual(self.model.invoke.call_count, 3)
+
+    def test_summary_without_reference_stays_on_active_video(self):
+        self.ctx.current_video_id = self.rows[1].id
+        self.followup("概括这个视频", {"mode":"summary","video":1,"reference":""},
+                      {"answer":"最多20个连接。","sources":[{"id":"S0001"}]}, verdict("supported"))
+        self.assertEqual(self.agent.evidence[0]["video_id"], str(self.rows[1].id))
+
+    def test_case_reclassification_respects_user_video_number(self):
+        from videomind.core.planner import plan_turn
+
+        question = "视频2里的做法呢？"
+        self.model.invoke.return_value = AIMessage(content=json.dumps(
+            {"mode":"knowledge", "basis":"video", "video":1, "query":"做法"}))
+        result = plan_turn(MeteredModel(self.model, Usage()), question,
+                           [None, HumanMessage(content=self.ctx.listing()), HumanMessage(content=question)])
+        self.assertEqual((result.mode, result.video), ("fact", "2"))
+
+    def test_detached_question_discards_video_constraints_and_retrieval(self):
+        text = self.followup("抛开视频介绍这个产品",
+            {"mode":"fact", "basis":"detached", "query":"表格", "subject":"智能助手",
+             "premise":"刚才的剧情", "case_detail":True},
+            AIMessage(content="可以辅助写作。"), answer="刚才的剧情")
+        self.assertIn("写作", text)
+        messages = str(self.model.invoke.call_args.args[0])
+        self.assertIn("智能助手", messages)
+        self.assertNotIn("刚才的剧情", messages)
+        self.records.assert_not_called()
+
+    def test_exercise_keeps_only_relevant_conditions(self):
+        self.followup("那换成三个数呢？",
+            {"mode":"knowledge", "basis":"dialogue", "subject":"组合", "premise":"不能重复选择"},
+            AIMessage(content="按升序枚举。"), answer="无关剧情，不能重复选择")
+        messages = str(self.model.invoke.call_args.args[0])
+        self.assertIn("不能重复选择", messages)
+        self.assertNotIn("无关剧情", messages)
+        self.records.assert_not_called()
+
+    def test_case_detail_requires_current_evidence_despite_knowledge_prediction(self):
+        self.calls.return_value = reply("最多20个连接", "S0001")
+        with patch("videomind.context.session.search", return_value=Mock(
+                hits=self.records.return_value, status="ok", ranks={})):
+            text = self.followup("那这个上限呢？",
+                {"mode":"knowledge", "basis":"independent", "case_detail":True, "subject":"连接池",
+                 "premise":"连接复用","topic":"连接池"}, verdict("supported"),
+                prior="连接池如何配置？", answer="可能有99个。")
+        self.assertEqual(text, "最多20个连接")
+        self.assertEqual(self.agent.plan.topic, "连接池")
+        self.assertEqual(self.agent.plan.mode, "fact")
+        self.assertTrue(self.agent.evidence)
+        self.records.assert_called_once()
+
     def test_independent_explanation_needs_no_retrieval(self):
         text = self.followup("复用连接是什么意思", {"mode": "knowledge"},
                              {"knowledge": "重复使用已建立的连接。"}, {"facts": True, "analysis": True})
@@ -272,13 +399,14 @@ class EvidenceTests(unittest.TestCase):
                 content="",
                 tool_calls=[{"id": "f", "name": "get_frames", "args": {"timestamps": [2]}}],
             ),
-            reply("白板", "F3"),
+            reply("白板", "F2"),
         ]
         with (
             patch.dict(os.environ, DASHSCOPE_VISION_ENABLED="true"),
             patch("videomind.core.tools.frame_evidence", return_value=[(2, "白板")]),
         ):
             self.assertEqual(self.agent.ask("画面里有什么"), "白板")
+            self.assertEqual(set(self.ctx.seen), {"S0001", "F2"})
         self.assertEqual(self.agent.evidence[0]["type"], "FRAME")
 
     def test_location_is_derived_from_verified_cue(self):
@@ -353,6 +481,71 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn(90, times)
         self.assertIn(12, times)
         self.assertLessEqual(len(times), 14)
+
+    def test_partial_semantic_result_excludes_rejected_evidence_and_marks(self):
+        self.records.return_value = [
+            (uuid4(), "ASR", 0, 1000, "连接池最多20个连接。"),
+            (uuid4(), "ASR", 8000, 9000, "不允许重试。"),
+        ]
+        self.calls.side_effect = [read("1"), AIMessage(content=json.dumps({
+            "show_times": True, "claims": [
+                {"answer":"最多20个连接", "sources":[{"id":"S0001"}]},
+                {"answer":"可以重试", "sources":[{"id":"S0002"}]},
+            ]}))]
+        self.model.invoke.return_value = AIMessage(content='{"verdict":"partial","keep":[1]}')
+        answer = self.agent.ask("连接上限及重试规则？")
+        self.assertIn("部分核实", answer)
+        self.assertIn("20", answer)
+        self.assertNotIn("可以重试", answer)
+        self.assertNotIn("00:00:08", answer)
+        self.assertEqual([e["start_ms"] for e in self.agent.evidence], [0])
+
+    def test_partial_indices_must_be_unique_in_range_and_single_source(self):
+        from videomind.core.evidence import review
+
+        checks = [{"answer":"a", "sources":[{"video":1}]}, {"answer":"b", "sources":[{"video":1}]}]
+        for keep in ([0], [3], [True], [1,1], [], [1,2]):
+            self.model.invoke.return_value = AIMessage(content=json.dumps({"verdict":"partial","keep":keep}))
+            with self.assertRaises(ValueError):
+                review(self.model, "问题", checks)
+        checks[1]["sources"][0]["video"] = 2
+        self.model.invoke.return_value = AIMessage(content='{"verdict":"partial","keep":[1]}')
+        with self.assertRaises(ValueError):
+            review(self.model, "比较", checks)
+
+    def test_denied_vision_stops_later_frames_but_keeps_text(self):
+        import os
+
+        import httpx
+        from openai import PermissionDeniedError
+        from videomind.core.executor import ToolExecutor
+
+        self.ctx.vision = True
+        self.ctx.seen["S0001"] = Cue("S0001",0,1,"文字")
+        exc = PermissionDeniedError("no", response=httpx.Response(
+            403, request=httpx.Request("POST","https://example.org")), body={"message":"denied"})
+        executor = ToolExecutor(self.ctx, self.agent.tools, self.agent.by_name, [], [], None)
+        with patch.dict(os.environ, DASHSCOPE_VISION_ENABLED="true"), patch(
+            "videomind.core.tools.frame_evidence", side_effect=exc
+        ) as fetch:
+            messages = []
+            executor.execute([{"name":"get_frames","id":str(n),"args":{"timestamps":[n]}}
+                              for n in (1,2,3)], messages)
+            self.assertEqual(fetch.call_count,1)
+            self.assertIn("访问被拒绝", self.ctx.notice)
+            self.assertEqual(len(messages),3)
+            self.assertIn("S0001",self.ctx.seen)
+
+    def test_equivalent_reads_share_result_and_call_ids(self):
+        from videomind.core.executor import ToolExecutor
+        agent = self.agent
+        executor = ToolExecutor(self.ctx, agent.tools, agent.by_name, [], [], None)
+        calls = [{"name":"get_video_content","id":str(n),"args":args} for n,args in enumerate([
+            {}, {"video_id":"1","start_ms":0}, {"video_id":str(self.rows[0].id)}])]
+        messages = []
+        executor.execute(calls, messages)
+        self.records.assert_called_once()
+        self.assertEqual([m.tool_call_id for m in messages], ["0","1","2"])
 
     def test_last_correction_preserves_only_independently_reviewed_facts(self):
         result = AIMessage(content=json.dumps({"claims": [
@@ -1060,7 +1253,7 @@ class EvidenceTests(unittest.TestCase):
     def test_chat_and_claims_cannot_be_mixed(self):
         self.calls.return_value = AIMessage(content='{"chat":"伪造内容","sources":[]}')
         self.assertNotIn("伪造内容", self.agent.ask("介绍视频"))
-        self.assertEqual(self.calls.call_count, 3)
+        self.assertEqual(self.calls.call_count, 2)  # 相同无效草稿不做第三次生成
         self.model.invoke.assert_not_called()
 
     def test_reviewer_denies_inversion_and_invalid_output(self):
@@ -1242,7 +1435,7 @@ class EvidenceTests(unittest.TestCase):
         from videomind.core.evidence import review
 
         raw = Mock(
-            model_name="deepseek-flash", openai_api_base="https://api.deepseek.com", extra_body=None
+            model_name="qwen4-max", openai_api_base="https://dashscope.aliyuncs.com", extra_body=None
         )
         model = MeteredModel(raw, Usage(3))
         raw.invoke.side_effect = [

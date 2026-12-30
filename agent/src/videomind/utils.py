@@ -9,13 +9,15 @@ def english(text):
     return bool(re.search(r"[A-Za-z]", text)) and not re.search(r"[\u3400-\u9fff]", text)
 
 
-def parse(raw):
+def parse(raw, *, singleton=False):
     if not isinstance(raw, str):
         raise ValueError("需要 JSON 文本")  # noqa: TRY004 - 非法模型输出统一走校验重试
     raw = raw.strip()
     if raw.startswith("```") and raw.endswith("```"):
         raw = raw[3:-3].strip().removeprefix("json").strip()
     data = json.loads(raw)
+    if singleton and isinstance(data, list) and len(data) == 1:
+        data = data[0]
     if not isinstance(data, dict):
         raise ValueError("需要 JSON 对象")  # noqa: TRY004 - 保持模型输出解析异常一致
     return data

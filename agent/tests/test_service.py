@@ -33,7 +33,10 @@ class ServiceDatabaseTests(unittest.TestCase):
         self.model = self.factory.return_value
         self.invoke = self.model.bind_tools.return_value.invoke
         self.invoke.return_value = AIMessage(content='{"chat":"你好！"}')
-        self.model.invoke.return_value = AIMessage(content='{"verdict":"chat"}')
+        self.model.invoke.side_effect = [
+            AIMessage(content='{"mode":"chat"}'), AIMessage(content="你好！"),
+            AIMessage(content='{"mode":"chat"}'), AIMessage(content="在的。"),
+        ]
         self.chat = ChatService.open("alice", "demo", model_factory=self.factory)
 
     def test_session_identity_and_lazy_model(self):
@@ -79,6 +82,7 @@ class ServiceDatabaseTests(unittest.TestCase):
         chat = ChatService(self.chat.conversation_id, model_factory=self.factory)
         self.assertEqual(chat.current_video_id, video)
         self.invoke.return_value = AIMessage(content='{"wait_for":{"mode":"full"}}')
+        self.model.invoke.side_effect = [AIMessage(content='{"mode":"standard"}')] * 2
         first = chat.ask("视频讲了什么")
         duplicate = chat.ask("视频讲了什么")
         self.assertEqual(first.wait_status, "WAITING_FOR_VIDEO")
@@ -95,7 +99,7 @@ class ServiceDatabaseTests(unittest.TestCase):
         self.assertFalse(chat.notices())
 
     def test_model_failure_does_not_commit_a_turn(self):
-        self.invoke.side_effect = TimeoutError
+        self.model.invoke.side_effect = [AIMessage(content='{"mode":"chat"}'), TimeoutError]
         with self.assertRaises(TimeoutError):
             self.chat.ask("你好")
         self.assertEqual(self.chat.history(), [])

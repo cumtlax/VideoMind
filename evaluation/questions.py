@@ -179,6 +179,7 @@ def ask(client, model, job, feedback=""):
     reply = client.chat.completions.create(
         model=model,
         temperature=0.2,
+        extra_body={"enable_thinking": False},
         max_tokens=6200,
         messages=[{"role": "system", "content": RULES}, {"role": "user", "content": content}],
     )

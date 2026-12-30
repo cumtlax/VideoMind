@@ -15,6 +15,7 @@ import httpx
 from videomind.config import asr_settings
 from videomind.core.resources import slot
 from videomind.core.telemetry import measure
+from videomind.storage import asr, cache
 from videomind.video.media import InvalidMedia, stamp
 from videomind.video.vad import no_speech
 
@@ -101,7 +102,7 @@ def _split_aligned(aligned, text):
     return groups if len(groups) > 1 else []
 
 
-def parse_response(response, duration):
+def parse_response(response, duration, *, include_raw=False):
     if "text/event-stream" in response.headers.get("content-type", ""):
         records = (
             line[5:].strip()
@@ -110,6 +111,11 @@ def parse_response(response, duration):
         )
     else:
         records = [response.text]
+    result = _decode(records, duration)
+    return result if include_raw else result[0]
+
+
+def _decode(records, duration):
     sentences = {}
     pending = set()
     received = False
@@ -143,12 +149,27 @@ def parse_response(response, duration):
             end = min(end / 1000, duration)
             if not 0 <= start / 1000 < end:
                 raise ValueError
-            sentences[number] = timed_phrases(row, start / 1000, end, text)
+            sentences[number] = row
         except (KeyError, ValueError, TypeError):
             raise ValueError("百炼 ASR 返回格式或时间戳异常，该段未缓存。") from None
     if pending or not received:
         raise ValueError("百炼 ASR 响应不完整，该段未缓存。")
-    return sorted(part for group in sentences.values() for part in group)
+    raw = list(sentences.values())
+    return _render(raw, duration), raw
+
+
+def _render(raw, duration):
+    rows = []
+    for row in raw:
+        if row["sentence_end"] is not True or not isinstance(row["text"], str):
+            raise ValueError("无效的 ASR 最终句")
+        start = row["begin_time"] / 1000
+        end = min(row["end_time"] / 1000, duration)
+        text = " ".join(row["text"].split())
+        if not 0 <= start < end or not text:
+            raise ValueError("无效的 ASR 时间范围")
+        rows.extend(timed_phrases(row, start, end, text))
+    return sorted(rows)
 
 
 LOG = logging.getLogger(__name__)
@@ -207,10 +228,29 @@ def error_info(response, key):
     return f"百炼 ASR HTTP {response.status_code} code={code or '-'} request_id={rid or '-'} {message}".strip()
 
 
-def request_block(pcm, rate, model, *, force_mp3=False):
+def request_block(pcm, rate, model, *, folder=None):
     if not any(pcm):
         return []
     key, host = asr_settings()
+    duration = len(pcm) / (rate * 2)
+    scope, digest = asr.identity(host, model, rate, pcm)
+    folder = folder or cache.folder("videos", digest[:24])
+    with cache.lock("asr-" + digest[:4], timeout=-1):
+        rows = asr.lookup(folder, digest, lambda raw: _render(raw, duration))
+        if rows is not None:
+            asr.record(scope, digest, duration, "hit")
+            return rows
+
+        def record(event, status=None):
+            asr.record(scope, digest, duration, event, status=status)
+
+        rows, raw = _submit(pcm, rate, model, key, host, record)
+        asr.save(folder, digest, raw)
+        record("success")
+        return rows
+
+
+def _submit(pcm, rate, model, key, host, record, *, force_mp3=False, reviewed=False):
     duration = len(pcm) / (rate * 2)
     if duration > 12 or force_mp3:
         # 控制 JSON 请求大小。30 秒音频编码后约 240 KB（含 Base64）。
@@ -264,9 +304,10 @@ def request_block(pcm, rate, model, *, force_mp3=False):
         "resources": [],
     }
     headers = {"Authorization": "Bearer " + key, "X-DashScope-SSE": "enable"}
-    for attempt in range(3):
+    for attempt in range(asr.MAX_POSTS):
         try:
             with measure("asr", model=model) as event, slot("ASR", event):
+                record("post")
                 response = httpx.post(
                     host + PATH,
                     headers=headers,
@@ -276,14 +317,26 @@ def request_block(pcm, rate, model, *, force_mp3=False):
                 )
                 if event is not None:
                     event["http_status"] = response.status_code
-        except httpx.HTTPError:
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            record("failure")
             if attempt == 0:
                 time.sleep(1)
                 continue
-            raise ValueError("百炼 ASR 网络异常或超时，请检查网络后重试。") from None
+            raise asr.SubmissionStopped("百炼 ASR 连接失败，请稍后重试。") from None
+        except httpx.HTTPError:
+            record("uncertain")
+            raise asr.SubmissionStopped("百炼 ASR 已提交但结果未知，已暂停重复请求。") from None
         status = response.status_code
         if status == 200:
-            return parse_response(response, duration)
+            try:
+                return parse_response(response, duration, include_raw=True)
+            except ValueError as exc:
+                record("uncertain", status)
+                raise asr.SubmissionStopped(str(exc)) from exc
+        if status in (408, 504):
+            record("uncertain", status)
+            raise asr.SubmissionStopped(f"百炼 ASR HTTP {status}，处理结果未知，已暂停重复请求。")
+        record("failure" if status == 429 or status >= 500 else "rejected", status)
         detail = error_info(response, key)
         if status == 400:
             LOG.warning("%s (%s, %.3fs)", detail, fmt, duration)
@@ -302,26 +355,28 @@ def request_block(pcm, rate, model, *, force_mp3=False):
             )
         ):
             raise InvalidMedia(detail)
-        if status == 400 and response.content.strip() == b"{}" and no_speech(pcm, rate):
-            LOG.info("本地 VAD 未检测到人声，保留空字幕区间")
-            return []
+        if status == 400 and response.content.strip() == b"{}" and not reviewed:
+            reviewed = True
+            if no_speech(pcm, rate):
+                LOG.info("百炼音频复核未检测到人声，保留空字幕区间")
+                return [], []
         if status == 400 and fmt == "wav":
             # 短尾段 WAV 可能被拒绝。只重编码本块，保留原始时长，不重复提交整段。
-            return request_block(pcm, rate, model, force_mp3=True)
+            return _submit(pcm, rate, model, key, host, record, force_mp3=True, reviewed=reviewed)
         if status == 400:
             raise AudioRejected(detail)
         if status in (401, 403):
             raise InvalidMedia(
                 f"百炼 ASR 鉴权失败（{status}），请检查北京地域 DASHSCOPE_API_KEY 和模型权限。"
             )
-        if attempt == 2 or (status != 429 and status < 500):
+        if attempt == asr.MAX_POSTS - 1 or (status != 429 and status < 500):
             if 400 <= status < 500 and status != 429:
                 raise InvalidMedia(detail)
-            raise ValueError(detail)
+            raise asr.SubmissionStopped(detail)
         time.sleep(2**attempt)
 
 
-def recognize(model, wav, *, trace=False, origin=0, process=None, max_frames=None):
+def recognize(model, wav, *, trace=False, origin=0, process=None, max_frames=None, folder=None):
     rate = wav.getframerate()
     if (rate, wav.getnchannels(), wav.getsampwidth()) != (16000, 1, 2):
         raise ValueError("需要 16 kHz 单声道 16 位 WAV")
@@ -345,7 +400,7 @@ def recognize(model, wav, *, trace=False, origin=0, process=None, max_frames=Non
             rows = (
                 process(offset, pcm, rate)
                 if process
-                else request_block(pcm, rate, model)
+                else request_block(pcm, rate, model, folder=folder)
             )
         except BlockError as exc:
             if not process:
@@ -359,10 +414,10 @@ def recognize(model, wav, *, trace=False, origin=0, process=None, max_frames=Non
         raise failed
 
 
-def transcribe(audio, output, model_name):
+def transcribe(audio, output, model_name, *, folder=None):
     count = 0
     with wave.open(str(audio), "rb") as wav, output.open("w", encoding="utf-8") as f:
-        for start, end, text in recognize(model_name, wav):
+        for start, end, text in recognize(model_name, wav, folder=folder):
             count += 1
             times = f"{stamp(start)} --> {stamp(end)}".replace(".", ",")
             f.write(f"{count}\n{times}\n{text}\n\n")

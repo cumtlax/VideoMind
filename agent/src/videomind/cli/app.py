@@ -12,7 +12,7 @@ from videomind.cli.commands import COMMANDS
 from videomind.cli.terminal import question_reader
 from videomind.config import load_environment
 from videomind.context.session import progress
-from videomind.core.runtime import Usage
+from videomind.core.runtime import Usage, service_error
 from videomind.service import ChatService
 from videomind.storage import cache
 from videomind.storage.database import initialize
@@ -181,7 +181,7 @@ class VideoMindCLI:
             except (EOFError, KeyboardInterrupt):
                 return
             except APIError as exc:
-                print(f"模型调用失败（{type(exc).__name__}），请检查配置和模型能力。")
+                print(service_error(exc))
             except (OSError, ValueError) as exc:
                 print(f"处理失败，{exc}")
 
@@ -201,7 +201,7 @@ def run():
         "--trace", action="store_true", help="显示工具、检索排名、上下文估算及主模型 Token 用量"
     )
     parser.add_argument("--init-db", action="store_true", help="初始化或更新数据库表结构后退出")
-    parser.add_argument("--reindex", action="store_true", help="补建已就绪片段的 E5 向量并退出")
+    parser.add_argument("--reindex", action="store_true", help="补建已就绪片段的 百炼向量并退出")
     parser.add_argument("--cache", choices=("migrate", "stats"), help="整理旧缓存或查看磁盘缓存统计")
     args = parser.parse_args()
     load_environment()
@@ -210,7 +210,9 @@ def run():
         configure("cli")
     try:
         if args.cache == "stats":
+            from videomind.storage import asr
             print(cache.report())
+            print(asr.report())
             return
         if args.cache == "migrate":
             print("迁移的目录或文件数", cache.migrate())

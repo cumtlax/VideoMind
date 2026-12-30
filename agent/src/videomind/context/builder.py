@@ -7,7 +7,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 
 from videomind.context.compressor import compact
 from videomind.context.tokens import message_cost
-from videomind.rag.e5 import MODEL, encode
+from videomind.rag.embedding import encode, model_id
 from videomind.rag.rerank import fuse
 from videomind.rag.retrieval import Retriever
 from videomind.rag.tokenization import keywords, normalize
@@ -15,10 +15,10 @@ from videomind.video.media import Cue
 
 KEEP = 4
 MAX_RECALL = 3
-# 适用于当前 multilingual-e5-small；替换编码模型时需要重新评测。
-MIN_WITH_TERMS = 0.84
-MIN_SEMANTIC = 0.90
-MAX_SCORE_GAP = 0.025
+# 百炼向量初始门槛，纯语义召回要求更高。
+MIN_WITH_TERMS = 0.38
+MIN_SEMANTIC = 0.60
+MAX_SCORE_GAP = 0.12
 # 避免疑问词本身以及它们跨词拼出的双字词成为召回依据。
 QUESTION_WORDS = re.compile(
     normalize("为什么|怎么|什么|哪个|哪些|如何|多少|之前|刚才|这个|视频|请问|我们|是否|还是|关于|一下|的")
@@ -50,14 +50,14 @@ def recall(store, scope, turns, query):
         missing = [t for t in reversed(turns) if not t.indexed][:64]
         if missing:
             matrix = encode([t.text() for t in missing])
-            store.vectors(scope, MODEL, [(t.id, v) for t, v in zip(missing, matrix, strict=True)])
-        nearest = store.nearest(scope, MODEL, [t.id for t in turns], encode([query], query=True)[0])
+            store.vectors(scope, model_id(), [(t.id, v) for t, v in zip(missing, matrix, strict=True)])
+        nearest = store.nearest(scope, model_id(), [t.id for t in turns], encode([query], query=True)[0])
         scores = dict(nearest)
         indexed = {t.id for t in turns if t.indexed}
         indexed.update(t.id for t in missing)
     except (ValueError, RuntimeError, OSError):
         logging.getLogger(__name__).warning("记忆向量不可用，本轮仅按关键词回查")
-    # E5 的余弦分数较集中，纯语义命中需要更高置信度。缺向量时保留关键词通路。
+    # 纯语义命中需要更高置信度。缺向量时保留关键词通路。
     cutoff = max(scores.values(), default=0) - MAX_SCORE_GAP
     lexical = []
     for i in sorted(sparse, key=sparse.get, reverse=True):
@@ -105,6 +105,20 @@ class History:
         self.auto_attempted = False
         self.before = None
 
+    def preview(self, scope):
+        """规划仅需近期问答。独立问题不触发长记忆向量化或压缩。"""
+        if not self.policy.enabled():
+            return []
+        turns = self.store.turns(sorted(set(scope)), model_id(), limit=KEEP, before=self.before)
+        turns = turns[-KEEP:]
+        messages = []
+        for i, turn in enumerate(turns):
+            question, answer = pair(turn, len(turns) - i - 1)
+            # 仅供规划消歧。上一轮生成的文字不能充当本轮证据。
+            messages.extend([HumanMessage(content=turn.question, id=question.id),
+                             answer.model_copy(update={"additional_kwargs": {"grounded": bool(turn.evidence)}})])
+        return messages
+
     def build(self, scope, query, base=0, *, manual=False):
         scope = sorted(set(scope))
         policy = self.policy
@@ -113,7 +127,7 @@ class History:
         self.previous_question = ""
         if not policy.enabled() or (manual and policy.mode == "off"):
             return [], "上下文压缩或历史注入已关闭。"
-        turns = self.store.turns(scope, MODEL, before=self.before)
+        turns = self.store.turns(scope, model_id(), before=self.before)
         recent, early = turns[-KEEP:], turns[:-KEEP]
         summary = self.store.summary(scope) if policy.mode != "off" else None
         if summary and summary[1] != [t.id for t in early[: len(summary[1])]]:

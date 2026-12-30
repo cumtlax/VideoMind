@@ -50,8 +50,16 @@ class BatchRunner:
         options = spec.options
         row = self._target(i)
         text = supplement or spec.question
+        if supplement and self.comparison:
+            text += " 只保留能直接核实的要点，每项单独引用；缺乏依据的部分明确说明。"
         allowance = 0 if supplement else spec.frames
         hint = spec.instructions(parent, row, self.comparison, allowance)
+        if spec.options.get("shared_query"):
+            hint += "同一事件合并取证。逐项回答数量、原因或后续等实际问题，不重复同一结论。每个事实单独引用。"
+        if self.comparison:
+            hint += "只陈述本片明示事实，不做跨片推论、推荐或比较。"
+            if parent.compare_sources:
+                hint += "按本片时间顺序提取开场、主体、结尾各阶段要点，最多六条。只写有依据的部分，避免附加解释。"
         if row:
             current = row.id
         else:
@@ -70,6 +78,7 @@ class BatchRunner:
             task_ids=parent.task_ids.copy(),
             resume_hint=hint,
             cached_search=self.shared,
+            compare_sources=bool(self.comparison) and self.parent.compare_sources and not supplement,
             rewrite=parent.rewrite,
             frame_memo=self.frames,
         )
@@ -149,6 +158,13 @@ class BatchRunner:
         return result
 
     def execute(self):
+        if len(self.plan) == 1 and self.plan[0].options.get("shared_query"):
+            agent, answer, pending = self._run(0, self.focus)
+            self._merge((agent, answer, pending))
+            if pending:
+                raise pending
+            self.evidence.extend(agent.evidence)
+            return answer
         i = 0
         with ThreadPoolExecutor(max_workers=3) as pool:
             while i < len(self.items):

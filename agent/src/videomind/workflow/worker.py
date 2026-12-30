@@ -9,11 +9,13 @@ from pathlib import Path
 
 import pika
 import psycopg
+from openai import OpenAIError
 from psycopg_pool import PoolTimeout
 
 from videomind.config import asr_model, load_environment, setting
 from videomind.core.observability import configure, span, trace, valid_id
-from videomind.storage import cache
+from videomind.core.runtime import service_error
+from videomind.storage import asr, cache
 from videomind.storage.database import (
     DatabaseError,
     upgrade_worker_index,
@@ -33,7 +35,9 @@ DELAYS = (30, 120, 600)
 
 
 def retry_delay(exc, generation):
-    if generation > len(DELAYS) or isinstance(exc, (FileNotFoundError, PermissionError, InvalidMedia, BlockError)):
+    if isinstance(exc, OpenAIError) and getattr(exc, "status_code", None) in (401, 403, 404):
+        return None
+    if generation > len(DELAYS) or isinstance(exc, (FileNotFoundError, PermissionError, InvalidMedia, BlockError, asr.SubmissionStopped)):
         return None
     # 数据格式、约束、SQL 和数据库硬限制等错误重放同一输入无法恢复。
     state = exc.sqlstate if isinstance(exc, (DatabaseError, psycopg.Error)) else None
@@ -100,6 +104,8 @@ class VideoWorker:
         except Exception as exc:  # noqa: BLE001 - 隔离单任务故障，落库后才允许确认消息
             LOGGER.warning("任务 %s 第 %s 次处理失败（%s）", task_id, generation, type(exc).__name__)
             error = str(exc)[:240] if isinstance(exc, ValueError) else type(exc).__name__
+            if isinstance(exc, OpenAIError):
+                error = service_error(exc, "视觉模型")
             delay = retry_delay(exc, generation)
             status = self.tasks.record_failure(task_id, generation, error, delay)
             meta.update(status="error",outcome=status, error=type(exc).__name__,retry_seconds=delay)

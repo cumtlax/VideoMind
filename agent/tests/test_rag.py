@@ -18,6 +18,39 @@ from videomind.storage.repositories import (
 from videomind.workflow.index import IndexService
 
 
+class TopicTests(unittest.TestCase):
+    def setUp(self):
+        self.rows = [(uuid4(), "ASR", i*1000, i*1000+900, text)
+                     for i, text in enumerate(["先讲普通队列。", "普通队列按到达顺序。", "空时返回负一。",
+                                               "下一题。", "优先队列按优先级。", "优先队列空时返回零。"])]
+
+    def test_spoken_negative_is_not_positive(self):
+        from videomind.core.claims import check_numbers
+
+        check_numbers("返回 -1", ["返回负1"])
+        check_numbers("返回负一", ["返回 -1"])
+        with self.assertRaises(ValueError):
+            check_numbers("返回1", ["返回负1"])
+
+    def test_topic_before_rerank_and_expansion(self):
+        from videomind.video.boundaries import topic_window
+
+        self.assertEqual(topic_window(self.rows, "普通队列"), self.rows[:3])
+        self.assertEqual(topic_window(self.rows, "优先队列"), self.rows[3:])
+        self.assertIsNone(topic_window(self.rows, "队列"))
+        self.assertIsNone(topic_window(self.rows, "无关术语"))
+        self.assertIsNone(topic_window(self.rows[:3], "普通队列"))
+
+    def test_topic_filter_does_not_hide_transition_in_location_question(self):
+        ctx = ToolContext(uuid4(), topic="普通队列")
+        with patch("videomind.context.session.SegmentRepository.evidence", return_value=self.rows), patch(
+            "videomind.context.session.search", return_value=None
+        ) as search_mock:
+            for locate, expected in [(False, self.rows[:3]), (True, self.rows)]:
+                ctx.lookup(ctx.conversation_id, uuid4(), 0, None, "", "返回", locate=locate)
+                self.assertEqual(search_mock.call_args.args[0], expected)
+
+
 class RankingTests(unittest.TestCase):
     def test_rare_action_can_outweigh_repeated_subject_within_candidates(self):
         corpus = ["工人给他拿了水壶。", "工人拿扳手把螺丝拧紧。", "工人给他准备好工具。"]
@@ -115,7 +148,7 @@ class PgvectorTests(unittest.TestCase):
         self.assertEqual(rows[-1][-1],"自动采样")
         self.assertEqual(repo.transcript(uuid4(),self.task,include_visual=True),[])
 
-    def test_real_e5_pgvector_and_reindex(self):
+    def test_cloud_pgvector_and_reindex(self):
         index = IndexService()
         self.assertGreaterEqual(index.backfill(), 4)
         self.assertEqual(index.backfill(), 0)

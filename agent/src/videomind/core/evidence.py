@@ -119,15 +119,15 @@ def _judge(model, stage, rules, payload, *, quick):
             model, "fact_check", [SystemMessage(content=prompt), HumanMessage(content=payload)]
         )
         try:
-            decision = parse(raw.content)
+            decision = parse(raw.content, singleton=True)
         except ValueError:
             decision = {}
-        if decision in ({"verdict": "supported"}, {"verdict": "unsupported"}, {"verdict":"supported","incomplete":True}):
+        if decision.get("verdict") == "partial" or decision in ({"verdict": "supported"}, {"verdict": "unsupported"}, {"verdict":"supported","incomplete":True}):
             return decision
         report("verify", escalated=True)
     reply = invoke_at(model, stage, [SystemMessage(content=rules), HumanMessage(content=payload)])
     try:
-        return parse(reply.content)
+        return parse(reply.content, singleton=True)
     except ValueError:
         return {}
 
@@ -150,6 +150,16 @@ def review(
     """核验只使用本轮引文，上一问限用于消解指代。"""
     data = {"question": question, "claims": claims}
     rules = REVIEW + RELATION_CHECK
+    subset_allowed = (
+        not (chat or analysis or transcript or note)
+        and 2 <= len(claims) <= 12
+        and not any("interval" in c or "topic" in c for c in claims)
+        and len({s.get("video") for c in claims for s in c.get("sources", [])}) == 1
+    )
+    if subset_allowed:
+        rules += ('\n单片独立事实逐条判定。全部通过仍返回 supported。仅部分成立时，若保留项独立、切题、'
+                  '互不矛盾且不依赖被删除的条件，返回 {"verdict":"partial","keep":[1,3]}，'
+                  'keep 仅列核实通过的序号，从1开始。删除条件会改变含义时返回 unsupported。')
     frame = not analysis and any(s.get("type") == "FRAME" for c in claims for s in c.get("sources", []))
     if frame:
         rules += ('\n按原问题列出需回答的各项，再对照所有结论。若已答事实全部有依据，'
@@ -241,6 +251,13 @@ addresses_feedback 表示回应切题、无后台猜测且没有要求用户重�
             and verdict in ({"verdict": "supported"}, {"verdict": "unsupported"})
         ):
             cache[key] = verdict
+    if subset_allowed and set(verdict) == {"verdict", "keep"} and verdict["verdict"] == "partial":
+        keep = verdict["keep"]
+        if (isinstance(keep, list) and 0 < len(keep) < len(claims)
+                and all(type(n) is int and 1 <= n <= len(claims) for n in keep)
+                and len(set(keep)) == len(keep)):
+            return tuple(sorted(n - 1 for n in keep))
+        raise ValueError("部分核验序号无效")
     if transcript and "keep" in verdict:
         selected = _supported_subset(verdict, claims, transcript)
         if selected is not None:
@@ -418,7 +435,7 @@ def check_answer(model, question, data, ctx, previous="", *, complete=False, fin
     # 最后一轮纠正时，只允许单片独立事实保留子集。剩余结论仍须通过完整的语义核验。
     claims = data.get("claims")
     partial = False
-    if (final and not locations and not ctx.subtask and len(ctx.touched) == 1
+    if (final and not locations and len(ctx.touched) == 1
             and set(data) <= {"claims", "show_times"} and isinstance(claims, list) and 2 <= len(claims) <= 12):
         kept = []
         for claim in claims:
@@ -501,6 +518,15 @@ def check_answer(model, question, data, ctx, previous="", *, complete=False, fin
         model, question, checks, previous=previous, analysis=analysis, cache=ctx.review_cache, scope=scope,
         timeline=timeline,
     )
+    if isinstance(verdict, tuple):
+        if (locations or analysis or "claims" not in checked or len({r["task_id"] for r in evidence}) != 1
+                or set(data) - {"claims", "show_times"}):
+            raise ValueError("此类回答不能只保留部分结论")
+        retained = [checked["claims"][i] for i in verdict]
+        answer, subset = validate({"claims": retained}, seen, question=question)
+        checks = [checks[i] for i in verdict]
+        evidence = [ctx.refs[r["id"]] for r in subset["sources"]]
+        partial = True
     if locations:
         lines, evidence = [], []
         en = english(question)
@@ -547,8 +573,13 @@ def check_answer(model, question, data, ctx, previous="", *, complete=False, fin
             return fixed
         partial = True
     if partial:
+        report("partial_verified", count=len(checks))
         answer = ("Partial answer: " if english(question) else "（部分核实）") + answer
-    return answer, evidence
+    unique = {}
+    for ref in evidence:
+        key = (ref["video_id"], ref["task_id"], ref.get("segment_id"), ref["type"], ref["start_ms"], ref["end_ms"])
+        unique.setdefault(key, ref)
+    return answer, list(unique.values())
 
 
 def grounded_claim(claim, seen):

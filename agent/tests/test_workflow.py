@@ -141,7 +141,7 @@ class WorkflowTests(unittest.TestCase):
             media.subtitles = lambda *args, **kwargs: stream
 
             def transcribe(number):
-                self.assertTrue(stream.detect_speech)
+                self.assertEqual(number, 0)
                 return [Cue("a", 32, 46, "原话")]
 
             stream.transcribe = transcribe
@@ -157,6 +157,26 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(
             [r[0] for r in segments.created[:2]], ["ASR", "FRAME_DESCRIPTION"]
         )
+
+    def test_visual_outage_keeps_transcript_but_does_not_fake_silent_coverage(self):
+        import httpx
+        from openai import PermissionDeniedError
+
+        response = httpx.Response(403, request=httpx.Request("POST","https://example.org"))
+        exc = PermissionDeniedError("denied", response=response, body=None)
+        tasks = FakeTasks()
+        media = FakeMedia()
+        workflow = VideoWorkflow(media=media, tasks=tasks, parts=FakeParts(), segments=FakeSegments(),
+                                 indexer=FakeIndexer())
+        with patch.dict("os.environ", DASHSCOPE_VISION_ENABLED="true"), patch(
+            "videomind.workflow.pipeline.visual_segments", side_effect=exc
+        ):
+            result = workflow.run("test.mp4", video_id=uuid4(), task_id=uuid4())
+            self.assertEqual(result.status, "READY")
+            self.assertIn("访问被拒绝", tasks.updates[-1]["error_message"])
+            media.subtitles = lambda *a, **kw: []
+            with self.assertRaises(PermissionDeniedError):
+                workflow.run("silent.mp4", video_id=uuid4(), task_id=uuid4())
 
     def test_disabled_vision_never_submits_frames(self):
         with patch("videomind.workflow.analyzer.analyze_frames") as frames:

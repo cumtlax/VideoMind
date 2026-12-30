@@ -19,6 +19,7 @@ from videomind.storage.repositories import (
     TaskRepository,
 )
 from videomind.utils import english
+from videomind.video.boundaries import topic_window
 from videomind.video.media import Cue, stamp
 from videomind.workflow.coverage import AwaitVideo, require, require_all
 
@@ -217,6 +218,9 @@ class ToolContext:
     touched: set = field(default_factory=set)
     expand_context: bool = False
     discussion: bool = False
+    topic: str = ""
+    topic_scoped: bool = False
+    compare_sources: bool = False
     timelines: dict = field(default_factory=dict)
     subtask: bool = False
     pinned: dict | None = None
@@ -258,7 +262,7 @@ class ToolContext:
                 raise VideoNotice(duration_answer(row, t, en=english(self.question)))
         if not self.vision:
             raise VideoNotice(
-                "本轮未授权读取画面。请在输入框下方开启「画面分析」后重新提问。命令行请使用 --vision。"
+                "本轮未授权读取画面。命令行请使用 --vision，网页端请检查画面分析配置。"
             )
         if os.getenv("DASHSCOPE_VISION_ENABLED", "false").strip().lower() not in {
             "1",
@@ -451,13 +455,17 @@ class ToolContext:
 
     def record_summary(self, row, summary, records, *, compact=False):
         body = summary.brief.splitlines()[0] if compact else summary.markdown or summary.brief
+        claims = summary.claims
+        if compact and self.summary_slots and len(claims) > 1:
+            claims = claims[:1]
+            body = claims[0]["answer"].strip()
         if row.status != "READY":
             body = f"仅概括已解析部分。{progress(row)}\n{body}"
         if self.summary_slots:
             self.summary_slots[row.id] = body
         title = " ".join(row.title.split())
         self.summaries.append(body if compact or not title else f"## {title}\n\n{body}")
-        for claim in summary.claims:
+        for claim in claims:
             for ref in claim["sources"]:
                 sid, kind, a, b, _ = records[int(ref["id"].split("-")[0][1:]) - 1]
                 key = f"R{len(self.refs) + 1}"
@@ -518,13 +526,13 @@ class ToolContext:
 
     def _read(self, row, query, start_ms, end_ms, segment_type, *, locate=False):
         limit = 8 if query else 40
-        if query and self.cached_search and row.status == "READY":
+        if query and self.cached_search and row.status == "READY" and not locate:
             hits, result = self.cached_search(
                 self.conversation_id, row.task_id, start_ms, end_ms, segment_type, query
             )
         else:
             hits, result = self.lookup(
-                self.conversation_id, row.task_id, start_ms, end_ms, segment_type, query
+                self.conversation_id, row.task_id, start_ms, end_ms, segment_type, query, locate=locate
             )
         compact = self.subtask and self.pinned is not None
         lines = ["当前视频"] if compact else [f"视频 {row.id} | {progress(row)}"]
@@ -537,7 +545,7 @@ class ToolContext:
                 and key in self.origins
                 and key in (self.visible or ())
             }
-            if compact or (self.expand_context and query)
+            if compact or self.expand_context
             else {}
         )
         repeated = []
@@ -546,6 +554,9 @@ class ToolContext:
             candidates = hits
             hits = list(result.hits)
             lines.append(result.status)
+            if "主题范围" in result.status:
+                self.topic_scoped = True
+                lines.append("这些资料属于当前子主题。保留本段约定和计量单位，勿套用其他变体的结论。")
             if locate and segment_type in ("", "ASR", "SUBTITLE"):
                 self.timelines.setdefault(str(row.task_id), set())
                 # 短片用完整时间线区分预告、首次讲解与重复。长片只给命中附近的窗口。
@@ -558,6 +569,18 @@ class ToolContext:
                 else:
                     hits = sorted(with_neighbors(hits, candidates), key=lambda r: r[2])
                     lines.append("仅命中附近片段，必要时补查指定区间，不要将最早命中当作起点。")
+                limit = len(hits)
+            elif self.topic_scoped and hits:
+                # 条件和结论可能分成相邻两句，在当前主题中补齐后按时间展示。
+                hits = sorted(with_neighbors(hits, candidates, limit=24), key=lambda r: r[2])
+                limit = len(hits)
+            elif self.compare_sources and not self.seen:
+                speech = [r for r in candidates if r[1] in ("ASR", "SUBTITLE")]
+                if speech and len(speech) <= 140 and sum(len(r[4]) for r in speech) <= 5000:
+                    hits = speech
+                    lines.append("本片完整口述时间线。按问题维度分别引用原文，未提及的细节不要推断。")
+                else:
+                    hits = balance_sources(with_neighbors(hits, candidates), candidates, query) if hits else []
                 limit = len(hits)
             elif self.discussion:
                 # 延伸请求只有一次预取，避免将标题和生成描述当作场景证据。
@@ -594,7 +617,7 @@ class ToolContext:
             lines.append("仅显示部分片段，请缩小时间范围。")
         return "\n".join(lines)
 
-    def lookup(self, conversation, task, start_ms, end_ms, segment_type, query):
+    def lookup(self, conversation, task, start_ms, end_ms, segment_type, query, *, locate=False):
         with span("retrieval", task_id=task, conversation_id=conversation) as meta:
             hits = SegmentRepository().evidence(
                 conversation,
@@ -604,6 +627,14 @@ class ToolContext:
                 segment_type=segment_type,
                 limit=None if query else 41,
             )
+            if (query and not locate and not self.compare_sources and (self.topic or self.question)
+                    and segment_type in ("", "SUBTITLE", "ASR")):
+                focus = topic_window(hits, self.topic or self.question, inferred=not self.topic)
+                if focus:
+                    hits = focus
+                    meta["topic_scoped"] = True
             result = search(hits, query, trace=self.trace, rewrite=self.rewrite) if query else None
+            if result and meta.get("topic_scoped"):
+                result.status += f"（主题范围 {hits[0][2]/1000:.1f}–{hits[-1][3]/1000:.1f}s）"
             meta.update(mode=result.status if result else "range", count=len(result.hits if result else hits))
             return hits, result

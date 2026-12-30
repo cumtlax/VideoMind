@@ -18,6 +18,27 @@ from videomind.core.telemetry import measure
 _requests = ThreadPoolExecutor(max_workers=32, thread_name_prefix="model-request")
 
 
+def service_error(exc, service="模型"):
+    """只暴露可操作的分类，不回显供应商响应、请求或密钥。"""
+    status = getattr(exc, "status_code", None)
+    if status == 401:
+        return f"{service}鉴权失败，请检查百炼密钥和地域。"
+    if status in (403, 429):
+        detail = str(getattr(exc, "body", "")).lower()
+        if "free quota" in detail or "freequota" in detail:
+            return f"{service}免费额度已用完，请检查百炼的免费额度和计费设置。"
+        if "insufficient_quota" in detail or "quota exhausted" in detail:
+            return f"{service}调用额度不足，请检查百炼配额和计费状态。"
+        if status == 403:
+            return f"{service}访问被拒绝，请检查模型权限和可用额度。"
+        return f"{service}请求受限，请稍后重试。"
+    if status == 404:
+        return f"{service}接口或模型不可用，请检查模型名称和地域。"
+    if isinstance(exc, TimeoutError) or type(exc).__name__ == "APITimeoutError":
+        return f"{service}请求超时，请稍后重试。"
+    return f"{service}服务暂不可用，请稍后重试。"
+
+
 class ModelDeadline(TimeoutError):
     pass
 
@@ -126,10 +147,10 @@ class MeteredModel:
     def remaining(self):
         return 0 if self.usage.time_left() <= 0 else self.usage.limit - self.usage.calls
 
-    def invoke(self, messages, *, stage="agent"):
+    def invoke(self, messages, *, stage="agent", response_format=None):
         # 只重试供应商明确拒绝的请求，超时后不盲目重发。每次尝试单独计量。
         try:
-            return self._invoke(messages, stage)
+            return self._invoke(messages, stage, response_format)
         except APIStatusError as exc:
             if exc.status_code not in (429, 503) or stage == "query_rewrite" or not self.remaining:
                 raise
@@ -139,9 +160,9 @@ class MeteredModel:
             if self.usage.time_left() <= int(delay) + 1:
                 raise
             sleep(max(0.25, int(delay)))
-            return self._invoke(messages, stage)
+            return self._invoke(messages, stage, response_format)
 
-    def _invoke(self, messages, stage):
+    def _invoke(self, messages, stage, response_format=None):
         u = self.usage
         if u.calls >= u.limit:
             raise ValueError("达到本次模型请求上限，可提高 .env 中的 VIDEOMIND_MAX_CALLS 后重试")
@@ -176,13 +197,15 @@ class MeteredModel:
             schema_tokens=self.schema,
             tools_enabled=bool(self.schema),
         ) as event:
-            options = {"extra_body": {"thinking": {"type": "disabled"}}} if fast else {}
-            if fast and stage in {"discuss", "intent"}:
+            options = {"extra_body": {"enable_thinking": False}} if fast else {}
+            if fast and response_format:
+                options["response_format"] = response_format
+            elif fast and stage in {"discuss", "intent"}:
                 options["response_format"] = {"type": "json_object"}
             if stage == "query_rewrite":
                 options.update(max_tokens=160, timeout=6, temperature=0)
             if stage == "intent":
-                options.update(timeout=8, temperature=0)
+                options.update(timeout=15, temperature=0)
             seconds = min(setting("MODEL_CALL_SECONDS", 30, 1), options.get("timeout", float("inf")))
             reply = _bounded_call(model, messages, options, min(start + seconds, u.deadline), event)
             with u.lock:
@@ -210,7 +233,7 @@ def supports_fast(model):
     base = getattr(model, "openai_api_base", None)
     return (
         isinstance(base, str)
-        and urlparse(base).hostname == "api.deepseek.com"
-        and getattr(model, "model_name", None) == "deepseek-flash"
-        and not getattr(model, "extra_body", None)
+        and (urlparse(base).hostname or "").endswith((".aliyuncs.com", ".aliyun.com"))
+        and str(getattr(model, "model_name", "")).startswith(("qwen", "deepseek-v4.1-flash"))
+        and getattr(model, "extra_body", None) in (None, {"enable_thinking": False})
     )

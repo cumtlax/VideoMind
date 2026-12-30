@@ -34,7 +34,7 @@ def convert(video, args, output):
     return result.returncode == 0 and output.exists() and output.stat().st_size > 0
 
 
-def subtitles(video, explicit=None, model_name="fun-asr-realtime", refresh=False, *, workspace=None,
+def subtitles(video, explicit=None, model_name="fun-asr-realtime", refresh=False, *, workspace=None, asr_folder=None,
               incremental=False, allow_silent=False):
     sidecar = explicit or video.with_suffix(".srt")
     if explicit or sidecar.is_file():
@@ -84,7 +84,7 @@ def subtitles(video, explicit=None, model_name="fun-asr-realtime", refresh=False
         audio = Path(tmp) / "audio.wav"
         if not convert(video, ["-map", "0:a:0", "-ac", "1", "-ar", "16000"], audio):
             raise ValueError("FFmpeg 提取音频失败")
-        transcribe(audio, output, model_name)
+        transcribe(audio, output, model_name, folder=asr_folder or folder)
         cues = read_srt(output)
         output.replace(speech)
         cache.record(folder.name,"字幕")

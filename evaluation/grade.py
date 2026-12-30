@@ -68,7 +68,7 @@ def main():
     args = parser.parse_args()
     folder = args.run.resolve()
     directory, config, pairs = load_run(folder)
-    model = os.getenv("VIDEOMIND_JUDGE_MODEL") or os.getenv("DASHSCOPE_VLM_MODEL") or "qwen3-vl-plus"
+    model = os.getenv("VIDEOMIND_JUDGE_MODEL") or os.getenv("DASHSCOPE_VLM_MODEL") or "qwen4-max"
     client = None if args.offline else AliyunVisionClient().client
     cache = folder / "judge-cache"
     cache.mkdir(exist_ok=True)

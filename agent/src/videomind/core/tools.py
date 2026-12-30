@@ -17,7 +17,11 @@ from videomind.context.session import (
     progress,
 )
 from videomind.core.runtime import MeteredModel
-from videomind.generation.overview import reviewed_summary, summary_history
+from videomind.generation.overview import (
+    SummaryValidationError,
+    reviewed_summary,
+    summary_history,
+)
 from videomind.generation.visualization import Visualization, prepare_visualization
 from videomind.storage.repositories import (
     SegmentRepository,
@@ -25,7 +29,7 @@ from videomind.storage.repositories import (
 )
 from videomind.utils import english
 from videomind.video.media import Cue
-from videomind.workflow.analyzer import frame_evidence
+from videomind.workflow.analyzer import ScreenText, frame_evidence
 from videomind.workflow.tasks import submit
 
 
@@ -161,14 +165,18 @@ def build_tools(ctx: ToolContext):
         ctx.frames_left -= len(set(times) - ctx.completed_frames(row))
         details = []
         observations = ctx.frame_memo.read(row, times) if ctx.frame_memo else frame_evidence(row, times)
+        observations = list(observations)
         for t, text in observations:
-            ref = f"F{len(ctx.seen) + 1}"
+            only_text = isinstance(text, ScreenText)
+            ref = f"S{len(ctx.seen) + 1:04}" if only_text else f"F{len(ctx.seen) + 1}"
             ctx.seen[ref] = Cue(ref, t, t, text)
-            ctx.record(row, ref, "FRAME", round(t * 1000), round(t * 1000))
+            ctx.record(row, ref, "OCR" if only_text else "FRAME", round(t * 1000), round(t * 1000))
+            if only_text:
+                details.append("画面描述不可用，仅识别到屏幕文字。只能引用以下 OCR 文字，不推断动作和外观。")
             details.extend([f"视频 {row.id}", ctx.seen[ref].render()])
         if not details:
             raise VideoNotice("未取得指定时间的画面，请检查视频来源或更换时间点。")
-        if len(details) < 2 * len(times):
+        if len(observations) < len(times):
             details.append("部分采样未返回。仅描述成功获取的时刻，不推断其余时刻。")
         return "\n".join(details)
 
@@ -208,14 +216,27 @@ def build_tools(ctx: ToolContext):
                 )
             if focus.strip():
                 request += " " + focus.strip()[:250]
-        summary = reviewed_summary(
-            ctx.model,
-            cues,
-            request,
-            video_id=row.id if isinstance(ctx.model, MeteredModel) else None,
-            scope=(str(ctx.conversation_id), str(row.task_id), row.status),
-            history=summary_history(ctx.visible_turns, row, ctx.question) if not ctx.summary_slots else (),
-        )
+        try:
+            summary = reviewed_summary(
+                ctx.model,
+                cues,
+                request,
+                video_id=row.id if isinstance(ctx.model, MeteredModel) else None,
+                scope=(str(ctx.conversation_id), str(row.task_id), row.status),
+                history=summary_history(ctx.visible_turns, row, ctx.question) if not ctx.summary_slots else (),
+            )
+        except SummaryValidationError:
+            if not (compact and ctx.summary_slots and isinstance(ctx.model, MeteredModel)
+                    and ctx.model.remaining >= 3):
+                raise
+            # 单片失败只重做本片，缩小结论范围，仍依照全片原文独立复核。
+            summary = reviewed_summary(ctx.model, cues, (
+                "State the single central topic in one sentence. Cite only direct evidence."
+                if english(ctx.question) else
+                "仅用一个短句点明全片讨论的核心问题。只返回一条结论，引用直接说明该主题的原句，不扩展任何细节。"
+            ))
+        if ctx.summary_slots and not summary.claims:
+            raise SummaryValidationError("本片缺少可核实的来源")
         if ctx.select(str(row.id)).task_id != row.task_id:
             raise ValueError("总结期间视频任务已变更，请重试")
         return ctx.record_summary(row, summary, records, compact=compact)

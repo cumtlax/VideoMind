@@ -80,7 +80,7 @@ class RetrievalEvaluationTests(unittest.TestCase):
         rows = [(1, "ASR", 0, 1000, "foo"), (2, "ASR", 1000, 2000, "bar")]
         item = {"query": "unrelated", "windows": [[0, 1]]}
         with patch(
-            "videomind.rag.hybrid._semantic", return_value=[(1, 0.7, 2), (2, 0.69, 2)]
+            "videomind.rag.hybrid._semantic", return_value=[(1, 0.3, 2), (2, 0.29, 2)]
         ) as search:
             result = evaluate(rows, item)
             self.assertEqual(result["ranks"]["pgvector"], [1, 2])

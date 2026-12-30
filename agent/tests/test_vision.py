@@ -46,6 +46,31 @@ class VisionTests(unittest.TestCase):
         cache.report({self.key}, clean=True, apply=True)
         self.assertFalse(folder.exists())
 
+    def test_denied_vlm_keeps_only_ocr_and_stops_without_text(self):
+        import httpx
+        from openai import PermissionDeniedError
+        from videomind.core.runtime import service_error
+        from videomind.video.vision import analyze_frames
+        from videomind.workflow.worker import retry_delay
+
+        response = httpx.Response(403, request=httpx.Request("POST","https://example.org"))
+        exc = PermissionDeniedError("denied", response=response, body={"message":"Free quota exhausted secret"})
+        self.assertIn("免费额度", service_error(exc))
+        self.assertNotIn("secret", service_error(exc))
+        self.assertIsNone(retry_delay(exc,1))
+        with patch("videomind.video.vision.AliyunVisionClient") as provider, patch(
+            "videomind.video.vision.OnlineVideo"
+        ) as online:
+            online.return_value.stem = self.key
+            online.return_value.frames.return_value = {1:b"a"}
+            provider.return_value.describe.side_effect = exc
+            provider.return_value.ocr.return_value = "标题"
+            video = Mock(source_type="ONLINE", id="test")
+            self.assertEqual(next(analyze_frames(video,[1],interactive=True))[2:], (None,"标题"))
+            provider.return_value.ocr.return_value = ""
+            with self.assertRaises(PermissionDeniedError):
+                list(analyze_frames(video,[1],interactive=True))
+
     def test_concurrent_reuse(self):
         self.api.return_value = Mock(choices=[Mock(message=Mock(content="文字"))])
         with ThreadPoolExecutor(2) as pool:

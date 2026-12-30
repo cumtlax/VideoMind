@@ -36,15 +36,12 @@ def upload_dir() -> Path:
 def model_from_env():
     from langchain_openai import ChatOpenAI
 
-    values = [
-        (value or "").strip() for value in (os.getenv("API_KEY"), os.getenv("BASE_URL"), os.getenv("MODEL"))
-    ]
-    if not all(values):
-        raise ValueError("请设置环境变量 API_KEY、BASE_URL、MODEL")
+    key, host = asr_settings()
     return ChatOpenAI(
-        api_key=values[0],
-        base_url=values[1],
-        model=values[2],
+        api_key=key,
+        base_url=host + "/compatible-mode/v1",
+        model=os.getenv("MODEL") or "deepseek-v4.1-flash",
+        extra_body={"enable_thinking": False},
         timeout=setting("MODEL_CALL_SECONDS", 30, 1),
         max_retries=0,
         max_tokens=setting("MAX_OUTPUT_TOKENS", 8192, 1),
@@ -64,7 +61,7 @@ def asr_model():
 def asr_settings():
     key = os.getenv("DASHSCOPE_API_KEY", "").strip()
     if not key or not key.isascii() or not key.isprintable():
-        raise ValueError("请在 .env 填写北京地域的 DASHSCOPE_API_KEY，或提供 SRT 字幕")
+        raise ValueError("请在 .env 填写北京地域的 DASHSCOPE_API_KEY")
     workspace = os.getenv("DASHSCOPE_WORKSPACE_ID", "").strip()
     if workspace and not re.fullmatch("[A-Za-z0-9-]{1,63}", workspace):
         raise ValueError("请检查 .env 中的 DASHSCOPE_WORKSPACE_ID")

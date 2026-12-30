@@ -21,6 +21,38 @@ class CoreBoundaryTests(unittest.TestCase):
         self.assertEqual(ctx.batch_frames, 8)
         self.assertFalse(ctx.touched)
 
+    def test_related_questions_share_only_a_single_target(self):
+        import json
+
+        from videomind.core.runtime import MeteredModel, Usage
+
+        items = ["买了多少？","为什么？","用在哪里？"]
+        ctx = ToolContext(uuid4(),question="".join(items))
+        ctx.videos = lambda: [Mock(), Mock()]
+        ctx.listing = lambda: "1. 甲 2. 乙"
+        raw = Mock()
+        for targets, count in [([1,1,1],1),([1,1,2],3)]:
+            raw.invoke.return_value.content = json.dumps({
+                "items":[{"video":n,"visual":False} for n in targets], "shared_query":"购买数量 原因 用途"
+            })
+            plan = prepare_items(MeteredModel(raw,Usage()),ctx,"",items,None)
+            self.assertEqual(len(plan),count)
+            if count == 1:
+                self.assertEqual(plan[0].question, ctx.question)
+                self.assertEqual(plan[0].options["video"],1)
+
+    def test_numbered_subquestions_cannot_silently_change_current_video(self):
+        from unittest.mock import patch
+
+        rows = [Mock(id=uuid4()), Mock(id=uuid4())]
+        ctx = ToolContext(uuid4(),rows[0].id,question="1. 规则 2. 代码 3. 视频2说了什么")
+        ctx.videos = lambda: rows
+        ctx.listing = lambda: "*1. 甲 2. 乙"
+        plan = {i: {"video":2,"independent":True} for i in range(3)}
+        with patch("videomind.core.planner.plan_batch", return_value=plan):
+            items = prepare_items(Mock(),ctx,"",["规则","代码","视频2说了什么"],None)
+        self.assertEqual([item.target(ctx,rows).id for item in items], [rows[0].id,rows[0].id,rows[1].id])
+
     def test_invalid_comparison_is_distinct_from_regular_answer(self):
         ctx = Mock()
         ctx.videos.return_value = [Mock(), Mock()]

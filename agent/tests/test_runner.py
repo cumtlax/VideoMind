@@ -108,7 +108,7 @@ class RunnerTests(unittest.TestCase):
         from videomind.core.runtime import invoke_at
 
         client = Mock(
-            model_name="deepseek-flash", openai_api_base="https://api.deepseek.com", extra_body=None
+            model_name="qwen4-max", openai_api_base="https://dashscope.aliyuncs.com", extra_body=None
         )
         client.invoke.return_value = reply("private response")
         traced = []
@@ -117,13 +117,13 @@ class RunnerTests(unittest.TestCase):
         with capture() as events:
             for key in ("plan", "evidence_review", "synthesis"):
                 invoke_at(model, key, [HumanMessage(content="private request")])
-            client.openai_api_base = "https://api.deepseek.com.example.invalid"
+            client.openai_api_base = "https://dashscope.aliyuncs.com.example.invalid"
             invoke_at(model, "plan", [])
         self.assertEqual([e["fast"] for e in events], [True, False, False, False])
         self.assertEqual([e["stage"] for e in events], ["plan", "evidence_review", "synthesis", "plan"])
         self.assertNotIn("private", str(events) + str(traced))
         self.assertEqual(
-            client.invoke.call_args_list[0].kwargs["extra_body"]["thinking"]["type"], "disabled"
+            client.invoke.call_args_list[0].kwargs["extra_body"]["enable_thinking"], False
         )
         self.assertEqual(client.invoke.call_args_list[-1].kwargs, {})
 

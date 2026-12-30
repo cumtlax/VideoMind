@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from videomind.core.telemetry import trace_sink
-from videomind.rag.e5 import MODEL, query_vector
+from videomind.rag.embedding import model_id, query_vector, rank_documents
 from videomind.rag.rerank import cross_rank, fuse, rerank
 from videomind.rag.retrieval import Retriever, excerpt
 from videomind.rag.rewrite import topic_words
@@ -29,7 +29,7 @@ def lexical_index(cues):
 
 
 def _semantic(rows, query):
-    return VectorRepository().nearest([r[0] for r in rows], MODEL, query_vector(query.strip()))
+    return VectorRepository().nearest([r[0] for r in rows], model_id(), query_vector(query.strip()))
 
 
 def search(rows, query, *, trace=None, hybrid=True, expand=True, scores=None, rewrite=None):
@@ -60,11 +60,8 @@ def search(rows, query, *, trace=None, hybrid=True, expand=True, scores=None, re
                 if nearest[0][2] < len(rows):
                     status += "（部分向量缺失，未索引片段只用 BM25）"
                 peak = nearest[0][1]
-                # E5 余弦分数集中，舍弃低分背景和距离峰值过远的命中。
-                threshold = max(peak - 0.045, 0.80 if sparse else 0.85)
-                if not sparse and len(nearest) >= 3 and peak - nearest[-1][1] >= 0.035:
-                    threshold = max(0.81, peak - 0.025)
-                dense = {index.positions[str(sid)]: score for sid, score, _ in nearest if score >= threshold}
+                threshold = max(0.38 if sparse else 0.50, peak - 0.18)
+                dense = {index.positions[str(sid)]: score for sid, score, _ in nearest if score >= threshold and str(sid) in index.positions}
             else:
                 status = "降级为 BM25（暂无匹配版本向量）"
         except (ValueError, OSError, RuntimeError):
@@ -79,7 +76,7 @@ def search(rows, query, *, trace=None, hybrid=True, expand=True, scores=None, re
     # 短句常把对象与答案分在相邻两条。防止重复的泛词挤掉强语义命中。
     if len(ranked) == 5 and lexical and len(semantic) >= 2:
         for pos in semantic[:2]:
-            if pos not in ranked and dense[pos] >= 0.85 and pos not in index.noise:
+            if pos not in ranked and dense[pos] >= 0.60 and pos not in index.noise:
                 victim = next((i for i in reversed(ranked[1:]) if i not in semantic[:2]), None)
                 if victim is not None:
                     ranked.remove(victim)
@@ -105,6 +102,15 @@ def search(rows, query, *, trace=None, hybrid=True, expand=True, scores=None, re
                     ranked = reranked
                     keys |= keywords(normalize(" ".join(pair)))
                     status += "（中英双路检索）"
+    pool_ids = list(dict.fromkeys([*ranked, *stages.get("跨语言融合", []), *fused]))[:30]
+    if hybrid and len(pool_ids) > 1:
+        try:
+            order = rank_documents(query, [rows[i][4] for i in pool_ids])
+            stages["特征重排"] = ranked
+            ranked = [pool_ids[i] for i in order[:5]]
+            status += " + 百炼重排"
+        except (ValueError, OSError, RuntimeError):
+            status += "（百炼重排不可用，使用特征排序）"
     stages["重排序"] = ranked
     ranks = {name: [rows[i][0] for i in order[:5]] for name, order in stages.items()}
     if scores is not None:

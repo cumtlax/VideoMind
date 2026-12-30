@@ -15,6 +15,7 @@ LOG = logging.getLogger(__name__)
 _LIMITS = {
     "LLM": ("LLM_CONCURRENCY", 8),
     "ASR": ("ASR_GLOBAL_CONCURRENCY", 4),
+    "RETRIEVAL": ("RETRIEVAL_CONCURRENCY", 6),
     "VISION": ("VISION_CONCURRENCY", 6),
 }
 _gates = {k: Lock() for k in _LIMITS}

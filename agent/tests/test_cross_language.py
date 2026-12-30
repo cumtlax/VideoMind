@@ -12,6 +12,7 @@ from videomind.rag.rewrite import rewriter
 
 class CrossLanguageTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("videomind.rag.hybrid.rank_documents", side_effect=ValueError))
         self.rows = [
             (uuid4(), "SUBTITLE", i * 1000, (i + 1) * 1000, text)
             for i, text in enumerate(
@@ -28,7 +29,7 @@ class CrossLanguageTests(unittest.TestCase):
         return [(self.rows[i][0], score, 3) for i, score in enumerate(values)]
 
     def test_cross_language_support_recovers_weak_semantic(self):
-        weak = self.nearest(0.829, 0.824, 0.823)
+        weak = self.nearest(0.429, 0.424, 0.423)
         with patch("videomind.rag.hybrid._semantic", return_value=weak):
             self.assertFalse(search(self.rows, "洋流").hits)
             scores = {}
@@ -45,7 +46,7 @@ class CrossLanguageTests(unittest.TestCase):
         self.translate.return_value = ("baking time", "ocean currents heat")
         with patch(
             "videomind.rag.hybrid._semantic",
-            return_value=self.nearest(0.832, 0.821, 0.812),
+            return_value=self.nearest(0.432, 0.421, 0.412),
         ):
             self.assertFalse(search(self.rows, "烘烤时间", rewrite=self.translate).hits)
 
@@ -97,7 +98,7 @@ class CrossLanguageTests(unittest.TestCase):
             ),
             patch(
                 "videomind.rag.hybrid._semantic",
-                return_value=self.nearest(0.832, 0.824, 0.812),
+                return_value=self.nearest(0.432, 0.424, 0.412),
             ),
         ):
             _, result = ctx.lookup(

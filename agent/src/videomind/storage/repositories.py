@@ -501,15 +501,15 @@ class SegmentRepository:
 
 
 class VectorRepository:
-    def hashes(self, ids, model):
+    def hashes(self, ids, model, dimensions):
         with connection() as db:
             return dict(
                 db.execute(
                     """
                 SELECT segment_id,content_hash FROM video_vectors WHERE model=%s
-                AND segment_id=ANY(%s::uuid[]) AND dimensions=384 AND vector_dims(embedding)=384
+                AND segment_id=ANY(%s::uuid[]) AND dimensions=%s AND vector_dims(embedding)=%s
             """,
-                    (model, ids),
+                    (model, ids, dimensions, dimensions),
                 ).fetchall()
             )
 

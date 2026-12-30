@@ -173,6 +173,10 @@ def combine_videos(model, parent, videos, comparison, results, supplement, evide
         accept(n, agent, answer)
     titles = {n: videos[n - 1].title for n in comparison}
     gaps = missing_facts(model, parent.question, titles, facts)
+    if isinstance(model, MeteredModel) and model.remaining >= 5:
+        for n, query in comparison.items():
+            if n not in facts:
+                gaps.setdefault(n, query)
     for n, q in gaps.items():
         row = videos[n - 1]
         if row.status != "READY":
@@ -185,7 +189,11 @@ def combine_videos(model, parent, videos, comparison, results, supplement, evide
     for n, title in titles.items():
         answer = facts.get(n, "Insufficient evidence." if en else "本片所问内容暂未核实。")
         lines.append(f"{'Video' if en else '视频'} {n} · {title}\n{answer}")
-    lines.append(synthesize(model, parent.question, facts))
+    if len(facts) == len(titles):
+        lines.append(synthesize(model, parent.question, facts))
+    else:
+        lines.append("Incomplete coverage. Only verified results are shown." if en
+                     else "部分视频缺少可核实的资料，仅列出逐片结果，暂不做跨片归纳。")
     return "\n\n".join(lines)
 
 

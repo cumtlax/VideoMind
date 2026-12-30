@@ -18,7 +18,7 @@ uv run main.py --reindex
 
 从旧版升级时先退出旧 CLI 和 Worker。新版 Worker 首次启动时会在独占锁下将片段正文索引替换为 SHA-256 摘要索引，保留原文、片段编号和向量。也可在 Worker 停止时执行 `uv run main.py --init-db` 完成升级。
 
-新视频由 Worker 自动建索引。已有视频用 `--reindex` 补建缺失或过期的向量。模型位于 `.videomind/models/multilingual-e5-small/`，缺少时仅用 BM25。可在根目录运行 `uv run python -c "from videomind.rag.embedding import ensure_model; ensure_model(download=True)"` 安装。加 --trace 查看工具名称、检索排名、上下文估算和本轮主模型 Token 用量。接口未返回用量时会明确标注统计不完整。详见[短视频系统评测](reports/short-video.md)。
+新视频由 Worker 自动建索引。已有视频用 `--reindex` 补建缺失或过期的向量。升级时先运行 `uv run main.py --init-db` 放宽旧记忆向量的维度限制。百炼向量接口不可用时保留 BM25，重排失败时使用特征排序。加 --trace 查看工具名称、检索排名、上下文估算和本轮主模型 Token 用量。接口未返回用量时会明确标注统计不完整。详见[短视频系统评测](reports/short-video.md)。
 
 ## Web 工作台
 
@@ -57,7 +57,7 @@ uv run main.py --session demo
 
 `.env` 中的 `VIDEOMIND_COMPRESSION_MODE` 可选 `auto`、`manual`、`off`，自动阈值默认 0.8。项目预算上限为 1M tokens，请把 `VIDEOMIND_MODEL_CONTEXT_TOKENS` 设为所用模型实际总窗口，系统会扣除输出预留和估算余量。修改后重启 CLI。
 
-加入其他视频后可以说“切回第一个视频”或“比较前两个视频”。Markdown 笔记保存在 `outputs/notes/`。设置 `DASHSCOPE_VISION_ENABLED=true` 并加 `--vision` 才会向阿里云发送截图，DeepSeek 只接收文字结果，查看工具名时加 `--trace`。
+加入其他视频后可以说“切回第一个视频”或“比较前两个视频”。Markdown 笔记保存在 `outputs/notes/`。设置 `DASHSCOPE_VISION_ENABLED=true` 并加 `--vision` 才会向阿里云发送截图，千问 Agent 接收文字结果，查看工具名时加 `--trace`。
 
 退出对话不停止独立 Worker。已解析区间可直接提问。需要后续片段或全片资料时，看到“问题已保存”即可继续聊天或退出。Worker 会在资料就绪后执行续答，可能产生模型费用。重新进入同一会话可查看结果，`/progress` 可查看当前视频待答问题。详见[架构说明](architecture.md)和[实施计划](../建议.md)。
 

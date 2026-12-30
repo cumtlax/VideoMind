@@ -76,7 +76,6 @@ services:
     volumes:
       - runtime:/app/.videomind
       - notes:/app/outputs
-      - ./.videomind/models:/seed:ro
 
   api:
     <<: *runtime

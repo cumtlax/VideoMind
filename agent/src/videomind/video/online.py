@@ -182,7 +182,7 @@ class OnlineVideo:
             audio = next((p for p in work.glob("audio.*") if p.suffix != ".part"), None)
             if not audio:
                 raise ValueError("未获取到音频")
-            cues, path = subtitles(audio, model_name=model, refresh=True, workspace=work)
+            cues, path = subtitles(audio, model_name=model, refresh=True, workspace=work, asr_folder=self.folder)
             path.replace(speech)
             return cues, speech
 

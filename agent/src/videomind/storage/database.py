@@ -185,6 +185,10 @@ def initialize() -> str:
         if legacy and not conn.execute("SELECT pg_try_advisory_xact_lock(240003)").fetchone()[0]:
             raise ValueError("请先停止旧 Worker，再升级视频索引。")
         conn.execute(_schema_sql(schema))
+        # 保留历史向量，允许不同模型维度。读写时按 memory_model 隔离。
+        if conn.execute("""SELECT 1 FROM pg_attribute WHERE attrelid='messages'::regclass
+                           AND attname='memory_vector' AND atttypmod >= 0""").fetchone():
+            conn.execute("ALTER TABLE messages ALTER COLUMN memory_vector TYPE public.vector")
         conn.execute(_cleanup_sql(schema))
     return schema
 
@@ -347,7 +351,7 @@ def _schema_sql(schema: str):
             ADD COLUMN IF NOT EXISTS corrected_by UUID,
             ADD COLUMN IF NOT EXISTS invalidated BOOLEAN NOT NULL DEFAULT FALSE,
             ADD COLUMN IF NOT EXISTS summary_sources UUID[],
-            ADD COLUMN IF NOT EXISTS memory_vector public.vector(384),
+            ADD COLUMN IF NOT EXISTS memory_vector public.vector,
             ADD COLUMN IF NOT EXISTS memory_model TEXT,
             ADD COLUMN IF NOT EXISTS artifacts JSONB NOT NULL DEFAULT '[]'::jsonb;
         -- 为早期版本已完整保存的连续问答建立关联，跳过未完成请求。

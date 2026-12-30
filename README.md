@@ -20,13 +20,23 @@ VideoMind 是一个支持简体中文和英文的长视频分析助手。上传�
 
 ## 解析与数据保留
 
-语音识别每次最多提交 30 秒音频，有可靠词级时间时按句切分。检索时补充相邻语句，尽量让问题、条件和答案一起出现。升级后可以直接用已有资料继续问答。只有需要按新规则重新切分旧转写时，才需重新提交文件或链接，可能再次产生转写费用。已有回答保持原样。[查看二分查找视频复测](docs/问题复盘/15-句级转写与多主题定位.md)
+语音识别每次最多提交 30 秒音频，有可靠词级时间时按句切分。检索时补充相邻语句，尽量让问题、条件和答案一起出现。升级后可以直接用已有资料继续问答。旧字幕和分段缓存继续可用。新转写会保留百炼返回的最终句和词级时间，切句规则变化时可以本地重算。旧缓存没有原始词表，重新切句仍可能产生费用。已有回答保持原样。[查看二分查找视频复测](docs/问题复盘/15-句级转写与多主题定位.md)
 
 同一账户重复上传相同内容和扩展名的文件时，可复用上传副本和兼容的转写缓存。仅同一会话复用原任务。本地视频默认并行转写 2 段，可在 `.env` 设置 `VIDEOMIND_ASR_CONCURRENCY` 为 1 至 4。在线视频按顺序转写。
 
 删除网页会话需二次确认，聊天记录和笔记将被删除。删除最后一个引用视频的会话后，系统自动清理服务端上传副本、转写、向量和画面缓存，保留电脑上的原始文件。正在使用的文件由 Worker 稍后重试清理。
 
-网页默认开启画面分析。Worker 使用 Silero VAD 在本地检测人声，首次使用会下载并校验 ONNX 权重。无人声的音频块跳过转写。每个没有字幕或转写覆盖的 30 秒窗口最多自动采样一帧，Agent 也可按问题抽帧。截图会发送给阿里云 VLM 和 OCR，可能产生费用。画面描述仅代表采样时刻。设置 `DASHSCOPE_VISION_ENABLED=false` 可关闭视觉服务。
+网页默认开启画面分析。纯静音直接跳过，其余音频启用 Fun-ASR 云端人声检测。遇到空白 400 响应时，再由千问音频模型复核。每个没有字幕或转写覆盖的 30 秒窗口最多自动采样一帧，Agent 也可按问题抽帧。截图会发送给阿里云 VLM 和 OCR，可能产生费用。画面描述仅代表采样时刻。设置 `DASHSCOPE_VISION_ENABLED=false` 可关闭视觉服务。
+
+### 转写防重复与费用
+
+[查看 ASR 重复提交问题复盘与模拟测试结果](docs/问题复盘/17-ASR重复提交与费用核对.md)
+
+同一缓存目录下，工作空间和模型相同、解码后 PCM 完全一致的音频块可跨来源复用。整轨和分段都按块保存，解码或分块边界变化会影响命中。各来源独立保存缓存副本，随来源清理。
+
+同一块在连续失败期间最多提交 3 次，含换编码。连续 3 次服务异常会暂停该工作空间和模型的新请求 60 秒。读取超时、响应不完整或提交中断时，Worker 停止自动重放。结果未知或用尽预算后，请等 10 分钟再手动重试。上游是否已收费需查百炼账单。
+
+运行 `uv run --locked python main.py --cache stats` 查看本月提交次数、时长、重复尝试、拦截和原始句复用。本地和 Docker 部署使用独立缓存卷，请在对应环境查看。统计从升级后开始，按本机缓存目录汇总，保存在 `.videomind/asr-usage.json`。估算包含失败尝试，按 `VIDEOMIND_ASR_PRICE_PER_SECOND`（默认 0.00033 元/秒）计算，不含千问人声复核、其他模型、优惠或抵扣。
 
 ## 可观测性
 
@@ -40,7 +50,7 @@ uv run --locked python -m scripts.trace_report <TraceID> --project videomind-sta
 
 ## Docker 一键启动
 
-首次部署先将 `.env.example` 复制为 `.env`，填写主模型、百炼、JWT 密钥、RabbitMQ 账号密码和独立的 `VIDEOMIND_DOCKER_DB_PASSWORD`。已有本地配置时保留原文件，只补缺项。
+首次部署先将 `.env.example` 复制为 `.env`，填写百炼 API Key、JWT 密钥、RabbitMQ 账号密码和独立的 `VIDEOMIND_DOCKER_DB_PASSWORD`。已有本地配置时保留原文件，只补缺项。
 
 ~~~powershell
 docker compose -f compose.stack.yaml up -d --build --wait
@@ -60,14 +70,13 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 uv run python -c "import secrets; from dotenv import dotenv_values,set_key; dotenv_values('.env').get('VIDEOMIND_JWT_SECRET') or set_key('.env','VIDEOMIND_JWT_SECRET',secrets.token_urlsafe(48))"
 ~~~
 
-参照 [.env.example](.env.example) 填写 `.env`。配置主模型的 `API_KEY`、`BASE_URL`、`MODEL`，数据库连接 `VIDEOMIND_POSTGRES_DSN` 和 RabbitMQ 用户名、密码。语音转写和画面分析还需 `DASHSCOPE_API_KEY`。提问会向模型服务发送相关文本，转写和画面分析会分别发送音频和截图，可能产生费用。
+参照 [.env.example](.env.example) 填写 `.env`。配置北京地域的 `DASHSCOPE_API_KEY`，数据库连接 `VIDEOMIND_POSTGRES_DSN` 和 RabbitMQ 用户名、密码。所有模型使用阿里云百炼。问答、向量化和重排会发送相关文本（包括历史问答），转写和画面分析会发送音频和截图，按调用计费。升级后用 `--reindex` 补建视频向量，旧会话记忆按需向量化。
 
 **2. 准备数据库和工作台**。首次安装或从旧版升级时，先停止旧服务。已有 RabbitMQ 实例可跳过第一行。
 
 ~~~powershell
 docker compose up -d rabbitmq
 uv run main.py --init-db
-uv run python -c "from videomind.rag.embedding import ensure_model; ensure_model(download=True)"
 uv run main.py --reindex
 npm --prefix frontend ci
 npm --prefix frontend run build
@@ -98,6 +107,6 @@ uv run --locked python -m scripts.serve
 
 ## 技术与文档
 
-Vue 3 + TypeScript 提供工作台，FastAPI 通过 SSE 推送进度和回答。LangChain 与 DeepSeek 负责工具调用，RabbitMQ 分发视频任务，Worker 使用 yt-dlp、FFmpeg、Fun-ASR 和 Qwen 处理视频。PostgreSQL 与 pgvector 保存资料和记忆，检索使用 BM25、E5、RRF 和重排序。
+Vue 3 + TypeScript 提供工作台，FastAPI 通过 SSE 推送进度和回答。LangChain 与百炼 DeepSeek V4.1 Flash 负责问答和工具调用，Qwen4-Max 负责画面理解，Qwen-VL-OCR 提取画面文字，RabbitMQ 分发视频任务，Worker 使用 yt-dlp、FFmpeg、Fun-ASR 和 Qwen 处理视频。PostgreSQL 与 pgvector 保存资料和记忆，检索使用 BM25、Qwen3.7 Text Embedding（2560 维）、RRF 和 Qwen3.7 Text Rerank。重排暂不可用时保留特征排序。
 
 [架构](docs/architecture.md) · [前端](frontend/README.md) · [后端 API](backend/README.md) · [使用与维护](docs/usage.md) · [自动评测](evaluation/README.md) · [并发与恢复测试](docs/reports/web-load.md) · [开发复盘](docs/问题复盘/README.md)

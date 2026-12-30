@@ -11,8 +11,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
+from openai import OpenAIError
+
 from videomind.config import setting
 from videomind.core.observability import span
+from videomind.core.runtime import service_error
 from videomind.storage.database import DatabaseError
 from videomind.storage.models import VideoRecord
 from videomind.storage.repositories import (
@@ -104,8 +107,6 @@ class VideoWorkflow:
         if stream and visual and not info.has_audio:
             cues = []
             stream = False
-        if stream:
-            cues.detect_speech = visual
         duration = (
             round(cues.duration * 1000)
             if stream
@@ -122,6 +123,7 @@ class VideoWorkflow:
         analysis_stage = "TRANSCRIBING" if stream else "READING_SUBTITLES"
         self.tasks.update(task_id, current_stage=analysis_stage, total_parts=len(ranges))
         completed = indexed = count = 0
+        vision_warning = None
         by_part = {}
         coverage = {}
         if not stream:
@@ -200,7 +202,16 @@ class VideoWorkflow:
                         times = visual_samples(rows if stream else coverage.get(number, []), start, end)
                         if times:
                             self.tasks.update(task_id, current_stage="ANALYZING_FRAMES")
-                            samples = visual_segments(video, times)
+                            try:
+                                samples = visual_segments(video, times)
+                            except OpenAIError as exc:
+                                if not drafts:
+                                    raise
+                                samples = []
+                                vision_warning = service_error(exc, "视觉模型") + "部分时段仅保留转写或字幕。"
+                            described = {d.start_ms for d in samples if d.segment_type == "FRAME_DESCRIPTION"}
+                            if samples and any(round(t * 1000) not in described for t in times):
+                                vision_warning = "部分画面仅识别到文字，缺少画面描述。"
                             if reason := stop_reason():
                                 return WorkflowResult(task_id, video_id, reason, len(ranges), completed, count, indexed)
                             drafts.extend(samples)
@@ -271,6 +282,6 @@ class VideoWorkflow:
             current_stage="READY",
             completed_parts=completed,
             finished_at=datetime.now(UTC),
-            error_message="无字幕和音轨，可用 --vision 按需查看画面" if not stream and not cues and not visual else None,
+            error_message="无字幕和音轨，可用 --vision 按需查看画面" if not stream and not cues and not visual else vision_warning,
         )
         return WorkflowResult(task_id, video_id, "READY", len(ranges), completed, count, indexed)

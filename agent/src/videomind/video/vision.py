@@ -1,6 +1,6 @@
 """阿里云百炼视觉理解和 OCR 客户端。
 
-DeepSeek 继续负责 Agent。该模块只处理关键帧的画面描述和文字识别。
+该模块只处理关键帧的画面描述和文字识别。
 """
 
 from __future__ import annotations
@@ -14,10 +14,10 @@ from hashlib import sha256
 from pathlib import Path
 from threading import Lock
 
-from openai import APIConnectionError, OpenAI
+from openai import OpenAI, OpenAIError
 
 from videomind.config import setting
-from videomind.core.resources import slot
+from videomind.core.resources import CapacityTimeout, slot
 from videomind.core.telemetry import measure
 from videomind.storage import cache
 from videomind.video.media import extract
@@ -53,8 +53,8 @@ class AliyunVisionClient:
             "DASHSCOPE_VLM_BASE_URL",
             "https://dashscope.aliyuncs.com/compatible-mode/v1",
         ).strip()
-        self.vlm_model = os.getenv("DASHSCOPE_VLM_MODEL", "qwen3-vl-plus").strip()
-        self.ocr_model = os.getenv("DASHSCOPE_OCR_MODEL", self.vlm_model).strip()
+        self.vlm_model = os.getenv("DASHSCOPE_VLM_MODEL", "qwen4-max").strip()
+        self.ocr_model = os.getenv("DASHSCOPE_OCR_MODEL", "qwen-vl-ocr").strip()
         self._key = key
         self._interactive = interactive
         self._init_lock = Lock()
@@ -82,6 +82,7 @@ class AliyunVisionClient:
                         ],
                     }
                 ],
+                extra_body={"enable_thinking": False} if not allow_empty else {},
                 temperature=0,
                 max_tokens=800,
             )
@@ -188,13 +189,23 @@ def analyze_frames(video, times, *, interactive=False):
         for t, data in images.items():
             description, ocr = jobs[data]
             path = cache.ROOT / "frames" / key / f"frame-{round(t * 1000)}.jpg"
-            observation = description.result()
+            # 两条通道独立完成。无描述时仅保留 OCR 文字，禁止据此推断动作。
+            failure = None
+            try:
+                observation = description.result()
+            except (OpenAIError, CapacityTimeout, ValueError, TimeoutError) as exc:
+                failure = exc
+                observation = None
             try:
                 text = ocr.result()
-            except APIConnectionError:
-                if not interactive:
+            except (OpenAIError, CapacityTimeout, ValueError, TimeoutError) as exc:
+                if failure:
+                    raise failure from None
+                if not interactive and getattr(exc, "status_code", None) not in (401, 403, 404):
                     raise
                 text = None
+            if failure and not (text and text.strip()):
+                raise failure
             yield t, str(path), observation, text
     finally:
         for pair in jobs.values():

@@ -107,7 +107,9 @@ def tool_progress(call_id, name, action, ctx):
             if isinstance(exc, Timeout):
                 fields["reason"] = "等待画面缓存超时，请稍后重试。"
             elif isinstance(exc, OpenAIError):
-                fields["reason"] = f"视觉服务请求失败（{type(exc).__name__}）。"
+                from videomind.core.runtime import service_error
+
+                fields["reason"] = service_error(exc, "视觉模型")
             elif isinstance(exc, subprocess.TimeoutExpired):
                 fields["reason"] = "读取视频画面超时。"
             else:
@@ -120,9 +122,11 @@ def tool_progress(call_id, name, action, ctx):
                 sampled_ms=[
                     ctx.refs[k]["start_ms"]
                     for k in list(ctx.seen)[before:]
-                    if k in ctx.refs and ctx.refs[k]["type"] == "FRAME"
+                    if k in ctx.refs and ctx.refs[k]["type"] in {"FRAME", "OCR"}
                 ],
             )
+            if any(ctx.refs[k]["type"] == "OCR" for k in list(ctx.seen)[before:] if k in ctx.refs):
+                fields["reason"] = "部分画面仅取得 OCR 文字，无法核实这些画面的动作或外观。"
         report(
             "tool_end",
             **fields,
@@ -153,7 +157,7 @@ def capture():
 def measure(kind, **fields):
     events = _current.get()
     traced = bool(trace_id())
-    legacy = not traced and kind in {"model", "vision", "asr"} and os.getenv("VIDEOMIND_MODEL_METRICS") == "1"
+    legacy = not traced and kind in {"model", "vision", "asr", "embedding", "rerank", "vad"} and os.getenv("VIDEOMIND_MODEL_METRICS") == "1"
     if events is None and not (traced or legacy):
         yield None
         return

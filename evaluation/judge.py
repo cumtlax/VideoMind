@@ -164,6 +164,7 @@ def judge_call(prompt, data, images, model, cache, client, validator):
         result = client.chat.completions.create(
             model=model,
             temperature=0,
+            extra_body={"enable_thinking": False},
             max_tokens=3000,
             messages=[{"role": "system", "content": prompt}, {"role": "user", "content": content}],
         )

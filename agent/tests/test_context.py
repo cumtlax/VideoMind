@@ -79,9 +79,9 @@ class ContextTests(unittest.TestCase):
         self.assertTrue(self.db.turns([self.a], self.model_name())[0].indexed)
 
     def model_name(self):
-        from videomind.rag.e5 import MODEL
+        from videomind.rag.embedding import model_id
 
-        return MODEL
+        return model_id()
 
     def test_manual_compaction_usage(self):
         self.chat.trace = write_trace
@@ -157,7 +157,7 @@ class ContextTests(unittest.TestCase):
 
     def test_weak_matches_and_unrelated_summary(self):
         self.db.summarize([self.a], [self.first], "卡布奇诺的配方", self.db.version())
-        with patch.object(self.db, "nearest", return_value=[(self.first, 0.86)]):
+        with patch.object(self.db, "nearest", return_value=[(self.first, 0.42)]):
             msgs = self.history(query="视频里哪个数据库支持事务？")
         self.assertFalse(any(m.id.startswith(("vm-recap-", "vm-summary")) for m in msgs))
 

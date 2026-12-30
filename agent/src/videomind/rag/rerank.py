@@ -76,11 +76,11 @@ def cross_rank(index, pair, nearest, original, *, calibrate=True):
     matched = core.intersection(index.postings)
     supported = len(matched) >= 2 and len(matched) >= 0.4 * len(core)
     distinct = len(nearest) >= 3 and gap >= 0.035
-    # E5 的绝对分数集中。只有译文核心词被覆盖，或相似度明显分层且前列有词法佐证，才降低门槛。
+    # 只有译文核心词被覆盖，或相似度明显分层且前列有词法佐证，才降低门槛。
     agreement = any(index.positions[str(sid)] in lexical for sid, _, _ in nearest[:3])
-    floor = 0.81 if calibrate and (supported or (distinct and agreement)) else 0.85
-    threshold = max(floor, peak - (0.045 if supported else 0.025))
-    dense = {index.positions[str(sid)]: sim for sid, sim, _ in nearest if sim >= threshold}
+    floor = 0.38 if calibrate and (supported or (distinct and agreement)) else 0.50
+    threshold = max(floor, peak - (0.18 if supported else 0.12))
+    dense = {index.positions[str(sid)]: sim for sid, sim, _ in nearest if sim >= threshold and str(sid) in index.positions}
     if not dense:
         return [], [], list(original)
     for i, score in index.lexical(terms, extras, scope).items():
