@@ -5,7 +5,7 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import replace
 
-from videomind.rag.chunking import passages
+from videomind.rag.chunking import SPEECH, passages
 from videomind.rag.tokenization import HESITATION, normalize, terms, variants
 from videomind.video.boundaries import divide
 
@@ -38,7 +38,7 @@ def mostly_english(cues):
 
 
 class Retriever:
-    def __init__(self, cues):
+    def __init__(self, cues, kinds=()):
         if not cues:
             raise ValueError("当前范围没有可检索的字幕")
         self.cues = cues
@@ -57,13 +57,17 @@ class Retriever:
         self.han_df = Counter()
         self.joins = defaultdict(list)
         self.vocab = []
+        previous = None
         self.counts = []
         for i, text in enumerate(self.normalized):
             self.han_df.update(set(re.findall("[一-鿿]", text)))
-            if i and self.parents[i] == self.parents[i - 1]:
-                boundary = self.normalized[i - 1][-1:] + text[:1]
-                if re.fullmatch(r"[\u4e00-\u9fff]{2}", boundary):
-                    self.joins[boundary].append(i)
+            if not kinds or kinds[i] in SPEECH:
+                if (previous is not None and self.parents[i] == self.parents[previous]
+                        and cues[i].start - cues[previous].end <= 3):
+                    boundary = self.normalized[previous][-1:] + text[:1]
+                    if re.fullmatch(r"[\u4e00-\u9fff]{2}", boundary):
+                        self.joins[boundary].append((previous, i))
+                previous = i
             tokens = Counter(terms(text))
             self.vocab.append(set(tokens))
             self.counts.append(sum(tokens.values()))
@@ -76,9 +80,9 @@ class Retriever:
         scores = Counter()
         for key in sorted(keys):
             # 只有中文双字词横跨同一语段内的断句时才补召回，引用仍指向两条原字幕。
-            for i in self.joins.get(key, ()):
-                if i in scope:
-                    scores[i - 1] += 0.5
+            for left, i in self.joins.get(key, ()):
+                if i in scope and left in scope:
+                    scores[left] += 0.5
                     scores[i] += 0.5
             for form in sorted(variants(key)):
                 rows = self.postings.get(form, ())

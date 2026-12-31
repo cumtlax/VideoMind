@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from fastapi import HTTPException
-from videomind.core.observability import span, trace_id
+from videomind.runtime.observability import span, trace_id
 
 from .exceptions import ServiceError
 

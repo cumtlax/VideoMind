@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onBeforeUnmount, ref } from 'vue'
 import { ArrowUp, Plus, X, Film, Link2, RotateCw } from 'lucide-vue-next'
-import { api, type StoredMessage, type Video, type Step, type Usage } from './api'
+import { api, type AskTarget, type StoredMessage, type Video, type Step, type Usage } from './api'
 import { ask, listen } from './events'
 import { submission } from './composer'
 import Activity from './Activity.vue'
 import MarkdownText from './MarkdownText.vue'
 import VisualizationPlayer from './VisualizationPlayer.vue'
-import { conversationRows, progressText } from './turns'
+import { applyReply, conversationRows, progressText, updatePending } from './turns'
 import VideoProgress from './VideoProgress.vue'
 
 const steps = ref<Step[]>([])
@@ -185,10 +185,11 @@ function drop(event: DragEvent) {
   event.preventDefault()
   attach(event.dataTransfer.files)
 }
+let retryTurn: { question: string; trace: string; target: AskTarget } | undefined
 async function send() {
   const text = draft.value.trim()
   const file = attachment.value
-  if ((!text && !file) || asking.value) return
+  if ((!text && !file) || asking.value || switching.value) return
   error.value = ''
   let request
   try {
@@ -198,7 +199,11 @@ async function send() {
     return
   }
   const { source, question } = request
-  const traceId = Array.from(crypto.getRandomValues(new Uint8Array(16)), b =>
+  const previous = !source && retryTurn?.question === question &&
+    retryTurn.target.video_id === (selected.value || undefined) ? retryTurn : undefined
+  retryTurn = undefined
+  const target: AskTarget = previous?.target ?? { video_id: selected.value || undefined }
+  const traceId = previous?.trace ?? Array.from(crypto.getRandomValues(new Uint8Array(16)), b =>
     b.toString(16).padStart(2, '0'),
   ).join('')
   draft.value = ''
@@ -213,12 +218,23 @@ async function send() {
       const record = await api.add(cid, source, traceId)
       submitted = true
       if (stopped()) return
-      if (!question) return
+      if (!question) {
+        historyVersion++
+        messages.value.push({
+          id: 'upload-' + traceId, turn_id: null, trace_id: traceId, role: 'USER', status: 'COMPLETED',
+          upload: file ? 'LOCAL' : 'ONLINE', content: file?.name || String(source),
+          upload_status: record.status, task_ids: [record.task_id], evidence: [], tools: [], steps: [],
+          created_at: new Date().toISOString(),
+        })
+        return
+      }
+      target.video_id = record.video_id
+      target.submitted_task_id = record.task_id
       submittedId.value = record.video_id
       void refreshVideos().catch(fail)
       steps.value.push({ stage: 'sending' })
     }
-    const reply = await ask(cid, question, controller.signal, traceId, (step) => {
+    const reply = await ask(cid, question, controller.signal, traceId, target, (step) => {
       if (stopped()) return
       const atEnd =
         !feed.value || feed.value.scrollTop + feed.value.clientHeight >= feed.value.scrollHeight - 60
@@ -226,19 +242,22 @@ async function send() {
       steps.value.push(step)
       if (atEnd) bottom()
     })
+    if (stopped()) return
+    historyVersion++
+    messages.value = applyReply(messages.value, reply, question, traceId, steps.value, target.submitted_task_id,
+      file ? { kind: 'LOCAL', name: file.name } : typeof source === 'string' ? { kind: 'ONLINE', name: source } : undefined)
     liveUsage.value = reply.usage
   } catch (e) {
+    if ((!source || submitted) && !stopped())
+      retryTurn = { question, trace: traceId, target }
     if (!draft.value) draft.value = submitted ? question : text
     if (!submitted) attachment.value = file
     fail(e)
   } finally {
     if (!stopped()) {
-      // 保留发送中的气泡，直到历史记录接替它，避免上传成功后短暂消失。
-      const loaded = history()
-      void refreshVideos().catch(fail)
-      await loaded.catch(fail)
       asking.value = ''
       submittedId.value = ''
+      refresh()
       bottom()
     }
   }
@@ -267,6 +286,13 @@ onMounted(() => {
       video.current_stage = data.current_stage
       video.completed_parts = data.completed_parts
       video.total_parts = data.total_parts
+    },
+    (event) => {
+      const atEnd = !feed.value || feed.value.scrollTop + feed.value.clientHeight >= feed.value.scrollHeight - 60
+      if (!updatePending(messages.value, event)) return false
+      if (event.answer !== null || event.status === 'FAILED') historyVersion++
+      if (atEnd) bottom()
+      return true
     },
   )
 })
@@ -387,7 +413,7 @@ onBeforeUnmount(() => controller.abort())
           <button
             class="primary"
             aria-label="发送问题"
-            :disabled="(!draft.trim() && !attachment) || !!asking"
+            :disabled="(!draft.trim() && !attachment) || !!asking || switching"
           >
             <ArrowUp />
           </button>

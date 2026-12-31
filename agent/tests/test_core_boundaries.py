@@ -24,7 +24,7 @@ class CoreBoundaryTests(unittest.TestCase):
     def test_related_questions_share_only_a_single_target(self):
         import json
 
-        from videomind.core.runtime import MeteredModel, Usage
+        from videomind.runtime.model import MeteredModel, Usage
 
         items = ["买了多少？","为什么？","用在哪里？"]
         ctx = ToolContext(uuid4(),question="".join(items))
@@ -61,7 +61,7 @@ class CoreBoundaryTests(unittest.TestCase):
 
     def test_parallel_read_plan_cannot_add_another_video(self):
         from videomind.core.planner import plan_parallel_reads
-        from videomind.core.runtime import MeteredModel, Usage
+        from videomind.runtime.model import MeteredModel, Usage
 
         rows = [Mock(id=uuid4(), title=t) for t in ("一", "二", "三")]
         ctx = ToolContext(uuid4(), rows[0].id, question="比较前两片")

@@ -1,7 +1,7 @@
 """覆盖 JSON、流式响应和错误响应，统计到响应体发送结束。"""
 
 from starlette.datastructures import Headers, MutableHeaders
-from videomind.core.observability import span, trace
+from videomind.runtime.observability import span, trace
 
 
 class TraceMiddleware:

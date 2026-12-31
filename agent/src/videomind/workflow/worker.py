@@ -13,12 +13,11 @@ from openai import OpenAIError
 from psycopg_pool import PoolTimeout
 
 from videomind.config import asr_model, load_environment, setting
-from videomind.core.observability import configure, span, trace, valid_id
-from videomind.core.runtime import service_error
+from videomind.runtime.model import service_error
+from videomind.runtime.observability import configure, span, trace, valid_id
 from videomind.storage import asr, cache
 from videomind.storage.database import (
     DatabaseError,
-    upgrade_worker_index,
     worker_connection,
 )
 from videomind.storage.repositories import TaskRepository
@@ -148,7 +147,6 @@ class VideoWorker:
                         and not replies
                         and lock.execute("SELECT pg_try_advisory_lock(240003)").fetchone()[0]
                     ):
-                        upgrade_worker_index(lock)
                         cache.migrate()
                         replies = services.enter_context(ReplyLoop(self.scan_interval, lock))
                         self.workflow.on_commit = replies.wake.set

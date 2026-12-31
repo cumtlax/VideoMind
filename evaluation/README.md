@@ -46,7 +46,7 @@ uv run --locked python -m evaluation.generate --offline --edits E:\VIDEOMIND_DAT
 
 ## 第二阶段　自动答题
 
-在项目根目录运行。启动 PostgreSQL、pgvector 和 RabbitMQ 服务即可，无需另外运行 CLI 和 Worker。脚本仅从题库加载 `manifest.json` 中的视频映射和 `paper.jsonl` 中的盲卷，拒绝含答案字段的输入。题库 ID 取自第一阶段输出目录名。运行会调用真实主模型，启用 `--vision` 会按需把视频帧发送至已配置的百炼视觉接口，可能产生费用。
+在项目根目录运行。启动 PostgreSQL、pgvector 和 RabbitMQ 服务即可，无需另外运行网页服务和 Worker。脚本仅从题库加载 `manifest.json` 中的视频映射和 `paper.jsonl` 中的盲卷，拒绝含答案字段的输入。题库 ID 取自第一阶段输出目录名。运行会调用真实主模型，启用 `--vision` 会按需把视频帧发送至已配置的百炼视觉接口，可能产生费用。
 
 先挑选几道题检查环境，再执行全卷。下列题库为本机七段视频的候选卷。
 
@@ -111,7 +111,7 @@ uv run --locked python -m evaluation.grade --run "E:\VIDEOMIND_DATA\evaluation\r
 
 ## 调用链路审计
 
-终端启动时加 `--trace` 可以查看各次主模型调用的阶段、输入输出 Token 和耗时。评测自动输出 `summary.json` 中的 `by_model_stage` 和 Markdown 阶段表。每道题的 `model_calls` 记录阶段、子题编号、工具开关、服务耗时与提供方上报的用量。未上报用量的调用单独计数。
+评测自动输出 `summary.json` 中的 `by_model_stage` 和 Markdown 阶段表。每道题的 `model_calls` 记录阶段、子题编号、工具开关、服务耗时与提供方上报的用量。未上报用量的调用单独计数。
 
 - `plan` 和 `route` 负责规划和工具选择，`respond`、`correct` 和 `repair` 负责生成、修正与补证。
 - `evidence_review`、`analysis_review` 和 `consistency` 分别核对事实、推断和批内一致性。跨片缺项检查与归纳单列。
@@ -166,3 +166,42 @@ uv run --locked python -m evaluation.retrieval manifest.json --rewrite --out out
 |rerank|动态门槛、融合和最终重排，保留原查询首位候选|
 
 对比 fixed 和 rerank 可检查动态门槛的影响。对比 cross_fusion 和 rerank 可检查最后重排的影响。译文核心词覆盖充分，或向量分数有明显区分且前列有词法命中时，最低门槛可从 0.85 降至 0.81。扩展词只参与排序。门槛基于当前 E5 模型和开发集的经验设置，更换模型时需重新验证。
+
+<a id="http-e2e"></a>
+## HTTP 端到端回归
+
+### 隔离模式
+
+在项目根目录执行 `uv run --locked python -m evaluation.e2e`。需要 FFmpeg、可创建临时库并启用 pgvector 的 PostgreSQL 账号。默认使用配置中的数据库连接创建独立的临时库，退出时只清理本次创建的库和临时文件。
+
+这条测试用 FastAPI TestClient 注册、登录、创建会话，上传带合成音轨的 10 秒视频，提交问题，重复投递给 Worker，检查原轮次自动续答与重放，再测试有证据的问答和当前视频查询。队列传输、ASR 和主模型使用模拟响应，不发起付费调用。此模式验证接口契约，不评估模型理解能力、浏览器渲染、真实网络延迟或 RabbitMQ 的可用性。TestClient 会缓冲响应，所以首个进度时间留空。
+
+### 真实服务模式
+
+使用专用测试账号，新建测试会话并提前解析视频。不要混用旧会话或把另一会话的视频当作当前视频。仅在评测连续追问时刻意复用同一会话。根据原片或已核实字幕先确定参考答案及毫秒区间。下面的 UUID 需要换成测试会话与视频的实际 ID，试卷保存到本地 `outputs/paper.json`。
+
+~~~json
+{
+  "cases": [
+    {
+      "id":"redis-01",
+      "conversation_id":"00000000-0000-0000-0000-000000000001",
+      "video_id":"00000000-0000-0000-0000-000000000002",
+      "question":"片中空值缓存多久？只回答数字和单位。",
+      "expected":["60 秒","60秒"],
+      "evidence":[{"video_id":"00000000-0000-0000-0000-000000000002","start_ms":3000,"end_ms":7000}]
+    }
+  ]
+}
+~~~
+
+启动本地服务，在当前终端环境变量 `VIDEOMIND_EVAL_TOKEN` 中提供测试账号有效的登录令牌，执行以下命令。真实模式会写入指定会话并产生模型费用。令牌不写入试卷或报告。
+
+~~~powershell
+uv run --locked python -m evaluation.e2e --live-paper outputs/paper.json --port 8000
+~~~
+
+- 可指定 `task_id` 固定解析版本，`vision: true` 允许按需抽帧。每轮检查会话中的就绪视频。题号必须唯一，每轮只发一次 POST，不会在超时时自动重发。
+- 结果在 `outputs/e2e/<运行编号>/report.json`。检查 `mode`，分别记录未完成、未核验、答案不匹配和证据不匹配。只有已完成且有参考答案的题参与严格匹配率，每个指定证据区间都要求同视频引用与其重叠。开放题省略 `expected`，交给人工或独立阅卷流程。严格匹配率不能代表语义准确率。
+- `client_ms` 从发送问题到收到 SSE 最终事件，`first_progress_ms` 是首个进度事件，`server_ms` 是后端记录的处理耗时。P50、P95 只统计完成的请求，需同时看未完成数量。首个进度不代表正文首字。
+- 试卷顶层可选 `rates`，其中 `input` 和 `output` 为主模型每百万 Token 的人民币单价。缺少单价或计量不完整时费用留空。该项只估算本轮主模型调用，不含 ASR、视觉、向量、重排、缓存折扣和优惠。模拟模式报告中的 0 元只表示没有调用真实云服务。

@@ -43,16 +43,4 @@ ASR 同时改了分段、前文条件、温度、语言探测和重试。因此�
 
 这五题没有重算原先十题的完整通过率。部分答案来自模型审查，程序再核验引用和数值，无法证明任意语义蕴含都正确。
 
-## 复现
-
---rewrite 会调用配置的聊天模型并可能计费。字幕可以换成改进后的本地转写字幕。
-
-~~~powershell
-python main.py "https://archive.fosdem.org/2025/schedule/event/fosdem-2025-5787-logical-replication-live-session-keep-on-streaming/" --prepare --download-model --trace
-python main.py E:/VIDEOMIND_DATA/evaluation/bench5787/lecture.webm --asr-lang en --prepare --trace
-python scripts/compare.py E:/VIDEOMIND_DATA/evaluation/bench5787/reference.srt E:/VIDEOMIND_DATA/evaluation/labels/logical_replication.json
-python scripts/compare.py E:/VIDEOMIND_DATA/evaluation/bench5787/reference.srt E:/VIDEOMIND_DATA/evaluation/labels/logical_replication.json --rewrite
-python -m unittest discover -s agent/tests -t agent -v
-~~~
-
-自动化覆盖独立字幕跳过媒体下载、四帧只下载一次、重复工具跳过、收尾拒答、改写计入预算、部分答案保留和分段时轴。原始字幕、改进字幕和媒体留在 .videomind/ 下。
+当前测试方式见[使用与维护](../usage.md#自动评测)。

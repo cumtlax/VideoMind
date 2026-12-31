@@ -11,7 +11,7 @@ from time import perf_counter
 from filelock import Timeout
 from openai import OpenAIError
 
-from videomind.core.observability import span, span_id, trace_id
+from videomind.runtime.observability import span, span_id, trace_id
 
 _current = ContextVar("videomind_events", default=None)
 
@@ -107,7 +107,7 @@ def tool_progress(call_id, name, action, ctx):
             if isinstance(exc, Timeout):
                 fields["reason"] = "等待画面缓存超时，请稍后重试。"
             elif isinstance(exc, OpenAIError):
-                from videomind.core.runtime import service_error
+                from videomind.runtime.model import service_error
 
                 fields["reason"] = service_error(exc, "视觉模型")
             elif isinstance(exc, subprocess.TimeoutExpired):

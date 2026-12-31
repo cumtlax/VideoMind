@@ -9,6 +9,9 @@ class AskRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=12000)]
     vision: bool = False
+    request_id: UUID | None = None
+    video_id: UUID | None = None
+    submitted_task_id: UUID | None = None
 
 
 class UsageResponse(BaseModel):

@@ -28,6 +28,19 @@ class Turn:
 class MemoryStore:
     def __init__(self, session):
         self.session = session
+        self.client_turn = None
+        self.signature = None
+
+    def replay(self):
+        """与问答一起提交的客户端标识，清空会话后自然失效。"""
+        with connection() as db:
+            return db.execute(
+                """SELECT q.required_coverage->>'signature',q.status,a.content,a.evidence,a.artifacts
+                   FROM messages q LEFT JOIN messages a ON a.conversation_id=q.conversation_id
+                     AND a.turn_id=q.turn_id AND a.role='ASSISTANT'
+                   WHERE q.conversation_id=%s AND q.turn_id=%s AND q.role='USER'""",
+                (self.session, self.client_turn),
+            ).fetchone()
 
     def version(self):
         with connection() as db:
@@ -94,7 +107,7 @@ class MemoryStore:
                 or ([video] if video else [])
             )
         )
-        turn = uuid4()
+        turn = self.client_turn or uuid4()
         with self.locked(version) as db:
             # 仅跟随本轮单视频证据。生成期间用户手动切换或上传后，不覆盖新选择。
             if follow_video is not None and follow_video != video:
@@ -121,8 +134,8 @@ class MemoryStore:
                 ("ASSISTANT", answer, evidence, artifacts or []),
             ):
                 db.execute(
-                    """INSERT INTO messages(id,conversation_id,video_id,turn_id,scope,role,content,evidence,artifacts,created_at)
-                    VALUES(%s,%s,%s,%s,%s::uuid[],%s,%s,%s,%s,clock_timestamp())""",
+                    """INSERT INTO messages(id,conversation_id,video_id,turn_id,scope,role,content,evidence,artifacts,created_at,required_coverage)
+                    VALUES(%s,%s,%s,%s,%s::uuid[],%s,%s,%s,%s,clock_timestamp(),%s)""",
                     (
                         uuid4(),
                         self.session,
@@ -133,6 +146,7 @@ class MemoryStore:
                         body,
                         Jsonb(refs),
                         Jsonb(files),
+                        Jsonb({"signature": self.signature} if self.signature and role == "USER" else {}),
                     ),
                 )
             self.touch(db, invalidate=bool(correction))
@@ -152,6 +166,42 @@ class MemoryStore:
                 (model, self.session, before, before, scope, scope, limit, offset),
             ).fetchall()
         return [Turn(*r) for r in reversed(rows)]
+
+    def recent_comparison(self, video, before=None):
+        """只取包含当前视频的近期比较。单片历史和长期向量的精确范围不变。"""
+        with connection() as db:
+            return db.execute(
+                """WITH recent AS (
+                    SELECT turn_id,scope,evidence,artifacts,created_at FROM messages
+                    WHERE conversation_id=%s AND role='ASSISTANT' AND status='COMPLETED'
+                      AND NOT invalidated AND turn_id IS NOT NULL
+                      AND (%s::timestamptz IS NULL OR created_at<%s)
+                    ORDER BY created_at DESC,id DESC LIMIT 4
+                )
+                SELECT a.turn_id,q.content,a.scope,a.evidence,a.artifacts->0->'comparison'
+                FROM recent a JOIN messages q ON q.turn_id=a.turn_id
+                WHERE q.conversation_id=%s AND q.role='USER' AND NOT q.invalidated
+                  AND cardinality(a.scope)>1 AND %s=ANY(a.scope)
+                ORDER BY a.created_at DESC LIMIT 1""",
+                (self.session, before, before, self.session, video),
+            ).fetchone()
+
+    def history_text(self, position, role, before=None):
+        """按提问时间定位原始轮次。排除上传回执、系统摘要和当前尚未写入的问题。"""
+        if not position or role not in ("USER", "ASSISTANT"):
+            return None
+        direction = "ASC" if position > 0 else "DESC"
+        with connection() as db:
+            row = db.execute(
+                f"""SELECT m.content FROM messages q JOIN messages m
+                    ON m.conversation_id=q.conversation_id AND m.turn_id=q.turn_id
+                    WHERE q.conversation_id=%s AND q.role='USER' AND m.role=%s
+                    AND NOT EXISTS (SELECT FROM jsonb_array_elements(q.artifacts) a WHERE a ? 'upload')
+                    AND (%s::timestamptz IS NULL OR (q.created_at<%s AND m.created_at<%s))
+                    ORDER BY q.created_at {direction},q.id {direction} LIMIT 1 OFFSET %s""",
+                (self.session, role, before, before, before, abs(position)-1),
+            ).fetchone()
+        return row[0] if row else None
 
     def scopes(self):
         with connection() as db:

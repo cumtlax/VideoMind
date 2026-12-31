@@ -15,8 +15,6 @@ from videomind.storage.database import (
     DatabaseError,
     connection,
     initialize,
-    upgrade_worker_index,
-    worker_lock,
 )
 from videomind.storage.repositories import PartRepository, SegmentRepository
 from videomind.workflow.queue import TaskMessage
@@ -47,23 +45,24 @@ class WorkerTests(unittest.TestCase):
     def send(self, generation=1):
         return self.worker.process(TaskMessage(self.task, generation).body())
 
-    def test_upgrade_long_text_and_duplicate(self):
+    def test_reinitialize_preserves_long_text_and_unique_indexes(self):
         part = PartRepository().create(self.task, self.video, 0, 0, 90000)
         repo = SegmentRepository()
         with connection() as db:
-            db.execute("DROP INDEX segments_per_part_digest")
-            db.execute("DROP FUNCTION segment_digest(text)")
-            db.execute("""CREATE UNIQUE INDEX segments_per_part ON video_segments
-                       (video_id,part_id,segment_type,source_start_ms,source_end_ms,content)""")
+            db.execute("CREATE INDEX video_vectors_segment_model ON video_vectors(segment_id, model)")
             db.execute(
                 """INSERT INTO video_segments(id,video_id,part_id,segment_type,source_start_ms,source_end_ms,content)
                        VALUES(%s,%s,%s,'ASR',0,1000,'旧记录')""",
                 (uuid4(), self.video, part),
             )
-        with worker_lock() as db:
-            upgrade_worker_index(db)
-            upgrade_worker_index(db)
         initialize()
+        with connection() as db:
+            self.assertIsNone(db.execute("SELECT to_regclass('video_vectors_segment_model')").fetchone()[0])
+            tables = db.execute("SELECT count(*) FROM pg_tables WHERE schemaname=current_schema()")
+            self.assertEqual(tables.fetchone()[0], 9)
+            unique = db.execute("""SELECT count(*) FROM pg_index
+                WHERE indrelid='video_vectors'::regclass AND indisunique AND NOT indisprimary""")
+            self.assertEqual(unique.fetchone()[0], 1)
         text = "长字幕" + "".join(random.Random(0).choices(string.ascii_letters, k=12000))
         for kind in ("ASR", "OCR", "SUBTITLE", "FRAME_DESCRIPTION"):
 
@@ -105,7 +104,7 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(self.worker.publisher.submit(second))
 
     def test_republish_inherits_stored_trace_id(self):
-        from videomind.core.observability import trace, trace_id
+        from videomind.runtime.observability import trace, trace_id
 
         self.tasks.update(self.task,status="CANCELLED")
         with trace() as origin:

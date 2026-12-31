@@ -1,15 +1,16 @@
 import asyncio
 import time
 from datetime import UTC, datetime
-from uuid import UUID
+from hashlib import sha256
+from uuid import UUID, uuid5
 
 from filelock import Timeout
 from openai import APIError
 from pydantic import ValidationError
-from videomind.core.resources import CapacityTimeout
-from videomind.core.runtime import Usage, service_error
-from videomind.core.telemetry import observe_progress
 from videomind.generation.visualization import Visualization
+from videomind.runtime.model import Usage, service_error
+from videomind.runtime.resources import CapacityTimeout
+from videomind.runtime.telemetry import observe_progress
 from videomind.service import ChatReply, ChatService
 from videomind.storage import cache
 from videomind.storage.accounts import Workspace
@@ -17,7 +18,6 @@ from videomind.storage.database import DatabaseError
 
 from ..core.exceptions import ServiceError
 from ..schemas.chat import AskRequest, AskResponse, UsageResponse
-from .media import display
 
 
 def usage(value: Usage) -> UsageResponse:
@@ -63,10 +63,9 @@ def visualizations(artifacts):
 
 
 def ask_response(reply: ChatReply) -> AskResponse:
-    text = display(reply.text, reply.artifacts)
     return AskResponse(
         turn_id=reply.turn_id,
-        answer=text,
+        answer=reply.text,
         visualizations=visualizations(reply.artifacts),
         status=reply.wait_status or "COMPLETED",
         wait_status=reply.wait_status,
@@ -75,10 +74,40 @@ def ask_response(reply: ChatReply) -> AskResponse:
     )
 
 
+def bind_request(chat: ChatService, body: AskRequest):
+    if body.request_id:
+        store = chat.store
+        store.client_turn = uuid5(chat.conversation_id, body.request_id.hex)
+        store.signature = sha256(body.model_dump_json().encode()).hexdigest()
+        saved = store.replay()
+        if saved:
+            signature, status, answer, evidence, artifacts = saved
+            if signature != store.signature:
+                raise ServiceError(409, "请求编号已用于其他问题，请重新发送。")
+            if status != "COMPLETED":
+                text = "自动回答未完成，请重新提问。" if status == "FAILED" else "问题已保存，正在等待自动回答。"
+                return ask_response(ChatReply(store.client_turn, text, Usage(), wait_status=status))
+            return AskResponse(turn_id=store.client_turn, answer=answer,
+                               status=status, evidence=evidence, visualizations=visualizations(artifacts),
+                               usage=stored_usage(artifacts) or usage(Usage()))
+    if body.video_id or body.submitted_task_id:
+        row = next((r for r in chat.videos() if r.id == body.video_id), None)
+        if row is None:
+            raise ServiceError(404, "当前会话中找不到该视频。")
+        if body.submitted_task_id and body.submitted_task_id != row.task_id:
+            raise ServiceError(409, "视频任务已变化，请刷新后重试。")
+        chat.current_video_id = row.id
+        chat.submitted_task = body.submitted_task_id
+    return None
+
+
 def run_answer(conversation_id: UUID, body: AskRequest, progress=None):
     try:
         with cache.lock(f"chat-{conversation_id}", timeout=0):
             chat = ChatService(conversation_id, vision=body.vision)
+            cached = bind_request(chat, body)
+            if cached is not None:
+                return cached
             if progress is None:
                 reply = chat.ask(body.content)
             else:
@@ -115,14 +144,13 @@ def event_type(row) -> str | None:
 
 
 def message_data(row) -> dict:
-    text = display(row["content"], row["artifacts"])
     return {
         "visualizations": visualizations(row["artifacts"]),
         "steps": next((item["steps"] for item in row["artifacts"] if "steps" in item), []),
         "message_id": str(row["id"]),
         "turn_id": str(row["turn_id"] or row["id"]),
         "question": row["content"] if row["role"] == "USER" else None,
-        "answer": text if row["role"] == "ASSISTANT" else None,
+        "answer": row["content"] if row["role"] == "ASSISTANT" else None,
         "status": row["status"],
         "error": row["reply_error"],
         "evidence": row["evidence"] if row["role"] == "ASSISTANT" else [],

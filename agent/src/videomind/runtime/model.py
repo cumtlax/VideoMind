@@ -11,8 +11,8 @@ from openai import APIStatusError
 
 from videomind.config import setting
 from videomind.context.tokens import ContextBudget, schema_cost
-from videomind.core.resources import slot
-from videomind.core.telemetry import measure
+from videomind.runtime.resources import slot
+from videomind.runtime.telemetry import measure
 
 # SDK 的读超时不能约束一直有数据到达的请求。额外限制调用方等待的墙钟时间。
 _requests = ThreadPoolExecutor(max_workers=32, thread_name_prefix="model-request")
@@ -181,8 +181,8 @@ class MeteredModel:
             step = u.calls
         # 仅对已验证的直连服务切换模式，生成和独立核验分别计量。
         fast = (self.fast and self.schema > 0) or (
-            stage in {"plan", "intent", "conversation", "discuss", "chat_review", "analysis_review",
-                      "summary", "summary_rewrite", "summary_review", "consistency", "gaps",
+            stage in {"plan", "visual_plan", "intent", "conversation", "discuss", "chat_review", "analysis_review",
+                      "summary", "summary_rewrite", "summary_review", "consistency", "gaps", "reconcile",
                       "fact_check", "repair_facts", "query_rewrite", "correct", "repair", "frame_retry"}
             and supports_fast(model)
         )

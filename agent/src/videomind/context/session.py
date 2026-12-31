@@ -10,17 +10,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import UUID
 
-from videomind.core.observability import span
-from videomind.core.telemetry import retrieval
+from videomind.rag.chunking import with_neighbors
 from videomind.rag.hybrid import search
 from videomind.rag.tokenization import keywords
+from videomind.runtime.observability import span
+from videomind.runtime.telemetry import retrieval
 from videomind.storage.repositories import (
     SegmentRepository,
     TaskRepository,
 )
 from videomind.utils import english
-from videomind.video.boundaries import topic_window
+from videomind.video.boundaries import TOPIC_CHANGE, topic_window
 from videomind.video.media import Cue, stamp
+from videomind.video.tables import normalize_ocr, table_excerpt
 from videomind.workflow.coverage import AwaitVideo, require, require_all
 
 # 只问“当前/目前分析的是哪个视频”时回答当前选中项，不必列出全部会话视频。
@@ -28,6 +30,20 @@ CURRENT_VIDEO_QUESTION = re.compile(
     r"(?:当前|目前|现在|正在|选中)[^，。！？?？\n]{0,12}(?:哪个|哪一个?|哪段|什么)[^，。！？?？\n]{0,4}视频"
     r"|^(?:当前|目前|现在)的?视频(?:是|指)?(?:什么|哪个|哪个视频)?[？?]?$"
 )
+
+
+def part_hint(row):
+    page = getattr(row, "bili_page", None)
+    return f"（仅解析 P{page}，其他分集需另发链接）" if type(page) is int and page > 0 else ""
+
+
+def public_progress(row):
+    labels = {"READY": "解析完成", "FAILED": "解析失败，请检查来源后重试",
+              "CANCELLED": "解析已取消", "PAUSED": "解析已暂停", "RETRYING": "正在等待重试",
+              "PENDING": "正在排队", "PARTIAL": "已部分解析"}
+    label = labels.get(row.status, "正在解析")
+    count = f"，已完成 {row.completed_parts}/{row.total_parts} 段" if row.total_parts else ""
+    return f"《{row.title}》{part_hint(row)}{label}{count}。"
 
 
 def progress(row):
@@ -45,7 +61,7 @@ def progress(row):
         duration = "原片时长未知，仅标明已有资料范围"
     error = f" | {row.error_message}" if row.error_message else ""
     return (
-        f"{row.title} | {duration} | {row.status}{stage} "
+        f"{row.title}{part_hint(row)} | {duration} | {row.status}{stage} "
         f"{row.completed_parts}/{total} 段 | 可查 {coverage or '暂无'}{error}"
     )
 
@@ -100,7 +116,7 @@ def duration_answer(row, seconds=None, *, en=False):
         return f"{row.title}: duration unknown." if en else f"《{row.title}》的时长暂未确定。"
     length = stamp(row.duration_ms / 1000).removesuffix(".000")
     if seconds is None:
-        return f"{row.title} · {length}"
+        return f"{row.title}{part_hint(row)} · {length}"
     if not math.isfinite(seconds) or not 0 <= seconds < 360000:
         raise ValueError("时间点必须在 0 到 360000 秒之间")
     point = stamp(seconds).removesuffix(".000")
@@ -109,45 +125,7 @@ def duration_answer(row, seconds=None, *, en=False):
         relation = "outside" if outside else "within"
         return f"{point} is {relation} the playback range of {row.title} (duration {length})."
     relation = "不在可播放范围内" if outside else "在可播放范围内"
-    return f"《{row.title}》时长 {length}，{point} {relation}。"
-
-
-def with_neighbors(ranked, candidates, *, limit=14):
-    """保留命中顺序，在给定条数内优先补齐问句后的回答和断句。"""
-    known = {item[0] for item in ranked}
-    speech = [r for r in candidates if r[1] in ("ASR", "SUBTITLE")]
-    positions = {r[0]: i for i, r in enumerate(speech)}
-    extra = {}
-    for rank, (sid, kind, start, end, text) in enumerate(ranked):
-        if kind == "VIDEO_METADATA":
-            continue
-        if sid not in positions:
-            # 图片附近可能恰好有跨过画面时刻的口述。
-            for r in speech:
-                gap = max(0, start - r[3], r[2] - end)
-                if gap <= 3000 and r[0] not in known:
-                    extra.setdefault(r[0], (rank + gap / 1000, r))
-            continue
-        i = positions[sid]
-        question = text.rstrip().endswith(("？", "?"))
-        for direction in (1, -1):
-            prev = speech[i]
-            for step in range(1, 4):
-                j = i + step * direction
-                if not 0 <= j < len(speech):
-                    break
-                row = speech[j]
-                left, right = (prev, row) if direction == 1 else (row, prev)
-                if row[1] != kind or right[2] - left[3] > 3000 or max(start - row[3], row[2] - end) > 15000:
-                    break
-                prev = row
-                if row[0] in known:
-                    continue
-                priority = rank + (step - 1) * (1 if question and direction == 1 else 4)
-                if row[0] not in extra or priority < extra[row[0]][0]:
-                    extra[row[0]] = (priority, row)
-    extras = sorted(extra.values(), key=lambda pair: pair[0])
-    return [*ranked, *(row for _, row in extras[:max(0, limit - len(ranked))])]
+    return f"《{row.title}》{part_hint(row)}时长 {length}，{point} {relation}。"
 
 
 def balance_sources(hits, candidates, query):
@@ -168,7 +146,8 @@ def balance_sources(hits, candidates, query):
             continue
         score = len(terms & keywords(r[4]))
         adjacent = any(
-            other[0] in centers and max(r[2], other[2]) - min(r[3], other[3]) <= 15000
+            other[0] in centers and max(r[2], other[2]) - min(r[3], other[3]) <= 3000
+            and not TOPIC_CHANGE.search(max(r, other, key=lambda x: x[2])[4][:48])
             for other in speech[max(0, i - 1) : i + 2]
         )
         if score >= 2 or adjacent:
@@ -201,7 +180,6 @@ class ToolContext:
     output_keys: set = field(default_factory=set)
     visible: set | None = None
     refs: dict = field(default_factory=dict)
-    files: list = field(default_factory=list)
     visualizations: list[dict] = field(default_factory=list)
     steps: list = field(default_factory=list)
     summaries: list = field(default_factory=list)
@@ -221,10 +199,12 @@ class ToolContext:
     topic: str = ""
     topic_scoped: bool = False
     compare_sources: bool = False
+    comparison_notes: dict = field(default_factory=dict)
     timelines: dict = field(default_factory=dict)
     subtask: bool = False
     pinned: dict | None = None
     resume_hint: str = ""
+    plan_on_resume: bool = False
     needs: dict = field(default_factory=dict)
     task_ids: dict = field(default_factory=dict)
     limits: dict = field(default_factory=dict)
@@ -262,7 +242,7 @@ class ToolContext:
                 raise VideoNotice(duration_answer(row, t, en=english(self.question)))
         if not self.vision:
             raise VideoNotice(
-                "本轮未授权读取画面。命令行请使用 --vision，网页端请检查画面分析配置。"
+                "本轮未授权读取画面。请检查画面分析配置。"
             )
         if os.getenv("DASHSCOPE_VISION_ENABLED", "false").strip().lower() not in {
             "1",
@@ -303,7 +283,7 @@ class ToolContext:
         self.need(row, "range", int(min(times) * 1000), int(max(times) * 1000) + 1)
         return times
 
-    def prepare_output(self, row, kind, partial):
+    def prepare_output(self, row, partial):
         if self.ranges(row):
             raise ValueError("区间问题请读取指定区间原文进行回答")
         self.need(row, "any" if partial else "full")
@@ -325,7 +305,7 @@ class ToolContext:
                     if target or args.get("source_ids") or self.pinned is not None:
                         self.need(self.select(target), "any")
                 elif name == "create_output":
-                    self.prepare_output(self.select(target), args["type"], args["partial"])
+                    self.prepare_output(self.select(target), args["partial"])
                 elif name == "get_frames":
                     if self.vision:
                         self.prepare_frames(
@@ -356,7 +336,7 @@ class ToolContext:
 
     def partial_label(self):
         partial = [
-            progress(row) for row in self.videos() if row.id in self.touched and row.status != "READY"
+            public_progress(row) for row in self.videos() if row.id in self.touched and row.status != "READY"
         ]
         return "【仅依据已解析资料】" + "；".join(partial) + "\n" if partial else ""
 
@@ -390,12 +370,13 @@ class ToolContext:
             duration = f"（{stamp(current.duration_ms / 1000).split('.')[0]}）" if current.duration_ms else ""
             if en:
                 return f"Currently analyzing video {number}: {title}."
-            return f"当前分析的是视频 {number}《{title}》{duration}。"
+            return f"当前分析的是视频 {number}《{title}》{duration}{part_hint(current)}。"
         ready = sum(row.status == "READY" for row in rows)
         labels = {
             "PENDING": ("排队中", "Queued"),
             "PROCESSING": ("解析中", "Processing"),
             "PARTIAL": ("部分已解析", "Partially processed"),
+            "PAUSED": ("已暂停", "Paused"),
             "RETRYING": ("重试中", "Retrying"),
             "FAILED": ("解析失败", "Failed"),
             "CANCELLED": ("已取消", "Cancelled"),
@@ -408,7 +389,7 @@ class ToolContext:
         )
         lines = [header]
         for index, row in enumerate(rows, 1):
-            parts = [f"{index}. {' '.join(row.title.split())}"]
+            parts = [f"{index}. {' '.join(row.title.split())}{part_hint(row)}"]
             if row.duration_ms:
                 parts.append(stamp(row.duration_ms / 1000).split(".")[0])
             if ready != len(rows):
@@ -418,11 +399,11 @@ class ToolContext:
             lines.append(" · ".join(parts))
         return "\n".join(lines)
 
-    def listing(self):
+    def listing(self, videos=None):
         return (
             "\n".join(
                 f"{'*' if row.id == self.current_video_id else ' '} {n}. {progress(row)} | video_id={row.id}"
-                for n, row in enumerate(self.videos(), 1)
+                for n, row in enumerate(self.videos() if videos is None else videos, 1)
             )
             or "当前会话还没有视频。"
         )
@@ -437,7 +418,7 @@ class ToolContext:
             "segment_id": str(segment_id) if segment_id else None,
         }
 
-    def note_sources(self, row):
+    def visualization_sources(self, row):
         return {
             key: {
                 "type": ref["type"],
@@ -460,7 +441,7 @@ class ToolContext:
             claims = claims[:1]
             body = claims[0]["answer"].strip()
         if row.status != "READY":
-            body = f"仅概括已解析部分。{progress(row)}\n{body}"
+            body = f"仅概括已解析部分。{public_progress(row)}\n{body}"
         if self.summary_slots:
             self.summary_slots[row.id] = body
         title = " ".join(row.title.split())
@@ -567,34 +548,60 @@ class ToolContext:
                     self.timelines[str(row.task_id)] = {str(r[0]) for r in speech}
                     lines.append("请求范围内的字幕时间线已完整提供，按主题选择实际起点，直接返回 locations。")
                 else:
-                    hits = sorted(with_neighbors(hits, candidates), key=lambda r: r[2])
+                    hits = sorted(with_neighbors(hits, candidates, query=query), key=lambda r: r[2])
                     lines.append("仅命中附近片段，必要时补查指定区间，不要将最早命中当作起点。")
                 limit = len(hits)
             elif self.topic_scoped and hits:
                 # 条件和结论可能分成相邻两句，在当前主题中补齐后按时间展示。
-                hits = sorted(with_neighbors(hits, candidates, limit=24), key=lambda r: r[2])
+                hits = sorted(with_neighbors(hits, candidates, limit=24, query=query), key=lambda r: r[2])
                 limit = len(hits)
             elif self.compare_sources and not self.seen:
                 speech = [r for r in candidates if r[1] in ("ASR", "SUBTITLE")]
                 if speech and len(speech) <= 140 and sum(len(r[4]) for r in speech) <= 5000:
-                    hits = speech
+                    visual = [r for r in hits if r[1] in ("OCR", "FRAME_DESCRIPTION")]
+                    hits = sorted([*speech, *visual], key=lambda r: r[2])
                     lines.append("本片完整口述时间线。按问题维度分别引用原文，未提及的细节不要推断。")
                 else:
-                    hits = balance_sources(with_neighbors(hits, candidates), candidates, query) if hits else []
+                    hits = balance_sources(with_neighbors(hits, candidates, query=query), candidates, query) if hits else []
                 limit = len(hits)
             elif self.discussion:
                 # 延伸请求只有一次预取，避免将标题和生成描述当作场景证据。
                 limit = 20
                 spoken = [r for r in hits if r[1] in {"ASR", "SUBTITLE", "OCR"}]
-                hits = with_neighbors(spoken, candidates, limit=limit)
+                hits = with_neighbors(spoken, candidates, limit=limit, query=query)
             elif self.expand_context and hits:
-                # 候选已按会话、任务和请求区间过滤。原始排名优先，额外额度只补附近字幕。
-                hits = with_neighbors(hits[:limit], candidates)
+                # 候选已按会话、任务和请求区间过滤。原始排名优先，额外额度补相邻口述和同步画面文字。
+                hits = with_neighbors(hits[:limit], candidates, query=query)
                 limit = 14
                 if compact and not self.seen:
                     hits = balance_sources(hits, candidates, query)
                     limit = len(hits)
+        terms = keywords(query or self.question)
+        if query and result and not locate and not segment_type and self.expand_context:
+            # 保留被密集字幕挤掉的文字命中，避免仅凭 OCR 条数少就注入无关帧。
+            known = {r[0] for r in hits[:limit]}
+            screens = []
+            for screen in candidates:
+                if screen[1] != "OCR" or screen[0] in known:
+                    continue
+                overlap = terms & keywords(normalize_ocr(screen[4]))
+                if overlap:
+                    screens.append((len(overlap), screen))
+            if screens:
+                screens.sort(key=lambda pair: -pair[0])
+                hits = [*hits[:limit], *(r for _, r in screens[:2])]
+                limit = len(hits)
+        if self.vision and self.frames_left:
+            candidates_ms = sorted({r[2] for r in hits[:limit] if r[1] == "FRAME_DESCRIPTION"})
+            if candidates_ms:
+                seconds = ", ".join(str(t / 1000) for t in candidates_ms)
+                lines.append(f"已索引关键帧（秒）：{seconds}。描述仅供定位。按所问步骤选择相关时间用 get_frames 核对，"
+                             f"最多 {self.frames_left} 帧。只描述可见操作，不补全未采样过程。")
         for sid, kind, start, end, content in hits[:limit]:
+            if kind == "OCR":
+                content = normalize_ocr(content)
+                if len(content) > 1200:
+                    content = table_excerpt(content, terms, 1200) or content
             prior = previous.get(str(sid))
             width = 180 if compact and kind == "FRAME_DESCRIPTION" else 1200
             if prior and self.seen[prior].text == content[:width]:
@@ -633,7 +640,9 @@ class ToolContext:
                 if focus:
                     hits = focus
                     meta["topic_scoped"] = True
-            result = search(hits, query, trace=self.trace, rewrite=self.rewrite) if query else None
+            # 工具层会按问题类型扩展一次，避免二次扩展把邻居再次当作中心。
+            expand = not (self.expand_context or self.discussion or self.compare_sources or locate or meta.get("topic_scoped"))
+            result = search(hits, query, trace=self.trace, rewrite=self.rewrite, expand=expand) if query else None
             if result and meta.get("topic_scoped"):
                 result.status += f"（主题范围 {hits[0][2]/1000:.1f}–{hits[-1][3]/1000:.1f}s）"
             meta.update(mode=result.status if result else "range", count=len(result.hits if result else hits))

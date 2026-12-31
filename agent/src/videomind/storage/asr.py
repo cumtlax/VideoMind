@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import re
 import time
 from hashlib import sha256
 from pathlib import Path
@@ -33,14 +34,79 @@ def write(path, data):
         staged.replace(path)
 
 
+def _index():
+    cache.layout()
+    path = cache.ROOT / "asr-index"
+    if not cache.safe(path):
+        raise SubmissionStopped("无效 ASR 索引目录")
+    path.mkdir(exist_ok=True)
+    return path
+
+
+def _marker(folder, key):
+    if folder.parent not in (cache.ROOT / "videos", cache.ROOT / "sources") or not cache.KEY.fullmatch(folder.name):
+        return None
+    if not re.fullmatch("[a-f0-9]{64}", key):
+        raise SubmissionStopped("无效 ASR 索引键")
+    shard = _index() / key[:2]
+    if not cache.safe(shard):
+        raise SubmissionStopped("无效 ASR 索引路径")
+    shard.mkdir(exist_ok=True)
+    bucket = shard / key
+    if not cache.safe(bucket):
+        raise SubmissionStopped("无效 ASR 索引路径")
+    bucket.mkdir(exist_ok=True)
+    return bucket / f"{folder.parent.name}-{folder.name}"
+
+
+def _add(folder, key):
+    marker = _marker(folder, key)
+    if marker is not None and cache.safe(marker) and not marker.exists():
+        try:
+            marker.touch()
+        except FileNotFoundError:
+            # 清理其他来源时可能刚好删除空桶。
+            _marker(folder, key).touch()
+
+
+def rebuild_index():
+    """可重复补建。索引只记录来源，命中后仍须校验原文件。"""
+    with cache.lock("asr-index", timeout=-1):
+        ready = _index() / "ready"
+        ready.unlink(missing_ok=True)
+        count = 0
+        for kind in ("videos", "sources"):
+            for folder in (cache.ROOT / kind).iterdir():
+                if cache.KEY.fullmatch(folder.name) and cache.safe(folder) and folder.is_dir():
+                    for path in folder.glob("asr-*.json"):
+                        if cache.safe(path) and cache.managed(kind, path.name):
+                            _add(folder, path.stem[4:])
+                            count += 1
+        ready.touch()
+        return count
+
+
 def candidates(folder, key):
     name = f"asr-{key}.json"
     yield folder / name
-    # 各来源独立持有副本。只在已有相同 PCM 的情况下共享，不建立永久的全局字幕库。
-    for kind in ("videos", "sources"):
-        for other in (cache.ROOT / kind).iterdir():
-            if other != folder and cache.KEY.fullmatch(other.name) and cache.safe(other):
-                yield other / name
+    index = _index()
+    if not (index / "ready").is_file():
+        rebuild_index()
+    shard = index / key[:2]
+    bucket = shard / key
+    if not cache.safe(shard) or not cache.safe(bucket):
+        raise SubmissionStopped("无效 ASR 索引路径")
+    try:
+        markers = list(bucket.iterdir())
+    except FileNotFoundError:
+        return
+    for marker in markers:
+        match = re.fullmatch(r"(videos|sources)-([a-f0-9]{24})", marker.name)
+        if not match or not cache.safe(marker):
+            continue
+        other = cache.ROOT / match[1] / match[2]
+        if other != folder and cache.safe(other):
+            yield other / name
 
 
 def _checksum(sentences):
@@ -48,6 +114,7 @@ def _checksum(sentences):
 
 
 def save(folder, key, sentences):
+    _add(folder, key)
     write(folder / f"asr-{key}.json", {
         "key": key, "sentences": sentences, "checksum": _checksum(sentences),
     })
@@ -68,6 +135,7 @@ def lookup(folder, key, decode):
         except (OSError, ValueError, KeyError, TypeError):
             continue
         if path != target:
+            _add(folder, key)
             write(target, data)
         return rows
     return None

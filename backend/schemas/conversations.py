@@ -53,3 +53,4 @@ class Video(BaseModel):
     total_parts: int
     completed_parts: int
     parse_ms: int | None = None
+    bili_page: int | None = None

@@ -12,9 +12,9 @@ from uuid import uuid4
 from langchain_core.messages import AIMessage
 from videomind.context.session import ToolContext
 from videomind.core.agent import VideoAgent
-from videomind.core.runtime import MeteredModel, Usage
-from videomind.core.telemetry import capture, measure, retrieval
 from videomind.rag.hybrid import SearchResult
+from videomind.runtime.model import MeteredModel, Usage
+from videomind.runtime.telemetry import capture, measure, retrieval
 from videomind.service import ChatReply, ChatService
 from videomind.storage.database import initialize, use_database
 from videomind.storage.models import SessionVideo
@@ -105,7 +105,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_audit_fast_mode_is_scoped_and_no_prompt_is_logged(self):
         from langchain_core.messages import HumanMessage
-        from videomind.core.runtime import invoke_at
+        from videomind.runtime.model import invoke_at
 
         client = Mock(
             model_name="qwen4-max", openai_api_base="https://dashscope.aliyuncs.com", extra_body=None

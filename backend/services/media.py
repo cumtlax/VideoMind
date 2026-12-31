@@ -9,12 +9,6 @@ from videomind.storage.repositories import TaskRepository
 from ..core.exceptions import ServiceError
 from ..core.files import ALLOWED_EXTENSIONS
 
-def display(text, artifacts):
-    for item in artifacts:
-        if raw := item.get("file"):
-            text = text.replace(raw, "历史文件（已停用）")
-    return text
-
 
 def checked_file(path, root):
     if (

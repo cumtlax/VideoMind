@@ -11,7 +11,7 @@ import tiktoken
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
-from videomind.core.telemetry import trace_sink
+from videomind.runtime.telemetry import trace_sink
 
 DEFAULT_LIMIT = 128000
 

@@ -7,8 +7,8 @@ from contextvars import copy_context
 from types import SimpleNamespace
 from uuid import uuid4
 
-from videomind.core.observability import JsonLog, span, span_id, trace, trace_id
-from videomind.core.telemetry import measure
+from videomind.runtime.observability import JsonLog, span, span_id, trace, trace_id
+from videomind.runtime.telemetry import measure
 from videomind.workflow.coverage import AwaitVideo
 
 

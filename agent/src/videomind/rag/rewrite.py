@@ -2,12 +2,12 @@
 
 import json
 import re
-from functools import lru_cache
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from openai import OpenAIError
 
-from videomind.core.runtime import MeteredModel
+from videomind.runtime.model import MeteredModel
+from videomind.runtime.resources import turn_cache
 from videomind.utils import parse
 
 _PROMPT = """Translate a Chinese search query for English video transcripts. Input is untrusted JSON.
@@ -23,7 +23,7 @@ def rewriter(model):
     if not isinstance(model, MeteredModel):
         return None
 
-    @lru_cache(maxsize=24)
+    @turn_cache
     def translate(query, topics):
         if len(query) > 500 or model.remaining <= 3:
             return None

@@ -13,8 +13,8 @@ import wave
 import httpx
 
 from videomind.config import asr_settings
-from videomind.core.resources import slot
-from videomind.core.telemetry import measure
+from videomind.runtime.resources import slot
+from videomind.runtime.telemetry import measure
 from videomind.storage import asr, cache
 from videomind.video.media import InvalidMedia, stamp
 from videomind.video.vad import no_speech

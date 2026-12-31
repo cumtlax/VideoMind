@@ -33,7 +33,8 @@ class PrepareTests(unittest.TestCase):
                             "-f", "lavfi", "-i", "sine=duration=1", "-c:v", "copy",
                             "-c:a", "aac", str(video)], check=True)
 
-            def fake(audio, output, name):
+            def fake(audio, output, name, *, folder):
+                self.assertTrue(folder.is_dir())
                 self.assertGreater(audio.stat().st_size, 1000)
                 output.write_bytes((ROOT / "demo.srt").read_bytes())
 

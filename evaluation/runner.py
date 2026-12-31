@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from filelock import FileLock
 from videomind.config import load_environment
-from videomind.core.telemetry import capture
+from videomind.runtime.telemetry import capture
 from videomind.service import ChatService
 from videomind.storage import cache
 from videomind.storage.database import use_database

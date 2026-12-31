@@ -10,7 +10,6 @@ requires-python = ">=3.12"
 dependencies = [
     "pydantic>=2,<3",
     "python-dotenv>=1.0,<2",
-    "prompt-toolkit>=3.0.48,<4",
     "langchain-core==1.9.5",
     "langchain-openai==1.8.11",
     "tiktoken>=0.7,<1",
@@ -32,12 +31,14 @@ dependencies = [
 ]
 
 [project.scripts]
-videomind = "videomind.cli.app:run"
 videomind-worker = "videomind.workflow.worker:run"
 
 [tool.setuptools.packages.find]
 where = ["agent/src"]
 include = ["videomind*"]
+
+[tool.setuptools.data-files]
+"share/videomind/database" = ["database/init.sql"]
 
 [tool.uv]
 python-preference = "only-managed"

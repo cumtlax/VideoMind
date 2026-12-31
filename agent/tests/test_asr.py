@@ -498,3 +498,25 @@ class CloudTests(unittest.TestCase):
                 self.assertEqual(self.post.call_count, 3)
         with patch.dict(os.environ, VIDEOMIND_ASR_PRICE_PER_SECOND="0.00033"):
             self.assertIn("¥0.0201", asr.report())
+
+    def test_legacy_raw_index_and_no_rescan(self):
+        import shutil
+
+        source = cache.folder("videos", "a" * 24)
+        target = cache.folder("sources", "b" * 24)
+        self.post.return_value = stream(event(1, 0, 800, "旧缓存"))
+        request_block(self.pcm, 16000, asr_model(), folder=source)
+        shutil.rmtree(self.root / "asr-index")
+        self.assertEqual(asr.rebuild_index(), 1)
+        original = Path.iterdir
+
+        def guarded(path):
+            if path in (self.root / "videos", self.root / "sources"):
+                raise AssertionError("不应再扫描视频根目录")
+            return original(path)
+
+        with patch.object(Path, "iterdir", guarded):
+            self.assertEqual(request_block(self.pcm, 16000, asr_model(), folder=target), [(0, .8, "旧缓存")])
+        self.post.assert_called_once()
+        cache.purge_keys({source.name, target.name})
+        self.assertFalse(list((self.root / "asr-index").glob("*/*/*")))

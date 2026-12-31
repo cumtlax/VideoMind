@@ -13,7 +13,7 @@ from videomind.context.session import ToolContext, duration_extremes
 from videomind.core.agent import VideoAgent
 from videomind.core.evidence import check_answer
 from videomind.core.planner import split_questions
-from videomind.core.runtime import MeteredModel, ModelDeadline, Usage
+from videomind.runtime.model import MeteredModel, ModelDeadline, Usage
 from videomind.storage.models import SessionVideo
 from videomind.video.media import Cue
 from videomind.video.transcription import recognize

@@ -9,11 +9,11 @@ from pathlib import Path
 from statistics import mean
 
 from videomind.config import load_environment, model_from_env
-from videomind.core.runtime import MeteredModel, Usage
-from videomind.core.telemetry import capture
 from videomind.rag.embedding import model_id
 from videomind.rag.hybrid import search
 from videomind.rag.rewrite import rewriter
+from videomind.runtime.model import MeteredModel, Usage
+from videomind.runtime.telemetry import capture
 from videomind.storage.repositories import (
     ConversationRepository,
     PartRepository,

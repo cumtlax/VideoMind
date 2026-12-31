@@ -8,7 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from openai import OpenAIError
-from videomind.config import load_environment
+from videomind.config import load_environment, vlm_model
 from videomind.video.vision import AliyunVisionClient
 
 from .judge import adjudicate
@@ -68,7 +68,7 @@ def main():
     args = parser.parse_args()
     folder = args.run.resolve()
     directory, config, pairs = load_run(folder)
-    model = os.getenv("VIDEOMIND_JUDGE_MODEL") or os.getenv("DASHSCOPE_VLM_MODEL") or "qwen4-max"
+    model = os.getenv("VIDEOMIND_JUDGE_MODEL") or vlm_model()
     client = None if args.offline else AliyunVisionClient().client
     cache = folder / "judge-cache"
     cache.mkdir(exist_ok=True)

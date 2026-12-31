@@ -8,19 +8,19 @@ from uuid import UUID
 from videomind.config import model_from_env, setting
 from videomind.context.budget import Policy
 from videomind.context.builder import History
-from videomind.context.session import ToolContext, progress
+from videomind.context.session import ToolContext, public_progress
 from videomind.core.agent import VideoAgent
-from videomind.core.observability import span, span_id, trace_id
-from videomind.core.runtime import MeteredModel, Usage
-from videomind.core.telemetry import record_steps, trace_sink
+from videomind.core.reconcile import reconcile
 from videomind.core.tools import build_tools
-from videomind.storage import cache, pending
+from videomind.runtime.model import MeteredModel, Usage
+from videomind.runtime.observability import span, span_id, trace_id
+from videomind.runtime.telemetry import record_steps, trace_sink
+from videomind.storage import pending
 from videomind.storage.conversation import MemoryStore
 from videomind.storage.repositories import (
     ConversationRepository,
     TaskRepository,
     UserRepository,
-    VideoRepository,
 )
 from videomind.workflow.coverage import AwaitVideo
 
@@ -43,8 +43,10 @@ def generate_answer(agent: VideoAgent, question: str, history: History):
     ctx = agent.context
     with record_steps(ctx.steps):
         text = agent.ask(question, memory=history)
+        if isinstance(agent, VideoAgent) and isinstance(history, History):
+            text = reconcile(agent, history, text)
     if ctx.pinned is not None:
-        if not agent.evidence and not ctx.files:
+        if not agent.evidence:
             raise ValueError("未获取可核验的证据")
         if len(ctx.pinned) > 1 and set(ctx.pinned) - {
             item["video_id"] for item in agent.evidence
@@ -54,8 +56,8 @@ def generate_answer(agent: VideoAgent, question: str, history: History):
         text = ctx.partial_label() + text
     agent.model.usage.duration_ms = round((perf_counter() - started) * 1000)
     artifacts = [
+        *([{"comparison": ctx.comparison_notes}] if ctx.comparison_notes else []),
         *agent.tool_log,
-        *({"file": str(p)} for p in ctx.files),
         *({"visualization": spec} for spec in ctx.visualizations),
         {"steps": ctx.steps, "trace_id": trace_id()},
         {"usage": asdict(agent.model.usage)},
@@ -84,6 +86,7 @@ class ChatService:
         self.trace = trace_sink(trace)
         self.model_factory = model_factory
         self.model = None
+        self.submitted_task = None
         rows = self.videos()
         self.current_video_id = next(
             (r.id for r in rows if r.current), rows[-1].id if rows else None
@@ -147,7 +150,20 @@ class ChatService:
         ctx = self.context()
         agent = VideoAgent(model, ctx, trace=self.trace)
         try:
+            if self.submitted_task:
+                row = ctx.select()
+                if row.task_id != self.submitted_task:
+                    raise ValueError("视频任务已变化，请重试")
+                if not row.coverage and row.status not in ("READY", "FAILED", "CANCELLED"):
+                    ctx.plan_on_resume = True
+                    ctx.need(row, "full")
             text, evidence, artifacts = generate_answer(agent, question, history)
+            if (ctx.operation and not ctx.seen and not evidence
+                    and agent.plan.mode not in ("operation", "chat", "feedback", "knowledge")
+                    and ctx.current_video_id):
+                row = ctx.select()
+                if row.status not in ("READY", "FAILED", "CANCELLED"):
+                    ctx.need(row, "full")
         except AwaitVideo as wait:
             return self._defer(question, history.version, ctx, wait, model.usage)
         finally:
@@ -188,11 +204,11 @@ class ChatService:
             wait.spec,
             tasks=tasks,
             vision=self.vision,
-            trace=bool(self.trace),
             trace_id=trace_id(),
             parent_span_id=span_id(),
             current=current if current in tasks else str(wait.row.id),
             needs=ctx.needs,
+            plan_on_resume=ctx.plan_on_resume,
         )
         turn_id, status, created = pending.enqueue(
             self.store, version, question, wait.row, spec, steps=ctx.steps
@@ -207,17 +223,8 @@ class ChatService:
         else:
             message = "该问题已在等待或处理，无需重复提交。"
         return ChatReply(
-            turn_id, progress(wait.row) + "\n" + message, usage, wait_status=status
+            turn_id, public_progress(wait.row) + "\n" + message, usage, wait_status=status
         )
-
-    def listing(self):
-        return self.context().listing()
-
-    def progress(self):
-        if not self.current_video_id:
-            return None, []
-        row = self.context().select()
-        return row, pending.for_task(self.conversation_id, row.task_id)
 
     def history(self, *, limit=10, offset=0):
         return self.store.turns(limit=limit, offset=offset)
@@ -241,22 +248,3 @@ class ChatService:
 
     def clear(self, snapshot):
         self.store.clear(*snapshot)
-
-    def notices(self, *, include_waiting=False):
-        return pending.notices(self.conversation_id, include_waiting=include_waiting)
-
-    def acknowledge(self, message_id):
-        pending.acknowledge(self.conversation_id, message_id)
-
-    def cache_report(self, video_id="", *, expired=False, clean=False, apply=False):
-        protected = TaskRepository().active_cache_keys() if clean else set()
-        if not video_id:
-            return cache.report(
-                expired=expired, clean=clean, apply=apply, protected=protected
-            )
-        row = self.context().select(video_id)
-        video = VideoRepository().get(row.id)
-        keys = cache.keys_for(row.id, video.source, video.source_type)
-        return f"{row.title}（相同来源的会话共用）\n" + cache.report(
-            keys, clean=clean, apply=apply, protected=protected
-        )

@@ -3,7 +3,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from copy import copy
-from functools import lru_cache
 
 from openai import OpenAIError
 
@@ -11,9 +10,10 @@ from videomind.context.session import ToolContext
 from videomind.core.assembly import combine_items, combine_videos
 from videomind.core.executor import EVIDENCE_TOOLS, READ_TOOLS
 from videomind.core.planner import initial_read, prepare_items
-from videomind.core.runtime import MeteredModel, supports_fast
-from videomind.core.telemetry import item_scope, report
 from videomind.core.tools import FrameMemo
+from videomind.runtime.model import MeteredModel, supports_fast
+from videomind.runtime.resources import turn_cache
+from videomind.runtime.telemetry import item_scope, report
 from videomind.storage.database import DatabaseError
 from videomind.utils import english
 from videomind.workflow.coverage import AwaitVideo
@@ -30,12 +30,13 @@ class BatchRunner:
         self.factory = factory
         self.prefix = prefix
         self.items = items
-        self.history = history
-        self.memory = memory
+        # 规划后只给单片问题，避免上个视频的数字通过共享历史进入本片。
+        self.history = () if comparison else history
+        self.memory = None if comparison else memory
         self.comparison = comparison
         self.videos = self.parent.videos()
         self.plan = prepare_items(self.model, self.parent, prefix, items, comparison)
-        self.shared = lru_cache(maxsize=24)(self.parent.lookup)
+        self.shared = turn_cache(self.parent.lookup)
         self.frames = FrameMemo()
         self.focus = self.parent.current_video_id
         self.wait = None
@@ -52,14 +53,12 @@ class BatchRunner:
         text = supplement or spec.question
         if supplement and self.comparison:
             text += " 只保留能直接核实的要点，每项单独引用；缺乏依据的部分明确说明。"
-        allowance = 0 if supplement else spec.frames
+        allowance = min(1, parent.batch_frames) if supplement else spec.frames
         hint = spec.instructions(parent, row, self.comparison, allowance)
         if spec.options.get("shared_query"):
             hint += "同一事件合并取证。逐项回答数量、原因或后续等实际问题，不重复同一结论。每个事实单独引用。"
-        if self.comparison:
-            hint += "只陈述本片明示事实，不做跨片推论、推荐或比较。"
-            if parent.compare_sources:
-                hint += "按本片时间顺序提取开场、主体、结尾各阶段要点，最多六条。只写有依据的部分，避免附加解释。"
+        if self.comparison and parent.compare_sources:
+            hint += "按本片时间顺序提取开场、主体、结尾各阶段要点，最多六条。只写有依据的部分，避免附加解释。"
         if row:
             current = row.id
         else:
@@ -96,6 +95,7 @@ class BatchRunner:
                 local.visible = set()
                 local.auto_attempted = True
         agent = self.factory(model, child, max_steps=self.max_steps, trace=self.trace)
+        agent.facts_only = bool(self.comparison)
         agent.show_times = options.get("times") is True
         if row:
             agent.scoped = True
@@ -106,7 +106,7 @@ class BatchRunner:
                 # 快速模式用于直接取证。复杂画面定位和跨片综合仍保留默认推理。
                 direct = agent.prefetch["name"] == "get_frames" or options.get("visual") is False
                 model.fast = direct and supports_fast(model.model)
-            allowed = READ_TOOLS if supplement else EVIDENCE_TOOLS
+            allowed = READ_TOOLS if supplement and not allowance else EVIDENCE_TOOLS
             agent.tools = [t for t in agent.tools if t.name in allowed]
             agent.by_name = {t.name: t for t in agent.tools}
         if not self.comparison:
@@ -143,7 +143,6 @@ class BatchRunner:
             dest = parent.needs.setdefault(key, [])
             dest.extend(n for n in needs if n not in dest)
         parent.touched.update(child.touched)
-        parent.files.extend(child.files)
         parent.batch_frames -= self.plan[len(self.results)].frames - child.frames_left
         self.tool_log.extend(agent.tool_log)
         if len(child.touched) == 1:
@@ -154,7 +153,9 @@ class BatchRunner:
 
     def _supplement(self, i, current, question):
         result = self._run(i, current, question)
-        self.tool_log.extend(result[0].tool_log)
+        agent = result[0]
+        self.parent.batch_frames -= min(1, self.parent.batch_frames) - agent.context.frames_left
+        self.tool_log.extend(agent.tool_log)
         return result
 
     def execute(self):
@@ -184,7 +185,7 @@ class BatchRunner:
             raise self.wait
 
         if self.comparison:
-            return combine_videos(
+            answer = combine_videos(
                 self.model,
                 self.parent,
                 self.videos,
@@ -193,6 +194,13 @@ class BatchRunner:
                 self._supplement,
                 self.evidence,
             )
+            # 补查和综合期间任务可能被替换。旧证据不可写入新任务的历史。
+            latest = {row.id: row.task_id for row in self.parent.videos()}
+            if any(latest.get(self.videos[n-1].id) != self.videos[n-1].task_id for n in self.comparison):
+                self.evidence.clear()
+                self.parent.comparison_notes.clear()
+                raise ValueError("比较期间视频任务已变化，请重新提问。")
+            return answer
         text = combine_items(
             self.model,
             self.parent.question,

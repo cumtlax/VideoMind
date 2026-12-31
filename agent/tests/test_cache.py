@@ -9,12 +9,12 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from videomind.cli.app import VideoMindCLI
-from videomind.service import ChatService
 from videomind.storage import cache
 from videomind.video.online import OnlineVideo
 from videomind.video.prepare import cache_dir
 from videomind.video.segments import Segments
+
+from scripts.manage import cache_report
 
 
 class CacheTests(unittest.TestCase):
@@ -81,20 +81,17 @@ class CacheTests(unittest.TestCase):
         other = cache.folder("sources", "f" * 24) / "captions-auto.srt"
         other.write_text("keep")
         frame = cache.ROOT / "frames" / self.key / "frame-1000.jpg"
-        cli = VideoMindCLI.__new__(VideoMindCLI)
-        cli.chat = ChatService.__new__(ChatService)
-        cli.chat.context = Mock()
-        cli.chat.context.return_value.select.return_value = Mock(id=uuid4(), title="lesson")
+        video_id = uuid4()
         with (
             patch(
                 "videomind.storage.repositories.VideoRepository.get",
                 return_value=Mock(source=str(self.video), source_type="LOCAL"),
             ),
-            patch("videomind.service.TaskRepository.active_cache_keys", return_value=set()),
+            patch("scripts.manage.TaskRepository.active_cache_keys", return_value=set()),
         ):
-            self.assertIn("预览", cli.command("/cache clean 1"))
+            self.assertIn("预览", cache_report(video_id, clean=True))
             self.assertTrue(frame.exists())
-            cli.command("/cache clean 1 --apply")
+            cache_report(video_id, clean=True, apply=True)
         self.assertFalse(frame.exists())
         self.assertTrue(other.exists())
         self.assertTrue(self.video.exists())

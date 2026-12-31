@@ -100,6 +100,9 @@ async function control(action: 'pause' | 'resume') {
     </div>
     <progress v-if="percent !== null" :value="percent" max="100" :aria-label="label"></progress>
     <progress v-else-if="!failed && !paused" :aria-label="label"></progress>
+    <small v-if="video.bili_page" class="parse-time">
+      仅解析 P{{ video.bili_page }}。如有其他分集，请发送对应分集链接。
+    </small>
     <small v-if="parseTime" class="parse-time">解析用时 {{ parseTime }}</small>
     <small v-if="error" class="error" role="alert">{{ error }}</small>
     <small v-else-if="video.total_parts && !ready"

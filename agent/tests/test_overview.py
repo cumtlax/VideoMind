@@ -13,13 +13,13 @@ from videomind.context.session import ToolContext
 from videomind.context.tokens import ContextBudget
 from videomind.core.agent import VideoAgent
 from videomind.core.claims import check_numbers, quantities
-from videomind.core.runtime import MeteredModel, Usage
 from videomind.generation.overview import (
     batches,
     present,
     reviewed_summary,
     summary_history,
 )
+from videomind.runtime.model import MeteredModel, Usage
 from videomind.storage import cache
 from videomind.storage.models import SessionVideo
 from videomind.video.media import Cue

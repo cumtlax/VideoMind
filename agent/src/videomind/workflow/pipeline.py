@@ -13,9 +13,9 @@ from uuid import UUID
 
 from openai import OpenAIError
 
-from videomind.config import setting
-from videomind.core.observability import span
-from videomind.core.runtime import service_error
+from videomind.config import asr_model, setting
+from videomind.runtime.model import service_error
+from videomind.runtime.observability import span
 from videomind.storage.database import DatabaseError
 from videomind.storage.models import VideoRecord
 from videomind.storage.repositories import (
@@ -86,7 +86,7 @@ class VideoWorkflow:
         task_id: UUID,
         subtitle: str | Path | None = None,
         refresh: bool = False,
-        model_name: str = "fun-asr-realtime",
+        model_name: str | None = None,
     ) -> WorkflowResult:
         self.tasks.update(
             task_id,
@@ -101,7 +101,7 @@ class VideoWorkflow:
         if isinstance(self.tasks, TaskRepository) and not self.tasks.progress(task_id):
             return WorkflowResult(task_id, video_id, "CANCELLED", 0, 0, 0, 0)
         self.tasks.update(task_id, current_stage="ACQUIRING")
-        cues = self.media.subtitles(source, explicit=subtitle, model_name=model_name, refresh=refresh)
+        cues = self.media.subtitles(source, explicit=subtitle, model_name=model_name or asr_model(), refresh=refresh)
         stream = isinstance(cues, Segments)
         visual = info.has_video and os.getenv("DASHSCOPE_VISION_ENABLED", "").strip().lower() in {"true", "1", "yes"}
         if stream and visual and not info.has_audio:
@@ -199,7 +199,7 @@ class VideoWorkflow:
                     drafts = self.analyzer.transcript_segments(rows)
                     if visual:
                         # 外部字幕可能跨越 90 秒边界，上一段延续过来的字幕也算覆盖。
-                        times = visual_samples(rows if stream else coverage.get(number, []), start, end)
+                        times = visual_samples(rows if stream else coverage.get(number, []), start, end, info.source)
                         if times:
                             self.tasks.update(task_id, current_stage="ANALYZING_FRAMES")
                             try:
@@ -282,6 +282,6 @@ class VideoWorkflow:
             current_stage="READY",
             completed_parts=completed,
             finished_at=datetime.now(UTC),
-            error_message="无字幕和音轨，可用 --vision 按需查看画面" if not stream and not cues and not visual else vision_warning,
+            error_message="无字幕和音轨，可按需提问画面细节" if not stream and not cues and not visual else vision_warning,
         )
         return WorkflowResult(task_id, video_id, "READY", len(ranges), completed, count, indexed)

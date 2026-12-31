@@ -7,6 +7,36 @@ from videomind.rag.hybrid import search
 
 
 class AliyunRetrievalTests(unittest.TestCase):
+    def test_models_are_resolved_after_loading_environment(self):
+        from videomind import config
+
+        models = {
+            "DASHSCOPE_EMBEDDING_MODEL": (config.embedding_model, "qwen3.7-text-embedding"),
+            "DASHSCOPE_RERANK_MODEL": (config.rerank_model, "qwen3.7-text-rerank"),
+            "DASHSCOPE_AUDIO_MODEL": (config.audio_model, "qwen-audio-3.1-understanding"),
+            "DASHSCOPE_VLM_MODEL": (config.vlm_model, "qwen3-vl-plus"),
+            "DASHSCOPE_OCR_MODEL": (config.ocr_model, "qwen-vl-ocr"),
+        }
+        for key, (resolve, default) in models.items():
+            with self.subTest(key=key), patch.dict("os.environ", {key: "  "}):
+                self.assertEqual(resolve(), default)
+                with patch.dict("os.environ", {key: " new-model "}):
+                    self.assertEqual(resolve(), "new-model")
+
+    def test_online_asr_config_and_override(self):
+        from unittest.mock import Mock
+
+        from videomind.video.online import OnlineVideo
+        from videomind.workflow.media import MediaProcessor
+
+        source = Mock(spec=OnlineVideo)
+        source.subtitles.return_value = ([], None)
+        with patch.dict("os.environ", ASR_MODEL="fun-asr-realtime-2026-02-28"):
+            MediaProcessor().subtitles(source)
+            self.assertEqual(source.subtitles.call_args.args[2], "fun-asr-realtime-2026-02-28")
+            MediaProcessor().subtitles(source, model_name="fun-asr-realtime")
+            self.assertEqual(source.subtitles.call_args.args[2], "fun-asr-realtime")
+
     def test_reorder_batches_and_check_shape(self):
         def batch(stage, endpoint, body, timeout):
             self.assertEqual(stage, "embedding")

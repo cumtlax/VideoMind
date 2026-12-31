@@ -35,14 +35,13 @@ docker compose -f compose.stack.yaml up -d --build --wait
 
 ## 服务与存储
 
-整套部署使用独立项目 videomind-stack。Vue 由 Nginx 提供静态文件，FastAPI 和 Worker 复用同一个应用镜像，以非 root 用户运行。只有网关映射到 127.0.0.1。bootstrap 负责建表及预热分词表，正常完成后显示 Exited (0)。已有视频可执行 `docker compose -f compose.stack.yaml exec api python main.py --reindex` 补建云端向量。
+整套部署使用独立项目 videomind-stack。Vue 由 Nginx 提供静态文件，FastAPI 和 Worker 复用同一个应用镜像，以非 root 用户运行。只有网关映射到 127.0.0.1。bootstrap 负责建表及预热分词表，正常完成后显示 Exited (0)。已有视频可执行 `docker compose -f compose.stack.yaml exec api python -m scripts.manage --reindex` 补建云端向量。
 
 |项目卷|内容|
 |---|---|
 |db|PostgreSQL 17、pgvector、账号、会话、解析状态、向量|
 |broker|RabbitMQ 持久化队列及消息|
 |runtime|共享缓存、模型、上传文件和跨进程锁|
-|notes|API 与 Worker 共享的输出目录，含 Markdown 笔记|
 
 数据库管理员只在新卷初始化时用于安装扩展和创建普通应用角色。可用容器内本地套接字管理。数据库和队列的初始密码只在空卷创建时生效。修改已有密码时先在对应服务内完成轮换，再同步 .env。直接改 .env 不会改掉卷内密码。
 
@@ -57,6 +56,6 @@ docker compose -f compose.stack.yaml exec -T api python entry.py resources
 docker compose -f compose.stack.yaml down
 ~~~
 
-最后一条停止并移除容器和项目网络，保留四个数据卷。不要给 down 加 -v。再次执行启动命令即可恢复。更新代码时建议先等待活动任务完成，再执行 down 和启动命令。已有安装升级前请备份数据库、runtime 和 notes。只想运行原本的本地开发环境时，仍使用根目录的 docker compose up -d rabbitmq 和 uv run --locked python -m scripts.serve。
+最后一条停止并移除容器和项目网络，保留三个数据卷。不要给 down 加 -v。再次执行启动命令即可恢复。更新代码时建议先等待活动任务完成，再执行 down 和启动命令。已有安装升级前请备份数据库和 runtime。只想运行原本的本地开发环境时，仍使用根目录的 docker compose up -d rabbitmq 和 uv run --locked python -m scripts.serve。
 
 若网关提示未就绪，请先检查 bootstrap 的退出码，再核对 API 和 Worker 日志。默认配置面向本机使用，公网发布前另行配置 TLS 和访问策略。

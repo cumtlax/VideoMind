@@ -15,11 +15,9 @@ from videomind.storage import cache
 from videomind.storage.database import DatabaseError, connection
 
 LOG = logging.getLogger(__name__)
-NOTE_DIR = Path("outputs/notes")
 UPLOAD = re.compile(
     r"(?:[0-9a-f]{64}|[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}|\.upload-[a-z0-9_]{8})\.(?:mp4|mkv|webm|avi|mov|m4v|mts|ts)"
 )
-NOTE = re.compile(r"note-[0-9a-f]{32}\.md")
 
 
 def _unlink(raw, root, pattern):
@@ -52,15 +50,6 @@ def delete_conversation(owner: UUID, cid: UUID) -> bool:
                ORDER BY id FOR UPDATE""",
             (owner, cid),
         ).fetchall()
-        notes = [
-            row[0]
-            for row in db.execute(
-                """SELECT DISTINCT a->>'file' FROM messages m, jsonb_array_elements(m.artifacts) a
-               WHERE m.conversation_id=%s AND m.role='ASSISTANT' AND a ? 'file'""",
-                (cid,),
-            )
-            if row[0] and NOTE.fullmatch(Path(row[0]).name)
-        ]
         tasks = [
             r[0]
             for r in db.execute(
@@ -94,9 +83,8 @@ def delete_conversation(owner: UUID, cid: UUID) -> bool:
                 orphaned.append(
                     {"id": str(vid), "source": source, "kind": kind, "media": media}
                 )
-        if notes or orphaned:
+        if orphaned:
             payload = {
-                "notes": notes,
                 "videos": orphaned,
                 "tasks": list(map(str, tasks)),
             }
@@ -104,19 +92,12 @@ def delete_conversation(owner: UUID, cid: UUID) -> bool:
                 "INSERT INTO file_cleanup(conversation_id,owner_id,payload) VALUES(%s,%s,%s)",
                 (cid, owner, Jsonb(payload)),
             )
-    if notes or orphaned:
+    if orphaned:
         drain_cleanup(cid)
     return True
 
 
 def _remove_files(db, owner, payload):
-    # 不跟随消息中的任意路径；仍由其他消息引用的文件也必须保留。
-    for raw in payload["notes"]:
-        if not db.execute(
-            "SELECT 1 FROM messages WHERE artifacts @> %s LIMIT 1",
-            (Jsonb([{"file": raw}]),),
-        ).fetchone():
-            _unlink(raw, NOTE_DIR, NOTE)
     with ExitStack() as locks:
         for task in payload["tasks"]:
             locks.enter_context(cache.lock(f"task-{UUID(task)}", 0))

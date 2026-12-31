@@ -15,6 +15,7 @@ export type Video = {
   completed_parts: number
   total_parts: number
   parse_ms?: number | null
+  bili_page?: number | null
 }
 export type User = { id: string; username: string }
 export type VideoSubmission = { video_id: string; task_id: string; status: string }
@@ -45,6 +46,7 @@ export type Usage = {
   total_tokens: number
   duration_ms: number
 }
+export type AskTarget = { video_id?: string; submitted_task_id?: string }
 export type AskResponse = {
   visualizations?: Visualization[]
   turn_id: string
@@ -164,7 +166,7 @@ export const api = {
       `/api/conversations/${conversationId}/messages?limit=100&offset=${offset}`,
     )
   },
-  ask(conversationId: string, content: string, signal: AbortSignal, traceId: string) {
+  ask(conversationId: string, content: string, signal: AbortSignal, traceId: string, target: AskTarget) {
     const headers = new Headers({ Accept: 'text/event-stream', 'Content-Type': 'application/json', 'X-Trace-ID': traceId })
     const accessToken = token()
     if (accessToken) headers.set('Authorization', 'Bearer ' + accessToken)
@@ -172,7 +174,7 @@ export const api = {
       method: 'POST',
       headers,
       signal,
-      body: JSON.stringify({ content, vision: true }),
+      body: JSON.stringify({ content, vision: true, request_id: traceId, ...target }),
     })
   },
   openEvents(conversationId: string, lastEventId: string | null, signal: AbortSignal) {

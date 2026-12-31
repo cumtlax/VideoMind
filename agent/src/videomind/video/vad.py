@@ -2,21 +2,20 @@
 import base64
 import io
 import logging
-import os
 import wave
 
 import httpx
 
-from videomind.config import asr_settings
-from videomind.core.resources import slot
-from videomind.core.telemetry import measure
+from videomind.config import asr_settings, audio_model
+from videomind.runtime.resources import slot
+from videomind.runtime.telemetry import measure
 
 
 def no_speech(pcm, rate):
     if rate != 16000 or len(pcm) < 1024:
         return False
     key, host = asr_settings()
-    model = os.getenv("DASHSCOPE_AUDIO_MODEL") or "qwen-audio-3.1-understanding"
+    model = audio_model()
     data = io.BytesIO()
     with wave.open(data, "wb") as wav:
         wav.setparams((1, 2, rate, 0, "NONE", ""))

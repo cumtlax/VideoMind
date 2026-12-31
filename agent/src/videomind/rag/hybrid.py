@@ -6,14 +6,16 @@ from contextvars import copy_context
 from dataclasses import dataclass
 from functools import lru_cache
 
-from videomind.core.telemetry import trace_sink
+from videomind.rag.chunking import with_neighbors
 from videomind.rag.embedding import model_id, query_vector, rank_documents
 from videomind.rag.rerank import cross_rank, fuse, rerank
 from videomind.rag.retrieval import Retriever, excerpt
 from videomind.rag.rewrite import topic_words
 from videomind.rag.tokenization import keywords, normalize
+from videomind.runtime.telemetry import trace_sink
 from videomind.storage.repositories import VectorRepository
 from videomind.video.media import Cue
+from videomind.video.tables import normalize_ocr, table_excerpt
 
 
 @dataclass
@@ -24,8 +26,8 @@ class SearchResult:
 
 
 @lru_cache(maxsize=3)
-def lexical_index(cues):
-    return Retriever(cues)
+def lexical_index(cues, kinds):
+    return Retriever(cues, kinds)
 
 
 def _semantic(rows, query):
@@ -35,7 +37,7 @@ def _semantic(rows, query):
 def search(rows, query, *, trace=None, hybrid=True, expand=True, scores=None, rewrite=None):
     # 生成摘要不作为原始证据。索引中的位置始终映射到原视频片段 UUID。
     rows = [
-        r
+        (*r[:4], normalize_ocr(r[4])) if r[1] == "OCR" else r
         for r in rows
         if r[1] in ("SUBTITLE", "ASR", "OCR", "FRAME_DESCRIPTION", "VIDEO_METADATA") and r[4].strip()
     ]
@@ -47,7 +49,7 @@ def search(rows, query, *, trace=None, hybrid=True, expand=True, scores=None, re
     with ThreadPoolExecutor(max_workers=1) as pool:
         if hybrid:
             future = pool.submit(copy_context().run, _semantic, rows, query)
-        index = lexical_index(tuple(cues))
+        index = lexical_index(tuple(cues), tuple(r[1] for r in rows))
         sparse = index.lexical(q, keys, range(len(cues)))
     nearest = []
     dense = {}
@@ -103,9 +105,18 @@ def search(rows, query, *, trace=None, hybrid=True, expand=True, scores=None, re
                     keys |= keywords(normalize(" ".join(pair)))
                     status += "（中英双路检索）"
     pool_ids = list(dict.fromkeys([*ranked, *stages.get("跨语言融合", []), *fused]))[:30]
+
+    def passage(i):
+        cue = cues[i]
+        if rows[i][1] == "OCR" and len(cue.text) > 1200:
+            table = table_excerpt(cue.text, keys, 1200)
+            if table:
+                return table
+        return excerpt(cue, keys, limit=1200).text
+
     if hybrid and len(pool_ids) > 1:
         try:
-            order = rank_documents(query, [rows[i][4] for i in pool_ids])
+            order = rank_documents(query, [passage(i) for i in pool_ids])
             stages["特征重排"] = ranked
             ranked = [pool_ids[i] for i in order[:5]]
             status += " + 百炼重排"
@@ -124,31 +135,15 @@ def search(rows, query, *, trace=None, hybrid=True, expand=True, scores=None, re
         )
     if trace:
         trace_sink(trace)(status, {k: [str(x)[:8] for x in v] for k, v in ranks.items()})
-    # 直接命中优先，再补紧邻的同类型字幕。不跨时间筛选范围、场景或长停顿。
-    candidates = list(ranked)
-    if expand:
-        neighbors = {}
-        for rank, i in enumerate(ranked):
-            if rows[i][1] not in ("ASR", "SUBTITLE"):
-                continue
-            missing = keys - index.vocab[i]
-            question = rows[i][4].rstrip().endswith(("?", "？"))
-            for j in index.parents[i]:
-                if j in ranked or rows[i][1] != rows[j][1] or abs(i - j) > 2:
-                    continue
-                # 问句后往往先补充条件，再给出答案。优先保留回答及补足查询词的相邻句。
-                overlap = len(missing & index.vocab[j])
-                priority = rank + abs(i - j) - 2 * min(3, overlap) - 2 * (question and j > i)
-                neighbors[j] = min(priority, neighbors.get(j, priority))
-        candidates.extend(sorted(neighbors, key=neighbors.get))
+    primary = [rows[i] for i in ranked]
+    candidates = with_neighbors(primary, rows, limit=8, query=query) if expand else primary
     selected = []
     seen = set()
-    for i in candidates:
-        identity = rows[i][1], index.normalized[i]
+    for row in candidates:
+        i = index.positions[str(row[0])]
+        identity = row[1], index.normalized[i]
         if identity in seen:
             continue
         seen.add(identity)
-        selected.append((*rows[i][:4], excerpt(cues[i], keys, limit=1200).text))
-        if len(selected) == 8:
-            break
+        selected.append((*row[:4], passage(i)))
     return SearchResult(selected, status, ranks)

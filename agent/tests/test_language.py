@@ -4,16 +4,14 @@ import json
 import subprocess
 import unittest
 from contextlib import chdir
-from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage
-from videomind.cli.app import VideoMindCLI
 from videomind.context.session import ToolContext
-from videomind.core.evidence import clean_answer
+from videomind.core.claims import clean_answer
 from videomind.core.tools import build_tools
 from videomind.generation.overview import reviewed_summary
 from videomind.storage.models import SessionVideo
@@ -78,7 +76,7 @@ class LanguageTests(unittest.TestCase):
         subprocess.run([*args, str(video)], check=True)
         self.assertEqual(subtitles(video)[0][0].text, "zho")
 
-    def test_summary_and_note_keep_raw_evidence(self):
+    def test_summary_keeps_raw_evidence(self):
         model = Mock()
         original = Cue("S0001", 0, 2, "为什么使用 Redis？")
         ok = AIMessage(content='{"verdict":"supported"}')
@@ -106,17 +104,3 @@ class LanguageTests(unittest.TestCase):
             patch.object(ctx, "prepare_frames", return_value=[0]),
         ):
             self.assertIn("画面文字：为什么", frames.invoke({"timestamps": [0]}))
-
-    def test_notifications_and_history(self):
-        cli = VideoMindCLI.__new__(VideoMindCLI)
-        cli.chat = Mock(trace=None)
-        cli.chat.videos.return_value = []
-        turn = Mock(scope=[], invalidated=False)
-        turn.text.return_value = "怎么查询？"
-        turn.time.astimezone.return_value = datetime.now(UTC)
-        cli.chat.history.return_value = [turn]
-        self.assertIn("怎么查询", cli.command("/history"))
-        cli.chat.notices.return_value = [(1, "视频", "为什么", "WAITING", None, "这是资料", None)]
-        with patch("builtins.print") as output:
-            cli.notifications()
-            self.assertEqual(output.call_args.args[0], "【视频】为什么\n这是资料")

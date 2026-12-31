@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from psycopg_pool import PoolTimeout
 from videomind.config import load_environment
-from videomind.core.observability import configure
+from videomind.runtime.observability import configure
 from videomind.storage.database import DatabaseError, connection, coordinator_online
 from videomind.workflow.queue import consumer_count
 
@@ -47,7 +47,7 @@ def create_app(env_file: Path | None = ENV_FILE) -> FastAPI:
                 db.execute("SELECT username,password_hash FROM users LIMIT 0")
                 db.execute("SELECT owner_id FROM videos LIMIT 0")
         except (DatabaseError, PoolTimeout):
-            raise RuntimeError("请检查 PostgreSQL 连接并执行 uv run main.py --init-db") from None
+            raise RuntimeError("请检查 PostgreSQL 连接并执行 uv run --locked python -m scripts.manage --init-db") from None
         yield
 
     app = FastAPI(title="VideoMind API", version=version("videomind-agent"), lifespan=startup)

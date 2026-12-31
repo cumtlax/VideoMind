@@ -1,4 +1,4 @@
-import type { Evidence, StoredMessage, Video } from './api'
+import type { AskResponse, Step, Evidence, StoredMessage, Video } from './api'
 
 const stages: Record<string, string> = {
   PREPARING: '正在检查视频来源',
@@ -57,46 +57,52 @@ function receipt(m: StoredMessage, videos: Video[]) {
   return '视频正在解析，请稍后。'
 }
 
-export type EvidenceChip = { label: string; time: string; detail: string }
-
-const evidenceKinds: Record<string, string> = {
-  SUBTITLE: '字幕',
-  ASR: '语音',
-  OCR: '画面文字',
-  FRAME: '画面',
-  FRAME_DESCRIPTION: '画面描述',
-  VIDEO_METADATA: '信息',
-}
-
-function clock(ms: number) {
-  const seconds = Math.max(0, Math.floor(ms / 1000))
-  const hours = Math.floor(seconds / 3600)
-  const minutes = Math.floor(seconds / 60) % 60
-  const rest = seconds % 60
-  return (hours ? [hours, minutes, rest] : [minutes, rest])
-    .map((n) => String(n).padStart(2, '0'))
-    .join(':')
-}
-
-// 把回答证据转成可读的引用条：类型 + 起点时间，悬停显示视频与时间段。
-export function evidenceChips(evidence: Evidence[] | undefined, videos: Video[] = []): EvidenceChip[] {
-  if (!evidence?.length) return []
-  return evidence.map((e) => {
-    const kind = evidenceKinds[e.type] || '资料'
-    const start = Number.isFinite(e.start_ms) ? e.start_ms : 0
-    const end = Number.isFinite(e.end_ms) ? e.end_ms : start
-    const index = videos.findIndex((v) => v.id === e.video_id)
-    const name = index >= 0 ? '视频 ' + (index + 1) : '视频'
-    const time = clock(start)
-    return {
-      label: kind,
-      time,
-      detail: `${name} · ${kind} ${time}${end > start ? '–' + clock(end) : ''}`,
-    }
-  })
-}
-
 export type ChatRow = StoredMessage & { attachment?: { kind: 'LOCAL' | 'ONLINE'; name: string } }
+
+export type ReplyEvent = {
+  turn_id: string
+  message_id: string
+  status: string
+  answer: string | null
+  steps: Step[]
+  evidence: Evidence[]
+  visualizations: StoredMessage['visualizations']
+  usage: StoredMessage['usage']
+}
+
+// 续答只更新对应轮次。断线重连时的旧进度不能覆盖已完成的正文。
+export function updatePending(messages: StoredMessage[], event: ReplyEvent): boolean {
+  const q = messages.find(m => m.role === 'USER' && m.turn_id === event.turn_id && !m.upload)
+  if (!q) return false
+  if (messages.some(m => m.role === 'ASSISTANT' && m.turn_id === event.turn_id)) return false
+  if (q.status === 'FAILED') return true
+  q.status = event.status
+  q.steps = event.steps
+  if (event.answer !== null && event.status === 'COMPLETED') {
+    messages.push({ ...q, id: event.message_id, role: 'ASSISTANT', content: event.answer,
+      evidence: event.evidence, visualizations: event.visualizations, usage: event.usage,
+      created_at: new Date().toISOString() })
+  }
+  return true
+}
+
+// 使用已核验的 SSE 结果立即展示，随后由服务端历史接替。
+export function applyReply(
+  messages: StoredMessage[], reply: AskResponse, question: string, trace: string,
+  steps: Step[], taskId?: string, upload?: { kind: 'LOCAL' | 'ONLINE'; name: string },
+): StoredMessage[] {
+  const id = reply.turn_id
+  const list = messages.filter(m => m.turn_id !== id)
+  const base = { turn_id: id, created_at: new Date().toISOString(), trace_id: trace,
+    status: reply.status, tools: [], steps, evidence: [], task_ids: taskId ? [taskId] : [] }
+  if (upload && !list.some(m => m.upload && m.trace_id === trace))
+    list.push({ ...base, id: 'upload-' + id, turn_id: null, role: 'USER', content: upload.name, upload: upload.kind })
+  list.push({ ...base, id: 'q-' + id, role: 'USER', content: question })
+  if (reply.status === 'COMPLETED')
+    list.push({ ...base, id: 'a-' + id, role: 'ASSISTANT', content: reply.answer,
+      usage: reply.usage, evidence: reply.evidence, visualizations: reply.visualizations })
+  return list
+}
 
 // 同一次发送的附件和问答共用追踪编号。仅在当前会话的显示层合并，不拿链接参与问答。
 export function conversationRows(messages: StoredMessage[], videos: Video[]): ChatRow[] {

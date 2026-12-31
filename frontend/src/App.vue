@@ -319,7 +319,7 @@ onMounted(() => {
     >
       <h3 id="delete-heading">删除会话？</h3>
       <p id="delete-description">
-        将永久删除「{{ target?.title || '新会话' }}」的聊天记录和笔记，并清理其他会话未使用的视频副本及解析资料。电脑上的原始文件会保留。
+        将永久删除「{{ target?.title || '新会话' }}」的聊天记录，并清理其他会话未使用的视频副本及解析资料。电脑上的原始文件会保留。
       </p>
       <p v-if="deleteError" role="alert">{{ deleteError }}</p>
       <footer>

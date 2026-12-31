@@ -10,7 +10,7 @@ from uuid import UUID
 import pika
 
 from videomind.config import asr_model
-from videomind.core.observability import span
+from videomind.runtime.observability import span
 from videomind.storage import cache
 from videomind.storage.repositories import TaskRepository
 from videomind.video.online import canonical_url

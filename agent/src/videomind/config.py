@@ -1,4 +1,4 @@
-"""模型环境变量与命令行数据库配置。"""
+"""模型环境变量与数据库配置。"""
 
 import os
 import re
@@ -33,6 +33,30 @@ def upload_dir() -> Path:
     return path.resolve()
 
 
+def _model(key, default):
+    return os.getenv(key, "").strip() or default
+
+
+def embedding_model():
+    return _model("DASHSCOPE_EMBEDDING_MODEL", "qwen3.7-text-embedding")
+
+
+def rerank_model():
+    return _model("DASHSCOPE_RERANK_MODEL", "qwen3.7-text-rerank")
+
+
+def audio_model():
+    return _model("DASHSCOPE_AUDIO_MODEL", "qwen-audio-3.1-understanding")
+
+
+def vlm_model():
+    return _model("DASHSCOPE_VLM_MODEL", "qwen3-vl-plus")
+
+
+def ocr_model():
+    return _model("DASHSCOPE_OCR_MODEL", "qwen-vl-ocr")
+
+
 def model_from_env():
     from langchain_openai import ChatOpenAI
 
@@ -40,7 +64,7 @@ def model_from_env():
     return ChatOpenAI(
         api_key=key,
         base_url=host + "/compatible-mode/v1",
-        model=os.getenv("MODEL") or "deepseek-v4.1-flash",
+        model=_model("MODEL", "deepseek-v4.1-flash"),
         extra_body={"enable_thinking": False},
         timeout=setting("MODEL_CALL_SECONDS", 30, 1),
         max_retries=0,

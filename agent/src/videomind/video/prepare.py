@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from videomind.config import asr_model
 from videomind.storage import cache
 from videomind.video.captions import track_rank
 from videomind.video.media import read_srt
@@ -34,11 +35,12 @@ def convert(video, args, output):
     return result.returncode == 0 and output.exists() and output.stat().st_size > 0
 
 
-def subtitles(video, explicit=None, model_name="fun-asr-realtime", refresh=False, *, workspace=None, asr_folder=None,
+def subtitles(video, explicit=None, model_name=None, refresh=False, *, workspace=None, asr_folder=None,
               incremental=False, allow_silent=False):
     sidecar = explicit or video.with_suffix(".srt")
     if explicit or sidecar.is_file():
         return read_srt(sidecar), sidecar
+    model_name = model_name or asr_model()
     folder = workspace or cache_dir(video)
     embedded = folder / "embedded.srt"
     speech = folder / f"cloud-{ASR_VERSION}-{model_name}.srt"

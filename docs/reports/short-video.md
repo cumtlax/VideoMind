@@ -30,7 +30,7 @@
 先在同一命名会话中加入上述四个原文件，等待处理完成。保留样本原文件名。只读脚本会再次检查时长，命令示例如下。
 
 ~~~powershell
-uv run --locked python scripts/benchmark_short.py --session short
+uv run --locked python scripts/benchmark_short.py --conversation-id CONVERSATION_UUID
 ~~~
 
 共 12 道带时间窗的问题和 4 道无关问题。前五条直接命中任一标注时间窗即计入 Hit@5，不含相邻扩展。MRR@5 按首个正确排名的倒数平均，未命中记 0。

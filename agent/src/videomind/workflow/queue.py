@@ -11,7 +11,7 @@ from uuid import UUID
 
 import pika
 
-from videomind.core.observability import span, span_id, trace, trace_id
+from videomind.runtime.observability import span, span_id, trace, trace_id
 from videomind.storage import dispatch
 from videomind.storage.repositories import TaskRepository
 

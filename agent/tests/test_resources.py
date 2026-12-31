@@ -9,9 +9,9 @@ from unittest.mock import Mock, patch
 import httpx
 from langchain_core.messages import AIMessage
 from openai import RateLimitError
-from videomind.core.resources import CapacityTimeout, slot
-from videomind.core.runtime import MeteredModel, Usage
-from videomind.core.telemetry import capture
+from videomind.runtime.model import MeteredModel, Usage
+from videomind.runtime.resources import CapacityTimeout, slot
+from videomind.runtime.telemetry import capture
 from videomind.storage import cache
 
 
@@ -27,6 +27,40 @@ class ResourceTests(unittest.TestCase):
                 VIDEOMIND_VISION_CONCURRENCY="1",
             )
         )
+
+    def test_same_turn_coalesces_parallel_reads_without_serializing_other_queries(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from time import sleep
+
+        from videomind.runtime.resources import turn_cache
+
+        started = Barrier(2, timeout=3)
+        calls = []
+
+        @turn_cache
+        def read(key):
+            calls.append(key)
+            started.wait()
+            sleep(0.03)
+            return key
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(list(pool.map(read, ["a","a","b","b"])), ["a","a","b","b"])
+        self.assertCountEqual(calls, ["a","b"])
+        self.assertEqual(read("a"), "a")
+        self.assertEqual(len(calls), 2)
+
+    def test_failed_read_can_recover_and_turns_are_isolated(self):
+        from videomind.runtime.resources import turn_cache
+
+        call = Mock(side_effect=[ValueError("temporary"), "ok", "fresh"])
+        first = turn_cache(call)
+        with self.assertRaises(ValueError):
+            first("query")
+        self.assertEqual(first("query"), "ok")
+        self.assertEqual(first("query"), "ok")
+        self.assertEqual(turn_cache(call)("query"), "fresh")
 
     def test_vision_shared_quota_and_release(self):
         with (
@@ -45,7 +79,7 @@ class ResourceTests(unittest.TestCase):
 from pathlib import Path
 import sys
 from videomind.storage import cache
-from videomind.core.resources import CapacityTimeout,slot
+from videomind.runtime.resources import CapacityTimeout,slot
 cache.ROOT = Path(sys.argv[1])
 try:
     with slot("OCR"):
@@ -67,7 +101,7 @@ except CapacityTimeout:
         )
         raw.invoke.side_effect = [err, AIMessage(content="ok"), err]
         m = MeteredModel(raw, Usage(3))
-        with patch("videomind.core.runtime.sleep") as sleep, capture() as events:
+        with patch("videomind.runtime.model.sleep") as sleep, capture() as events:
             self.assertEqual(m.invoke([]).content, "ok")
             with self.assertRaises(RateLimitError):
                 m.invoke([])

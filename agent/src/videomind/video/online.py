@@ -9,6 +9,8 @@ from hashlib import sha256
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
+
 from videomind.storage import cache
 from videomind.video.captions import caption_tracks, choose_track, page_caption
 from videomind.video.media import extract, read_srt
@@ -24,6 +26,19 @@ def canonical_url(url):
     host = parts.hostname.removeprefix("www.")
     path = parts.path.strip("/").split("/")
     query = parse_qs(parts.query)
+    if host == "b23.tv":
+        # 固定访问官方短域名，不跟随 Location，不向目标地址转发凭据。
+        token = parts.path.strip("/")
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", token):
+            raise ValueError("无效的 B 站短链接")
+        try:
+            with httpx.stream("GET", "https://b23.tv/" + token, timeout=6, follow_redirects=False) as result:
+                destination = result.headers.get("location", "") if result.is_redirect else ""
+        except httpx.HTTPError:
+            raise ValueError("短链接解析失败，请粘贴 B 站视频完整地址") from None
+        if urlsplit(destination).hostname not in {"www.bilibili.com", "bilibili.com", "m.bilibili.com"}:
+            raise ValueError("请粘贴 B 站单视频完整地址")
+        return canonical_url(destination)
     if host == "douyin.com":
         key = path[1] if len(path) == 2 and path[0] == "video" else query.get("modal_id", [""])[0]
         if re.fullmatch(r"\d+", key):
@@ -40,10 +55,13 @@ def canonical_url(url):
         if not re.fullmatch(r"[a-zA-Z0-9_-]{11}", key):
             raise ValueError("请提供 YouTube 单条视频链接，暂不处理频道或播放列表")
         return "https://www.youtube.com/watch?v=" + key
-    if host in ("bilibili.com", "m.bilibili.com") and len(path) >= 2 and path[0] == "video":
-        page = query.get("p", ["1"])[0]
-        if re.fullmatch(r"(?:BV\w+|av\d+)", path[1]) and page.isdigit():
-            return f"https://www.bilibili.com/video/{path[1]}?p={int(page)}"
+    if host in ("bilibili.com", "m.bilibili.com"):
+        if len(path) != 2 or path[0] != "video" or not re.fullmatch(r"BV[A-Za-z0-9]{10}|av[0-9]+", path[1]):
+            raise ValueError("请提供有效的 B 站 BV 或 av 单视频地址")
+        pages = parse_qs(parts.query, keep_blank_values=True).get("p", ["1"])
+        if len(pages) != 1 or not re.fullmatch(r"[0-9]{1,6}", pages[0]) or int(pages[0]) < 1:
+            raise ValueError("分 P 编号必须是一个正整数，如 ?p=2")
+        return f"https://www.bilibili.com/video/{path[1]}?p={int(pages[0])}"
     return url
 
 
@@ -234,18 +252,43 @@ class OnlineVideo:
                         raise
         return found
 
+    def _section(self, work, start, end):
+        self.run(work, "-f", "bv[height<=720]/b[height<=720]/bv/b",
+                 "--download-sections", f"*{start:.3f}-{end:.3f}", "--force-keyframes-at-cuts",
+                 "-o", "clip.%(ext)s", "--", self.url, timeout=120)
+        clip = next(work.glob("clip.*"), None)
+        if not clip:
+            raise ValueError("未取得视频片段")
+        return clip
+
+    def sample_section(self, start, end, pick):
+        """用同一个临时视频段完成预览和高清抽帧，后续视觉识别直接读取帧缓存。"""
+        with cache.temporary() as tmp:
+            work = Path(tmp)
+            clip = self._section(work, start, end)
+            # 平台忽略区间参数时不能将片头画面登记在后面的时间点。
+            probe = subprocess.run([
+                "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                "-of", "csv=p=0", str(clip),
+            ], capture_output=True, timeout=15, check=True)
+            length = duration_of(probe.stdout)
+            if length is None or not end - start - 1 <= length <= end - start + 2:
+                raise ValueError("平台返回的视频片段长度异常")
+            times = pick(clip, 0)
+            with cache.lock("frames-" + self.stem, timeout=120):
+                for t in times:
+                    staged = work / "preview.jpg"
+                    staged.write_bytes(extract(clip, t - start))
+                    staged.replace(cache.folder("frames", self.stem) / f"frame-{round(t*1000)}.jpg")
+            return times
+
     def _clip(self, group):
         if not group:
             return {}
         start = group[0]
         with cache.temporary() as tmp:
             work = Path(tmp)
-            self.run(work, "-f", "bv[height<=720]/b[height<=720]/bv/b",
-                     "--download-sections", f"*{start:.3f}-{group[-1]+2:.3f}", "--force-keyframes-at-cuts",
-                     "-o", "clip.%(ext)s", "--", self.url, timeout=120)
-            clip = next(work.glob("clip.*"), None)
-            if not clip:
-                raise ValueError("未取得视频片段")
+            clip = self._section(work, start, group[-1] + 2)
             result = {}
             for t in group:
                 try:

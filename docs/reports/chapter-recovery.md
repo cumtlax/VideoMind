@@ -15,16 +15,4 @@
 
 另用 [B 站算法课](https://www.bilibili.com/video/BV1bP411c7oJ/) 已有的 245 条本地转写字幕验证中文转场。第一次生成用了 2 次模型请求。第一章讲有序数组两数之和，第二章从 00:07:13 开始讲三数之和。该转场参与过分章规则调试，只用作回归检查。
 
-## 复现
-
-在项目根目录运行下面的命令，将路径换成自己的长视频字幕。第一次使用新资料时，可将调用预算设为 2，模拟提前停止。后续命令会复用缓存。
-
-~~~powershell
-$srt = "E:/VIDEOMIND_DATA/evaluation/bench5787/reference.srt"
-.\.venv\Scripts\python.exe main.py $srt --prepare --retrieval keyword
-.\.venv\Scripts\python.exe main.py $srt --chapters --max-calls 2 --trace
-.\.venv\Scripts\python.exe main.py $srt --chapters --trace
-.\.venv\Scripts\python.exe main.py $srt --chapter 5 --trace --evidence
-~~~
-
-示例 SRT 属于本地评测资料，未包含在仓库中。已缓存的文件再次执行不会重复触发首次生成。
+当前测试方式见[使用与维护](../usage.md#自动评测)。

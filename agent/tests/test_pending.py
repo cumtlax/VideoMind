@@ -1,15 +1,16 @@
 """阶段 7。使用真实 PostgreSQL 和可控模型，模拟分段完成、进程退出和重投。"""
 
 import os
+import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr
 from io import StringIO
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage
-from videomind.cli.app import VideoMindCLI, write_trace
+from videomind.service import ChatService
 from videomind.storage import pending
 from videomind.storage.database import initialize
 from videomind.storage.repositories import (
@@ -26,6 +27,18 @@ def call(name, **args):
 
 
 class CoverageTests(unittest.TestCase):
+    def test_only_retry_explicit_short_rejections(self):
+        import httpx
+        from openai import APIStatusError
+
+        request = httpx.Request("POST", "https://example.invalid")
+        for status, delay, expected in [(429, "8", 8), (503, "0", 3), (429, "120", None),
+                                        (400, "1", None), (403, "2", None)]:
+            response = httpx.Response(status, request=request, headers={"Retry-After": delay})
+            err = APIStatusError("busy", response=response, body=None)
+            self.assertEqual(resume._retry_delay(err), expected)
+        self.assertIsNone(resume._retry_delay(TimeoutError()))
+
     def test_gap_and_adjacent(self):
         self.assertFalse(covered([[0, 2000], [3000, 6000]], 1000, 5000))
         self.assertTrue(covered([[2000, 5000], [0, 2000]], 1000, 5000))
@@ -42,8 +55,7 @@ class PendingTests(unittest.TestCase):
             )
         )
         initialize()
-        self.cli = VideoMindCLI(uuid4().hex)
-        self.chat = self.cli.chat
+        self.chat = ChatService.open(uuid4().hex, "测试")
         self.session = self.chat.conversation_id
         self.repo = TaskRepository()
         self.video, self.task, _ = self.repo.register(self.session, str(uuid4()), "LOCAL", "缓存", "demo")
@@ -55,6 +67,18 @@ class PendingTests(unittest.TestCase):
         self.end = call("get_video_content", start_ms=90000, end_ms=100000)
         self.reply = AIMessage(content='{"answer":"空值缓存 60 秒。","sources":[{"id":"S0001"}]}')
         self.part(0)
+
+    def results(self):
+        from psycopg.rows import dict_row
+        from videomind.storage.database import connection
+
+        with connection() as db, db.cursor(row_factory=dict_row) as cur:
+            return cur.execute("""SELECT q.turn_id, q.status, q.reply_error, a.content,
+                a.artifacts->-1->'usage' AS usage
+                FROM messages q LEFT JOIN messages a ON a.conversation_id=q.conversation_id
+                AND a.turn_id=q.turn_id AND a.role='ASSISTANT'
+                WHERE q.conversation_id=%s AND q.role='USER' AND q.request_key IS NOT NULL
+                AND q.status IN ('COMPLETED','FAILED') ORDER BY q.created_at""", (self.session,)).fetchall()
 
     def part(self, n):
         part = PartRepository().create(self.task, self.video, n, n * 90000, (n + 1) * 90000, status="READY")
@@ -70,10 +94,10 @@ class PendingTests(unittest.TestCase):
 
     def queue(self):
         self.invoke.side_effect = [self.end]
-        return self.cli.ask("90 到 100 秒讲了什么")
+        return self.chat.ask("90 到 100 秒讲了什么").text
 
     def test_resume_restores_trace_after_new_request(self):
-        from videomind.core.observability import trace, trace_id
+        from videomind.runtime.observability import trace, trace_id
 
         with trace() as identifier:
             self.queue()
@@ -131,7 +155,7 @@ class PendingTests(unittest.TestCase):
         self.assertEqual(demo["steps"], spec["steps"])
 
     def test_usage_includes_tools_review_and_resets(self):
-        self.chat.trace = write_trace
+        self.chat.trace = lambda *parts: print(*parts, file=sys.stderr)
         self.start.usage_metadata = {"input_tokens":1000,"output_tokens":12,"total_tokens":1012}
         self.reply.response_metadata = {"token_usage":{"prompt_tokens":200,"completion_tokens":21}}
         self.chat.model.invoke.return_value.usage_metadata = {"input_tokens":50,"output_tokens":3,"total_tokens":53}
@@ -141,10 +165,10 @@ class PendingTests(unittest.TestCase):
                                               AIMessage(content='{"mode":"standard"}')]
         self.invoke.side_effect = [self.start,self.reply,self.end]
         with redirect_stderr(StringIO()) as log:
-            answer = self.cli.ask("前十秒讲了什么")
-            self.cli.ask("后面呢")
+            answer = self.chat.ask("前十秒讲了什么").text
+            self.chat.ask("后面呢")
         self.assertNotIn("主模型调用",answer)
-        self.assertNotIn("主模型调用", self.cli.command("/history"))
+        self.assertNotIn("主模型调用", str(self.chat.history()))
         first, second = [line for line in log.getvalue().splitlines() if "[本轮]" in line]
         self.assertIn("主模型调用 4/",first)
         self.assertIn("输入 1,290 · 输出 40 · 合计 1,330 tokens",first)
@@ -157,7 +181,7 @@ class PendingTests(unittest.TestCase):
         other, _, _ = self.repo.register(self.session, str(uuid4()), "LOCAL", "另一个", "demo")
         self.chat.store.save(other, "别的视频问题", "其他结论", [])
         self.invoke.side_effect = [self.start, self.reply]
-        self.cli.ask("它持续多久")
+        self.chat.ask("它持续多久")
         payload = self.chat.model.invoke.call_args.args[0][-1].content
         self.assertIn("刚才问了哪个功能", payload)
         self.assertNotIn("别的视频问题", payload)
@@ -167,20 +191,20 @@ class PendingTests(unittest.TestCase):
     def test_no_trace_by_default(self):
         self.invoke.side_effect = [self.start,self.reply]
         with redirect_stderr(StringIO()) as log:
-            self.cli.ask("前十秒讲了什么")
+            self.chat.ask("前十秒讲了什么")
         self.assertNotIn("主模型调用",log.getvalue())
 
     def test_trace_failure_reports_only_known_usage(self):
-        self.chat.trace = write_trace
+        self.chat.trace = lambda *parts: print(*parts, file=sys.stderr)
         self.start.usage_metadata={"input_tokens":15,"output_tokens":2,"total_tokens":17}
         self.invoke.side_effect=[self.start,TimeoutError("timeout")]
         with redirect_stderr(StringIO()) as log,self.assertRaises(TimeoutError):
-            self.cli.ask("前十秒讲了什么")
+            self.chat.ask("前十秒讲了什么")
         self.assertIn("仅统计已返回用量的 1/3 次",log.getvalue())
         self.assertIn("合计 17 tokens",log.getvalue())
 
     def test_background_usage_delivered_once_after_restart(self):
-        self.chat.trace = write_trace
+        self.chat.trace = lambda *parts: print(*parts, file=sys.stderr)
         with redirect_stderr(StringIO()):
             self.queue()
         self.part(1)
@@ -188,18 +212,18 @@ class PendingTests(unittest.TestCase):
         for reply in (self.end,self.reply,self.chat.model.invoke.return_value):
             reply.usage_metadata={"input_tokens":10,"output_tokens":1,"total_tokens":11}
         resume.scan(lambda req:resume.answer(req,lambda:self.chat.model))
-        restarted=VideoMindCLI(self.cli.session,trace=True)
-        with redirect_stdout(StringIO()) as out,redirect_stderr(StringIO()) as log:
-            restarted.notifications()
-            restarted.notifications()
-        self.assertIn("60 秒",out.getvalue())
-        self.assertNotIn("tokens",out.getvalue())
-        self.assertEqual(log.getvalue().count("[后台续答]"),1)
-        self.assertIn("合计 33 tokens",log.getvalue())
+        restarted = ChatService(self.session)
+        turn, = restarted.history()
+        self.assertIn("60 秒", turn.answer)
+        self.assertNotIn("tokens", turn.answer)
+        result, = self.results()
+        self.assertEqual(result["turn_id"], turn.id)
+        usage = result["usage"]
+        self.assertEqual(usage["inputs"] + usage["outputs"], 33)
 
     def test_partial_and_resume_in_original_session(self):
         self.invoke.side_effect = [self.start, self.reply]
-        answer = self.cli.ask("前十秒讲了什么")
+        answer = self.chat.ask("前十秒讲了什么").text
         self.assertIn("60 秒", answer)
         self.assertIn("仅依据", answer)
         self.assertIn("问题已保存", self.queue())
@@ -219,20 +243,16 @@ class PendingTests(unittest.TestCase):
         resume.scan(respond)
         resume.scan(respond)
         model.bind_tools.assert_called_once()
-        restarted = VideoMindCLI(self.cli.session)
-        self.assertEqual(restarted.chat.current_video_id, other)
-        turns = restarted.chat.store.turns([self.video])
+        restarted = ChatService(self.session)
+        self.assertEqual(restarted.current_video_id, other)
+        turns = restarted.store.turns([self.video])
         self.assertEqual(len(turns), 2)
         self.assertEqual(turns[-1].evidence[0]["start_ms"], 90000)
-        self.assertEqual(len(pending.notices(self.session)), 1)
-        with patch("builtins.print") as output:
-            restarted.notifications()
-            restarted.notifications()
-            output.assert_called_once()
+        self.assertEqual(len(self.results()), 1)
 
     def test_full_wait_restart_and_clear(self):
         self.invoke.side_effect = [call("create_output", type="summary")]
-        self.assertIn("自动回答", self.cli.ask("概括整段视频"))
+        self.assertIn("自动回答", self.chat.ask("概括整段视频").text)
         responder = Mock()
         resume.scan(responder)
         responder.assert_not_called()
@@ -258,18 +278,111 @@ class PendingTests(unittest.TestCase):
         self.assertTrue(pending.finish(current, "新线程的回答"))
         self.assertEqual([t.answer for t in self.chat.history()], ["新线程的回答"])
 
+    def test_upload_plans_once_on_ready_and_recovers_rejected_summary(self):
+        from videomind.generation.overview import SummaryValidationError
+
+        video, task, _ = self.repo.register(self.session, str(uuid4()), "LOCAL", "原片", "demo")
+        self.chat.current_video_id = video
+        self.chat.submitted_task = task
+        turn = self.chat.ask("概括视频并给我两个值得回看的时间点")
+        self.assertEqual(turn.wait_status, "WAITING_FOR_VIDEO")
+        self.chat.model.invoke.assert_not_called()
+        self.repo.register(self.session, str(uuid4()), "LOCAL", "后来的视频", "demo")
+        self.video, self.task = video, task
+        self.part(0)
+        self.part(1)
+        self.repo.update(task, status="READY", total_parts=2, completed_parts=2)
+        self.chat.model.invoke.side_effect = [
+            AIMessage(content='{"mode":"summary"}'),
+            AIMessage(content='{"claims":[{"answer":"空值缓存。","sources":[{"id":"S0001"}]},'
+                              '{"answer":"空值缓存持续60秒。","sources":[{"id":"S0002"}]}]}'),
+            AIMessage(content='{"verdict":"supported"}'),
+        ]
+        with patch("videomind.core.tools.reviewed_summary", side_effect=SummaryValidationError()):
+            resume.scan(lambda req: resume.answer(req, lambda: self.chat.model))
+        resume.scan(Mock(side_effect=AssertionError("重复领取")))
+        notice, = self.results()
+        self.assertEqual((notice["turn_id"], notice["status"]), (turn.turn_id, "COMPLETED"))
+        self.assertIn("00:01:30", notice["content"])
+        self.assertIn("00:00:00", notice["content"])
+        self.assertEqual(len(self.chat.history()), 1)
+
+    def test_transient_failure_resumes_once_after_restart(self):
+        from videomind.runtime.resources import CapacityTimeout
+        from videomind.storage.database import connection
+
+        self.queue()
+        self.part(1)
+        stale, = pending.waiting()
+        def busy(req):
+            req.usage.update(calls=1, inputs=55, measured=1)
+            raise CapacityTimeout("busy")
+
+        resume.scan(busy)
+        self.assertFalse(pending.waiting())
+        self.assertFalse(pending.claim(stale))
+        self.assertFalse(self.results())
+        pending.recover()
+        with connection() as db:
+            db.execute("""UPDATE messages SET required_coverage=jsonb_set(
+                required_coverage,'{retry_at}',to_jsonb(now()-interval '1 second')) WHERE id=%s""", (stale.id,))
+        self.assertFalse(pending.claim(stale))
+        current, = pending.waiting()
+        self.assertEqual(current.spec["prior_usage"]["inputs"], 55)
+        self.invoke.side_effect = [self.end, self.reply]
+        resume.scan(lambda req: resume.answer(req, lambda: self.chat.model))
+        notice, = self.results()
+        self.assertEqual((notice["turn_id"], notice["status"]), (stale.id, "COMPLETED"))
+        self.assertEqual(notice["usage"]["calls"], 4)
+        self.assertEqual(notice["usage"]["inputs"], 55)
+
+    def test_retry_bounded_and_stale_claim_cannot_reschedule(self):
+        from videomind.runtime.resources import CapacityTimeout
+
+        self.queue()
+        self.part(1)
+        old, = pending.waiting()
+        self.assertTrue(pending.claim(old))
+        pending.recover()
+        req, = pending.waiting()
+        self.assertTrue(pending.claim(req))
+        self.assertFalse(pending.reschedule(old, 0))
+        self.assertTrue(pending.reschedule(req, 0))
+        self.assertFalse(pending.finish(req, "迟到"))
+        resume.scan(Mock(side_effect=CapacityTimeout("busy")))
+        self.assertFalse(pending.waiting())
+        self.assertEqual(self.results()[0]["status"], "FAILED")
+
+    def test_partial_resume_can_wait_for_full_without_repeating_model(self):
+        from videomind.workflow.coverage import AwaitVideo
+
+        row = self.chat.context().select()
+        spec = {
+            "tasks": {str(self.video): str(self.task)}, "vision": False,
+            "needs": {str(self.video): [{"mode": "any"}]},
+        }
+        pending.enqueue(self.chat.store, self.chat.store.version(), "梳理全过程", row, spec)
+        respond = Mock(side_effect=[AwaitVideo(row, "full"), ("已核实", [], [])])
+        resume.scan(respond)
+        resume.scan(respond)
+        self.assertEqual(respond.call_count, 1)
+        self.assertEqual(pending.waiting()[0].spec["needs"][str(self.video)][0]["mode"], "full")
+        self.repo.update(self.task, status="READY", total_parts=1, completed_parts=1)
+        resume.scan(respond)
+        self.assertEqual(self.results()[0]["content"], "已核实")
+
     def test_failure_and_retry(self):
         self.queue()
         self.repo.update(self.task, status="FAILED")
         model = Mock()
         resume.scan(model)
         model.assert_not_called()
-        self.assertEqual(pending.notices(self.session)[0][3], "FAILED")
+        self.assertEqual(self.results()[0]["status"], "FAILED")
         self.repo.update(self.task, status="PARTIAL")
         self.assertIn("问题已保存", self.queue())
         self.part(1)
         resume.scan(Mock(side_effect=ValueError()))
-        self.assertEqual(len(pending.notices(self.session)), 2)
+        self.assertEqual(len(self.results()), 2)
 
     def test_foreground_survives_background_commit(self):
         self.queue()
@@ -283,7 +396,7 @@ class PendingTests(unittest.TestCase):
 
         self.chat.model.invoke.return_value = AIMessage(content='{"verdict":"chat"}')
         self.invoke.side_effect = foreground
-        self.assertEqual(self.cli.ask("你好"), "前台回答")
+        self.assertEqual(self.chat.ask("你好").text, "前台回答")
         self.assertEqual([t.answer for t in self.chat.store.turns()], ["后台回答", "前台回答"])
         with self.assertRaisesRegex(ValueError, "重新确认"):
             self.chat.store.clear(*snapshot)
@@ -324,12 +437,12 @@ class PendingTests(unittest.TestCase):
             ],
         )
         self.invoke.side_effect = [pair, pair]
-        self.assertIn("问题已保存", self.cli.ask("对比两个视频"))
-        self.assertIn("无需重复", self.cli.ask("对比两个视频"))
+        self.assertIn("问题已保存", self.chat.ask("对比两个视频").text)
+        self.assertIn("无需重复", self.chat.ask("对比两个视频").text)
         (req,) = pending.waiting()
         self.assertEqual(req.spec["tasks"], {str(self.video): str(self.task), str(other): str(task)})
-        self.assertIn("对比两个视频", self.cli.command("/progress"))
-        self.assertTrue(pending.for_task(self.session, self.task))
+        self.assertEqual(req.question, "对比两个视频")
+        self.assertIn(str(self.task), req.spec["tasks"].values())
         self.part(1)
         wait = Mock()
         resume.scan(wait)
@@ -348,8 +461,8 @@ class PendingTests(unittest.TestCase):
         (turn,) = self.chat.store.turns()
         self.assertEqual(set(turn.scope), {other, self.video})
         self.assertEqual([e["start_ms"] for e in turn.evidence], [90000, 0])
-        self.assertEqual(VideoMindCLI(self.cli.session).chat.current_video_id, self.video)
-        self.assertFalse(pending.for_task(self.session, task))
+        self.assertEqual(ChatService(self.chat.conversation_id).current_video_id, self.video)
+        self.assertFalse(pending.waiting())
 
     def test_already_failed_second_read_does_not_queue_partial_comparison(self):
         _, task, _ = self.repo.register(self.session, str(uuid4()), "LOCAL", "另一个", "new")
@@ -366,7 +479,7 @@ class PendingTests(unittest.TestCase):
             ],
         )
         with self.assertRaisesRegex(ValueError, "任务已结束"):
-            self.cli.ask("比较两段")
+            self.chat.ask("比较两段")
         self.assertFalse(pending.waiting())
 
     def test_second_failed_video_is_not_hidden_by_first_wait(self):
@@ -380,13 +493,13 @@ class PendingTests(unittest.TestCase):
                 end_ms=100000,
             )
         ]
-        self.cli.ask("比较两段")
+        self.chat.ask("比较两段")
         self.repo.update(task, status="FAILED")
         responder = Mock()
         resume.scan(responder)
         responder.assert_not_called()
         self.assertFalse(pending.waiting())
-        self.assertEqual(pending.notices(self.session)[0][3], "FAILED")
+        self.assertEqual(self.results()[0]["status"], "FAILED")
 
     def test_same_question_distinct_ranges(self):
         self.invoke.side_effect = [
@@ -394,7 +507,7 @@ class PendingTests(unittest.TestCase):
             call("get_video_content", start_ms=180000, end_ms=190000),
         ]
         for _ in range(2):
-            self.assertIn("问题已保存", self.cli.ask("这里讲什么"))
+            self.assertIn("问题已保存", self.chat.ask("这里讲什么").text)
         self.assertEqual(len(pending.waiting()), 2)
 
     def test_replaced_after_claim(self):
@@ -404,12 +517,12 @@ class PendingTests(unittest.TestCase):
         self.repo.register(self.session, self.repo.details(self.task).source, "LOCAL", "更新", "new")
         pending.finish(req, "过时内容")
         self.assertFalse(self.chat.store.turns())
-        self.assertIn("来源已变更", pending.notices(self.session)[0][4])
+        self.assertIn("来源已变更", self.results()[0]["reply_error"])
 
     def test_explicit_multi_wait(self):
         other, _, _ = self.repo.register(self.session, str(uuid4()), "LOCAL", "其他", "new")
         self.invoke.return_value = AIMessage(content='{"wait_for":{"mode":"full","video_ids":["1","2"]}}')
-        self.assertIn("问题已保存", self.cli.ask("对比全片"))
+        self.assertIn("问题已保存", self.chat.ask("对比全片").text)
         (req,) = pending.waiting()
         self.assertEqual(set(req.spec["needs"]), {str(self.video), str(other)})
 
@@ -419,4 +532,4 @@ class PendingTests(unittest.TestCase):
         responder = Mock()
         resume.scan(responder)
         responder.assert_not_called()
-        self.assertIn("来源已变更", pending.notices(self.session)[0][4])
+        self.assertIn("来源已变更", self.results()[0]["reply_error"])

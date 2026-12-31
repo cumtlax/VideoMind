@@ -1,20 +1,18 @@
-"""本批修改的回归用例：意图降级、ASR 型号/参数量容错、笔记格式。"""
+"""本批修改的回归用例：意图降级、ASR 型号/参数量容错、当前视频。"""
 
 import unittest
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest.mock import Mock
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from videomind.core.claims import check_numbers
 from videomind.core.planner import plan_turn
-from videomind.core.runtime import MeteredModel, Usage
+from videomind.runtime.model import MeteredModel, Usage
 
 
 class PlannerFixTests(unittest.TestCase):
     def plan(self, question, mode):
         model = Mock()
-        model.invoke.return_value = AIMessage(content='{"mode":"%s","query":"","video":0}' % mode)
+        model.invoke.return_value = AIMessage(content=f'{{"mode":"{mode}","query":"","video":0}}')
         messages = [
             SystemMessage(content="system"),
             HumanMessage(content="1. 示例视频"),
@@ -34,11 +32,11 @@ class PlannerFixTests(unittest.TestCase):
         self.assertEqual(self.plan("What text is on the screen at 01:00?", "visual").mode, "visual")
         self.assertEqual(self.plan("02:00 到 04:30 讲了什么？", "fact").mode, "fact")
 
-    def test_video_state_questions_force_standard(self):
+    def test_video_state_questions_force_operation(self):
         for question in ("目前我们分析的是哪个视频", "当前是哪个视频", "会话里有哪些视频", "视频列表", "视频进度"):
             for guessed in ("chat", "knowledge", "feedback"):
                 with self.subTest(question=question, guessed=guessed):
-                    self.assertEqual(self.plan(question, guessed).mode, "standard")
+                    self.assertEqual(self.plan(question, guessed).mode, "operation")
         self.assertEqual(self.plan("你好", "chat").mode, "chat")
         self.assertEqual(self.plan("这个视频讲了什么", "chat").mode, "chat")
 
@@ -95,6 +93,7 @@ class MathAndASRNumberTests(unittest.TestCase):
 class CurrentVideoAnswerTests(unittest.TestCase):
     def setUp(self):
         from uuid import uuid4
+
         from videomind.context.session import ToolContext
         from videomind.storage.models import SessionVideo
 
@@ -116,6 +115,7 @@ class CurrentVideoAnswerTests(unittest.TestCase):
 
     def test_agent_answers_current_video_without_model(self):
         from unittest.mock import Mock
+
         from videomind.core.agent import VideoAgent
 
         model = Mock()

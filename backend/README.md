@@ -1,6 +1,6 @@
 # VideoMind 后端
 
-本阶段提供账户认证、会话管理、视频上传、在线视频链接提交、解析进度查询、Agent 问答和 SSE 事件推送。现有 CLI 与 Worker 可继续使用。
+本阶段提供账户认证、会话管理、视频上传、在线视频链接提交、解析进度查询、Agent 问答和 SSE 事件推送。
 
 ## 后端分层
 
@@ -19,7 +19,7 @@
 
 ## 本地启动
 
-在项目根目录执行。使用 PostgreSQL 15 或更高版本，目标库需已启用 pgvector。配置沿用根目录的 `.env`。升级时先停止旧版 CLI 和 Worker，完成初始化后再启动新版本。
+在项目根目录执行。使用 PostgreSQL 15 或更高版本，目标库需已启用 pgvector。配置沿用根目录的 `.env`。升级时先停止旧版后端 和 Worker，完成初始化后再启动新版本。
 
 ~~~powershell
 uv sync --locked
@@ -30,11 +30,11 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 
 ~~~powershell
 uv run python -c "import secrets; from dotenv import dotenv_values,set_key; dotenv_values('.env').get('VIDEOMIND_JWT_SECRET') or set_key('.env','VIDEOMIND_JWT_SECRET',secrets.token_urlsafe(48))"
-uv run main.py --init-db
+uv run --locked python -m scripts.manage --init-db
 uv run uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ~~~
 
-初始化会补充用户凭据字段和视频所有者索引，保留原 CLI 身份和历史。Web 启动时检查配置和表结构，不会自动迁移。
+初始化会补充用户凭据字段和视频所有者索引，保留原有身份和历史。Web 启动时检查配置和表结构，不会自动迁移。
 
 ## 在浏览器验证
 
@@ -91,13 +91,19 @@ file=<mp4、mkv、webm、avi、mov、m4v、mts 或 ts 文件>
 {"content":"这个视频讲了什么？","vision":false}
 ~~~
 
+网页还会发送三个可选 UUID 字段。
+
+- `video_id` 固定发送时选中的视频，只允许使用当前会话的视频。问题中明确指定其他视频或多视频时，仍可按内容选片。
+- `submitted_task_id` 用于随视频提交的问题，须与 `video_id` 的当前解析任务匹配。新任务还没有可用片段时，先保存问题，等全片就绪后由 Worker 续答。
+- `request_id` 标识一次提问。网络中断后使用相同编号和相同请求体重试，已保存的问答直接回放，待答问题返回当前状态。在途并发请求返回 409，同一编号改换问题或视频也返回 409。主动再次提问使用新编号。
+
 普通请求保留 JSON 返回格式。网页发送消息时指定 `Accept: text/event-stream`，在本次 POST 响应内接收 `agent.progress`、`agent.result` 或 `agent.error`。进度仅包含执行阶段、工具名称、产物类型及摘要批次，不包含原始参数或模型草稿。已保存的消息通过 `tools` 返回工具名称和产物类型。切换会话会断开本轮前台进度显示，最终结果仍可从历史读取。
 
 资料已经就绪时返回 `COMPLETED` 和回答。资料尚未覆盖问题范围时返回 `WAITING_FOR_VIDEO`，视频解析完成后由 Worker 自动续答。前端可以保持 `GET /api/conversations/{id}/events?timeout=30` 连接，接收 `connected`、`message.waiting`、`message.processing`、`message.completed`、`message.failed` 和 `video.progress` 事件。
 
-事件使用数据库消息游标。客户端保存 SSE 的 `id`，重连时发送 `Last-Event-ID`，可以继续读取消息事件。SSE 是通知通道，完整历史仍通过 `/messages` 查询。Worker 必须保持运行，后台续答才会执行。
+事件使用数据库消息游标。客户端保存 SSE 的 `id`，重连时发送 `Last-Event-ID`，可以继续读取消息事件。网页收到已核验的回答时立即展示，后台续答按轮次更新原消息。重连时完整历史仍通过 `/messages` 查询。Worker 必须保持运行，后台续答才会执行。
 
-会话和消息可传 `limit`（1 至 100）及 `offset`。消息从最近一页开始，页内按时间正序展示。删除会话会一并删除其消息、记忆、笔记和解析任务。已被其他会话引用的视频仍保留；最后一个引用删除后，清理上传副本、索引和缓存。正在生成回答时返回 409，请等待回答完成。Web 账号不能认领同名 CLI 会话。
+会话和消息可传 `limit`（1 至 100）及 `offset`。消息从最近一页开始，页内按时间正序展示。删除会话会一并删除其消息、记忆和解析任务。已被其他会话引用的视频仍保留；最后一个引用删除后，清理上传副本、索引和缓存。正在生成回答时返回 409，请等待回答完成。Web 账号不能认领同名内部会话。
 
 密码使用 Argon2id 哈希。令牌使用固定 HS256 算法，校验签发方、受众、主体和时间声明。默认有效期为 30 分钟，目前没有刷新令牌或单独吊销接口。服务默认只用于本机开发，公网部署前还需配置 HTTPS 和认证限流。实现参考 [FastAPI 身份认证](https://fastapi.tiangolo.com/tutorial/security/oauth2-jwt/) 和 [PyJWT 解码参数](https://pyjwt.readthedocs.io/en/stable/api.html#jwt.decode)。
 
@@ -105,7 +111,7 @@ file=<mp4、mkv、webm、avi、mov、m4v、mts 或 ts 文件>
 
 - 用 `POST /api/media/{conversation_id}/{video_id}/select` 切换提问目标。对应的 `/play` 接口为本地上传视频签发限于媒体读取的 HttpOnly Cookie，为线上视频返回平台链接。网页端支持 B 站、YouTube、抖音规范单视频地址，平台访问限制仍然适用。
 - 本地播放器以 `GET /api/media/{conversation_id}/{video_id}/stream` 请求 Range。后端每次检查所属账户、会话、上传路径，返回实际媒体。网页与 API 通过同源部署或 Vite 代理配合。
-- 回答与历史接口中的 `evidence` 提供视频 ID 和毫秒范围，`files` 只提供文件名。通过 `GET /api/media/{conversation_id}/files/{turn_id}/{name}` 读取本人该轮已生成文件。该接口仅返回 Markdown 笔记，网页端以纯文本预览。
+- 回答与历史接口中的 `evidence` 提供视频 ID 和毫秒范围，`visualizations` 提供可视化数据。
 - `GET /health` 检查 API 和 PostgreSQL 连接。RabbitMQ 与外部模型不包含在该检查中。
 
 - `GET /ready` 同时核对 PostgreSQL 协调锁和 RabbitMQ 队列消费者数量，缺少协调者或消费者返回 503。它不检查云模型额度、外站或实际解析耗时。

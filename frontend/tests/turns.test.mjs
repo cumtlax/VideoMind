@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { conversationRows, evidenceChips } from '../src/turns.ts'
+import { updatePending, applyReply, conversationRows } from '../src/turns.ts'
 
 const q = {
   id: 'q',
@@ -10,7 +10,6 @@ const q = {
   status: 'WAITING_FOR_VIDEO',
   steps: [{ stage: 'tool_end', tool: 'create_output', action: 'summary', status: 'waiting' }],
   task_ids: ['real'],
-  files: [],
 }
 const video = {
   task_id: 'real',
@@ -30,7 +29,7 @@ const sent = {
   upload_status: 'PENDING',
   task_ids: ['real'],
   trace_id: 'send-1',
-  steps: [], tools: [], files: [],
+  steps: [], tools: [],
 }
 
 test('只发链接或文件时保留用户气泡和独立的助手回执', () => {
@@ -101,18 +100,28 @@ test('自动抽帧时展示视觉处理进度', () => {
   assert.match(reply.content, /正在分析画面与文字.*2 \/ 4/)
 })
 
-test('回答证据转换为带类型与起点的引用条', () => {
-  const videos = [{ id: 'v1' }, { id: 'v2' }]
-  const chips = evidenceChips(
-    [
-      { video_id: 'v1', type: 'ASR', start_ms: 133000, end_ms: 140500 },
-      { video_id: 'v2', type: 'FRAME', start_ms: 65000, end_ms: 65000 },
-      { video_id: 'unknown', type: 'OCR', start_ms: 3661000, end_ms: 3662000 },
-    ],
-    videos,
-  )
-  assert.deepEqual(chips[0], { label: '语音', time: '02:13', detail: '视频 1 · 语音 02:13–02:20' })
-  assert.deepEqual(chips[1], { label: '画面', time: '01:05', detail: '视频 2 · 画面 01:05' })
-  assert.equal(chips[2].detail, '视频 · 画面文字 01:01:01–01:01:02')
-  assert.deepEqual(evidenceChips(undefined, videos), [])
+test('已核验回答无需等待历史请求，重放同轮只显示一次', () => {
+  const result = { turn_id: 'id', answer: '结果', status: 'COMPLETED', evidence: [], visualizations: [] }
+  const apply = ms => applyReply(ms, result, '问题', 'trace', [], 'task', { kind: 'LOCAL', name: 'a.mp4' })
+  const rows = conversationRows(apply(apply([])), [])
+  assert.deepEqual(rows.map(r => r.content), ['问题', '结果'])
+  assert.equal(rows[0].attachment.name, 'a.mp4')
+})
+
+test('即时待答回执跟随提交的任务更新', () => {
+  const ms = applyReply([], {turn_id:'id', status:'WAITING_FOR_VIDEO'}, '问题', 'trace', [], 'real')
+  assert.match(conversationRows(ms, [video])[1].content, /自动回答/)
+})
+
+test('后台续答更新原问题，迟到的进度和重复事件不会覆盖正文', () => {
+  const ms = [{...q}, {...q, id:'next', turn_id:'next'}]
+  const event = {turn_id:'t', message_id:'answer', status:'COMPLETED', answer:'已核验', steps:[]}
+  assert.equal(updatePending(ms, {...event, turn_id:'other'}), false)
+  assert.equal(updatePending(ms, event), true)
+  updatePending(ms, event)
+  updatePending(ms, {...event, answer:null, status:'RUNNING'})
+  const rows = conversationRows(ms, [video])
+  assert.equal(rows[1].content, '已核验')
+  assert.equal(rows[2].id, 'next')
+  assert.equal(ms.length, 3)
 })

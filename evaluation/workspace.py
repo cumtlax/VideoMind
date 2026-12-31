@@ -24,8 +24,6 @@ def isolated_database():
     with psycopg.connect(base, autocommit=True, connect_timeout=6) as admin:
         admin.execute("CREATE DATABASE " + name)
         try:
-            with psycopg.connect(dsn, autocommit=True) as db:
-                db.execute("CREATE EXTENSION vector")
             with use_database(dsn):
                 initialize()
                 try:

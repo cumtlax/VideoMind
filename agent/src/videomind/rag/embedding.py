@@ -1,24 +1,19 @@
 """百炼云端检索。模型和维度共同标识向量空间。"""
-import os
 from functools import lru_cache
 
 import httpx
 import numpy as np
 
-from videomind.config import asr_settings
-from videomind.core.resources import slot
-from videomind.core.telemetry import measure
+from videomind.config import asr_settings, embedding_model, rerank_model
+from videomind.runtime.resources import slot
+from videomind.runtime.telemetry import measure
 
 DIM = 2560
 BATCH = 10
 
 
-def model_name():
-    return os.getenv("DASHSCOPE_EMBEDDING_MODEL") or "qwen3.7-text-embedding"
-
-
 def model_id():
-    return f"{model_name()}:{DIM}:v1"
+    return f"{embedding_model()}:{DIM}:v1"
 
 
 @lru_cache(maxsize=1)
@@ -50,7 +45,7 @@ def encode(texts, *, query=False):
     matrix = np.empty((len(texts), DIM), dtype=np.float32)
     for start in range(0, len(texts), BATCH):
         batch = [text.strip() for text in texts[start:start+BATCH]]
-        payload = {"model": model_name(), "input": batch, "dimensions": DIM}
+        payload = {"model": embedding_model(), "input": batch, "dimensions": DIM}
         data = _post("embedding", "/compatible-mode/v1/embeddings", payload, 8 if query else 30)
         try:
             rows = sorted(data["data"], key=lambda x: x["index"])
@@ -76,7 +71,7 @@ def query_vector(text):
 
 
 def rank_documents(query, documents):
-    payload = {"model": os.getenv("DASHSCOPE_RERANK_MODEL") or "qwen3.7-text-rerank",
+    payload = {"model": rerank_model(),
                "query": query[:1500], "documents": [text[:2200] for text in documents],
                "top_n": len(documents)}
     data = _post("rerank", "/compatible-api/v1/reranks", payload, 6)

@@ -5,7 +5,7 @@ from videomind.storage.database import connection
 
 
 def eligible(db, limit, owner=None):
-    # 同一 Web 账户共享额度。无 owner 的 CLI 任务按任务自身分组。
+    # 同一 Web 账户共享额度。无 owner 的评测任务按任务自身分组。
     scope = "AND coalesce(v.owner_id,t.id)=%(owner)s" if owner else ""
     return db.execute(
         f"""

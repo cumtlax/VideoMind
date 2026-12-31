@@ -1,8 +1,9 @@
 # Only ship the source files required by the two image targets.
 **
 !pyproject.toml
+!database/init.sql
 !uv.lock
-!main.py
+!scripts/manage.py
 !worker.py
 !agent/src/videomind/**/*.py
 !backend/**/*.py

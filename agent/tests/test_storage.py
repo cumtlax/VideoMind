@@ -4,7 +4,7 @@ import os
 import unittest
 from unittest.mock import patch
 
-from videomind.storage.database import _schema_sql, schema_name
+from videomind.storage.database import schema_file, schema_name
 
 
 class StorageTests(unittest.TestCase):
@@ -20,12 +20,13 @@ class StorageTests(unittest.TestCase):
             schema_name()
 
     def test_schema_contains_exact_tables_and_constraints(self):
-        text = _schema_sql("videomind_v24").as_string(None)
+        text = schema_file().read_text(encoding="utf8")
         for table in (
             "users", "conversations", "videos", "video_tasks", "video_parts",
-            "video_segments", "video_vectors", "messages",
+            "video_segments", "video_vectors", "messages", "file_cleanup",
         ):
-            self.assertIn(f'"videomind_v24"."{table}"', text)
+            self.assertIn(f"CREATE TABLE IF NOT EXISTS {table} (", text)
+        self.assertEqual(text.count("CREATE TABLE"), 9)
         self.assertIn("public.vector NOT NULL", text)
         self.assertIn("WAITING_FOR_VIDEO", text)
         self.assertIn("UNIQUE(task_id, part_number)", text)

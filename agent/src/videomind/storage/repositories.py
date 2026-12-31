@@ -12,9 +12,9 @@ from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
-from videomind.core.observability import trace_id
+from videomind.runtime.observability import trace_id
 from videomind.storage import dispatch
-from videomind.storage.database import connection
+from videomind.storage.database import PARSE_MS_SQL, connection
 from videomind.storage.models import (
     SessionVideo,
     TaskDetails,
@@ -195,7 +195,9 @@ class TaskRepository:
                        ARRAY(SELECT ARRAY[p.start_ms,p.end_ms] FROM video_parts p
                              WHERE p.task_id=t.id AND p.status='READY' ORDER BY p.start_ms),
                        v.source_type,c.current_video_id=v.id,
-                       CASE WHEN t.started_at IS NULL THEN NULL WHEN t.finished_at IS NOT NULL THEN round(extract(epoch FROM (t.finished_at-t.started_at))*1000)::bigint WHEN t.status='PAUSED' THEN round(extract(epoch FROM (t.updated_at-t.started_at))*1000)::bigint ELSE NULL END AS parse_ms
+                       """ + PARSE_MS_SQL + """,
+                       CASE WHEN v.source_type='ONLINE' AND v.source LIKE 'https://www.bilibili.com/video/%%'
+                            THEN substring(v.source from '[?]p=([0-9]{1,6})$')::int END
                 FROM latest t JOIN videos v ON v.id=t.video_id
                 JOIN conversations c ON c.id=t.conversation_id
                 JOIN users u ON u.id=c.user_id

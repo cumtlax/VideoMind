@@ -491,70 +491,12 @@ footer {
   background: white;
   overflow-wrap: anywhere;
 }
-.evidence {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin: 9px 0 2px;
-}
-.evidence-title {
-  font-size: 12px;
-  color: var(--muted);
-}
-.evidence-chip {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 9px;
-  border: 1px solid #d5e6de;
-  border-radius: 999px;
-  background: var(--wash);
-  color: #3d5c53;
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  cursor: help;
-}
 article .tag {
   margin: 5px 5px 0 0;
 }
 .tag svg {
   width: 15px;
   color: var(--main);
-}
-.commands {
-  position: absolute;
-  inset: auto 0 calc(100% + 10px);
-  background: white;
-  border: 1px solid var(--line);
-  box-shadow: 0 8px 32px #173e361a;
-  padding: 6px;
-  border-radius: 15px;
-  z-index: 1;
-}
-.commands [role='listbox'] {
-  max-height: min(36dvh, 300px);
-  overflow: auto;
-  overscroll-behavior: contain;
-}
-.commands button {
-  width: 100%;
-  justify-content: flex-start;
-  padding: 10px 12px;
-  font-size: 14px;
-}
-.commands strong {
-  min-width: 6em;
-  text-align: left;
-  color: var(--main);
-}
-.commands [aria-selected='true'] {
-  background: var(--soft);
-}
-.commands small {
-  display: block;
-  padding: 7px 12px 3px;
-  color: var(--muted);
 }
 .composer {
   position: relative;
@@ -673,39 +615,6 @@ dialog::backdrop {
 }
 dialog footer {
   margin-top: 18px;
-}
-.preview {
-  width: min(1100px, 94vw);
-  height: 86dvh;
-  padding: 0;
-}
-.preview[open] {
-  display: flex;
-  flex-direction: column;
-}
-.preview footer {
-  padding: 10px 16px;
-  margin: 0;
-  border-bottom: 1px solid var(--line);
-}
-.preview strong {
-  margin-right: auto;
-  color: var(--ink);
-  font-size: 16px;
-}
-.preview footer button:last-child {
-  margin-left: 0;
-}
-.preview .note-body {
-  flex: 1;
-  min-height: 0;
-  border: 0;
-  margin: 0;
-  padding: 24px;
-  overflow: auto;
-}
-.note-body .prose {
-  margin-inline: auto;
 }
 @media (max-width: 1050px) {
   aside {

@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 
 import jwt
 from fastapi.testclient import TestClient
-from videomind.core.runtime import Usage
+from videomind.runtime.model import Usage
 from videomind.service import ChatReply, ChatService
 from videomind.storage.conversation import MemoryStore
 from videomind.storage.database import connection, initialize
@@ -125,7 +125,7 @@ class ApiTests(unittest.TestCase):
         for name, pw in (
             ("ab", self.password),
             ("user", " " * 10),
-            ("cli:root", self.password),
+            ("eval:root", self.password),
         ):
             r = self.client.post("/api/auth/register", json={"username": name, "password": pw})
             self.assertEqual(r.status_code, 422)
@@ -216,7 +216,7 @@ class ApiTests(unittest.TestCase):
         self.assertNotEqual(ta, tb)
         self.assertEqual(repo.register(UUID(a2), origin, "ONLINE", "same", "second")[0], va)
         db = MemoryStore(UUID(a))
-        db.save(va, "私有问题", "私有回答", [], artifacts=[{"file": "private/file.md"}])
+        db.save(va, "私有问题", "私有回答", [], artifacts=[{"internal": "private/trace.json"}])
         for key, headers, label in [(a, self.a, "Alice视频"), (b, self.b, "Bob视频")]:
             url = f"/api/conversations/{key}"
             (video,) = self.client.get(url + "/videos", headers=headers).json()
@@ -225,7 +225,7 @@ class ApiTests(unittest.TestCase):
             self.assertNotIn("media_path", video)
             messages = self.client.get(url + "/messages", headers=headers).json()
             self.assertEqual([m["content"] for m in messages], ["私有问题", "私有回答"] if key == a else [])
-            self.assertNotIn("private/file.md", str(messages))
+            self.assertNotIn("private/trace.json", str(messages))
         self.assertEqual(self.client.get(f"/api/conversations/{a}/messages", headers=self.b).status_code, 404)
         self.assertEqual(ChatService(UUID(b)).history(), [])
         self.assertEqual(ChatService(UUID(a2)).history(), [])
@@ -242,14 +242,13 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(len(MemoryStore(UUID(b)).turns()), 1)
 
     def cleanup_paths(self):
-        from videomind.storage import cache, cleanup
+        from videomind.storage import cache
 
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(
             patch.dict(os.environ, VIDEOMIND_UPLOAD_DIR=str(root / "uploads"))
         )
         self.enterContext(patch.object(cache, "ROOT", root / "cache"))
-        self.enterContext(patch.object(cleanup, "NOTE_DIR", root / "notes"))
         self.enterContext(patch("videomind.workflow.tasks.TaskPublisher"))
         return root
 
@@ -277,12 +276,7 @@ class ApiTests(unittest.TestCase):
         frame = cache.folder("frames", key) / "frame-10.jpg"
         frame.write_bytes(b"frame")
         cache.summary_draft(vid, "test", "data")
-        (root / "notes").mkdir()
-        note = root / "notes" / f"note-{uuid4().hex}.md"
-        note.write_text("note")
-        MemoryStore(UUID(first)).save(
-            vid, "question", "answer", [], artifacts=[{"file": str(note)}]
-        )
+        MemoryStore(UUID(first)).save(vid, "question", "answer", [])
         for task in (t1, t2):
             part = PartRepository().create(task, vid, 0, 0, 1000, status="READY")
             sid = SegmentRepository().create(vid, "ASR", 0, 1000, "text", part_id=part)
@@ -297,11 +291,9 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(
             self.client.delete(url + first, headers=self.b).status_code, 404
         )
-        self.assertTrue(note.exists())
         self.assertEqual(
             self.client.delete(url + first, headers=self.a).status_code, 204
         )
-        self.assertFalse(note.exists())
         self.assertTrue(copy.exists() and frame.exists())
         self.assertIsNone(TaskRepository().details(t1))
         self.assertIsNotNone(TaskRepository().details(t2))
@@ -366,19 +358,15 @@ class ApiTests(unittest.TestCase):
         (root / "uploads").mkdir()
         outside = root / f"{uuid4().hex}.mp4"
         personal = root / "uploads" / "family.mp4"
-        outside_note = root / f"note-{uuid4().hex}.md"
-        for path in (outside, personal, outside_note):
+        for path in (outside, personal):
             path.write_bytes(b"original")
         for path in (outside, personal):
             TaskRepository().register(cid, str(path), "LOCAL", path.stem, "test")
-        MemoryStore(cid).save(
-            None, "q", "a", [], artifacts=[{"file": str(outside_note)}]
-        )
         self.assertEqual(
             self.client.delete(f"/api/conversations/{cid}", headers=self.a).status_code,
             204,
         )
-        for path in (outside, personal, outside_note):
+        for path in (outside, personal):
             self.assertEqual(path.read_bytes(), b"original")
 
     def test_online_cache_shared_between_owners(self):
@@ -399,6 +387,22 @@ class ApiTests(unittest.TestCase):
                 204,
             )
             self.assertEqual(cached.exists(), keep)
+
+    def test_parse_time_agrees_across_views(self):
+        self.cleanup_paths()
+        cid = self.create(self.a)
+        video, task = self.upload_for_cleanup(cid)
+        for status, expected in [("PENDING", None), ("PROCESSING", None), ("PAUSED", 1250), ("READY", 3000)]:
+            with self.subTest(status=status), connection() as db:
+                db.execute("""UPDATE video_tasks SET status=%s,
+                    started_at=CASE WHEN %s::text='PENDING' THEN NULL ELSE now() END,
+                    finished_at=CASE WHEN %s::text='READY' THEN now()+interval '3 seconds' END,
+                    updated_at=now()+interval '1250 milliseconds' WHERE id=%s""", (status, status, status, task))
+            detail = self.client.get(f"/api/videos/{video}", headers=self.a).json()
+            listing = self.client.get("/api/videos", headers=self.a).json()
+            chat = self.client.get(f"/api/conversations/{cid}/videos", headers=self.a).json()
+            item = next(row for row in listing if row["video_id"] == str(video))
+            self.assertEqual([row["parse_ms"] for row in (detail, item, chat[0])], [expected] * 3)
 
     def test_cleanup_rollback_keeps_media_and_conversation(self):
         root = self.cleanup_paths()
@@ -510,17 +514,17 @@ class ApiTests(unittest.TestCase):
             cache.purge_keys({key})
         self.assertTrue(unknown.is_file())
 
-    def test_cli_user_cannot_be_claimed(self):
-        chat = ChatService.open("cli:alice", "Alice")
-        self.assertNotEqual(str(UserRepository().get_or_create("cli:alice")), self.alice["id"])
-        token = self.client.app.state.auth.issue(UserRepository().get_or_create("cli:alice"))
+    def test_evaluation_user_cannot_be_claimed(self):
+        chat = ChatService.open("eval:alice", "Alice")
+        self.assertNotEqual(str(UserRepository().get_or_create("eval:alice")), self.alice["id"])
+        token = self.client.app.state.auth.issue(UserRepository().get_or_create("eval:alice"))
         self.assertEqual(
             self.client.get("/api/auth/me", headers={"Authorization": "Bearer " + token}).status_code, 401
         )
         url = "/api/conversations/" + str(chat.conversation_id)
         self.assertEqual(self.client.get(url, headers=self.a).status_code, 404)
         initialize()
-        self.assertEqual(ChatService.open("cli:alice", "Alice").conversation_id, chat.conversation_id)
+        self.assertEqual(ChatService.open("eval:alice", "Alice").conversation_id, chat.conversation_id)
 
     def test_upload_url_progress_and_ownership(self):
         conversation = self.create(self.a, "视频任务")
@@ -579,6 +583,8 @@ class ApiTests(unittest.TestCase):
                 self.assertEqual(online.status_code, 201, online.text)
                 self.assertEqual(online.json()["source_type"], "ONLINE")
                 self.assertEqual(online.json()["status"], "PENDING")
+                listing = self.client.get(f"/api/conversations/{conversation}/videos", headers=self.a)
+                self.assertEqual(listing.json()[-1]["bili_page"], 1)
 
                 route = f"/api/conversations/{conversation}/messages"
                 history = self.client.get(route, headers=self.a).json()
@@ -622,7 +628,7 @@ class ApiTests(unittest.TestCase):
             )
 
     def test_old_web_task_shows_source_without_path_or_memory(self):
-        from videomind.core.observability import trace
+        from videomind.runtime.observability import trace
 
         cid = UUID(self.create(self.a))
         repo = TaskRepository()
@@ -673,7 +679,7 @@ class ApiTests(unittest.TestCase):
                 "/api/videos/upload",
                 headers=self.a,
                 data={"conversation_id": conversation},
-                files={"file": ("notes.txt", b"not-video", "text/plain")},
+                files={"file": ("invalid.txt", b"not-video", "text/plain")},
             )
             self.assertEqual(bad.status_code, 400)
             self.assertEqual(list(Path(folder).iterdir()), [])
@@ -837,11 +843,6 @@ class ApiTests(unittest.TestCase):
             self.client.post(base + "/play", headers=self.a)
             self.assertEqual(self.client.get(f"/api/media/{key}/{v2}/stream").status_code, 404)
 
-    def test_note_file_route_is_removed(self):
-        key = self.create(self.a)
-        res = self.client.get(f"/api/media/{key}/files/turn/note.md", headers=self.a)
-        self.assertEqual(res.status_code, 404)
-
     def test_user_limit_covers_json_and_stream_without_leaking_capacity(self):
         admission = self.client.app.state.admission
 
@@ -935,6 +936,60 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(r.status_code, 503)
             self.assertNotIn("private", r.text)
             self.assertEqual(self.client.get("/health").status_code, 200)
+
+    def test_client_turn_replay_and_focus(self):
+        from unittest.mock import Mock
+
+        from langchain_core.messages import AIMessage
+
+        cid = UUID(self.create(self.a))
+        route = f"/api/conversations/{cid}/messages"
+        repo = TaskRepository()
+        first, _, _ = repo.register(cid, "first.mp4", "LOCAL", "甲", "fixture")
+        second, _, _ = repo.register(cid, "second.mp4", "LOCAL", "乙", "fixture")
+        payload = {"content": "你好", "request_id": str(uuid4()), "video_id": str(first)}
+        model = Mock()
+        model.invoke.side_effect = [AIMessage(content='{"mode":"chat"}'), AIMessage(content="您好")]
+        with patch.object(ChatService, "_ensure_model", return_value=model):
+            response = self.client.post(route, headers=self.a, json=payload)
+            self.assertEqual(response.status_code, 200, response.text)
+            replay = self.client.post(route, headers=self.a, json=payload)
+            self.assertEqual(replay.json(), response.json())
+            self.assertEqual(model.invoke.call_count, 2)
+        self.assertEqual(len(MemoryStore(cid).turns()), 1)
+        self.assertEqual(MemoryStore(cid).turns()[0].scope, [first])
+        self.assertEqual(ChatService(cid).current_video_id, second)
+        for change in ({"content": "另一题"}, {"video_id": str(second)}):
+            self.assertEqual(self.client.post(route, headers=self.a, json=payload | change).status_code, 409)
+        invalid = dict(payload, video_id=str(uuid4()), request_id=str(uuid4()))
+        self.assertEqual(self.client.post(route, headers=self.a, json=invalid).status_code, 404)
+
+    def test_attached_question_is_queued_once_and_replays_after_resume(self):
+        from videomind.storage.repositories import PartRepository
+        from videomind.workflow import resume
+
+        cid = UUID(self.create(self.a))
+        route = f"/api/conversations/{cid}/messages"
+        repo = TaskRepository()
+        video, task, _ = repo.register(cid, "waiting.mp4", "LOCAL", "待解析", "fixture")
+        payload = {"content": "请总结", "request_id": str(uuid4()),
+                   "video_id": str(video), "submitted_task_id": str(task)}
+        with patch.object(ChatService, "_ensure_model", side_effect=AssertionError("unexpected model")):
+            response = self.client.post(route, headers=self.a, json=payload)
+            self.assertEqual(response.status_code, 200, response.text)
+            first = response.json()
+            self.assertEqual(first["status"], "WAITING_FOR_VIDEO")
+            self.assertNotIn("PENDING", first["answer"])
+            again = self.client.post(route, headers=self.a, json=payload).json()
+            self.assertEqual(first["turn_id"], again["turn_id"])
+            self.assertEqual(len(self.client.get(route, headers=self.a).json()), 1)
+            PartRepository().create(task, video, 0, 0, 1000, status="READY")
+            repo.update(task, status="READY", completed_parts=1, total_parts=1)
+            resume.scan(lambda req: ("完成总结", [], []))
+            replay = self.client.post(route, headers=self.a, json=payload).json()
+            self.assertEqual(replay["turn_id"], first["turn_id"])
+            self.assertEqual(replay["answer"], "完成总结")
+            self.assertEqual(len(self.client.get(route, headers=self.a).json()), 2)
 
     def test_live_steps_are_public_and_ordered_before_verified_answer(self):
         import json

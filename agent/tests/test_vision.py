@@ -19,6 +19,40 @@ class VisionTests(unittest.TestCase):
         self.client = AliyunVisionClient()
         self.key = "a" * 24
 
+    def test_existing_ocr_cache_is_read_without_another_request(self):
+        from videomind.video.vision import OCR_LEGACY
+
+        self.api.return_value = Mock(choices=[Mock(message=Mock(content="旧识别结果"))])
+        self.client._result(self.key, "OCR", self.client.ocr_model, OCR_LEGACY, b"image")
+        self.assertEqual(self.client.ocr(b"image", key=self.key), "旧识别结果")
+        self.api.assert_called_once()
+
+    def test_toolbar_table_keeps_labels_and_marks_region(self):
+        from videomind.video.vision import _toolbar_text
+
+        result = _toolbar_text("<table><tr><td>插入</td><td>A&amp;B</td></tr></table>")
+        self.assertIn("工具栏", result)
+        self.assertIn("插入 A&B", result)
+        self.assertNotIn("<td>", result)
+
+    def test_only_truncation_retries_and_only_final_text_is_cached(self):
+        with patch.dict("os.environ", VIDEOMIND_OCR_MAX_TOKENS="1024"):
+            self.api.side_effect = [
+                Mock(choices=[Mock(finish_reason="length", message=Mock(content="截断内容"))]),
+                Mock(choices=[Mock(finish_reason="stop", message=Mock(content="完整文字"))]),
+            ]
+            for _ in range(2):
+                self.assertEqual(self.client.ocr(b"ocr", key=self.key), "完整文字")
+            self.assertEqual([c.kwargs["max_tokens"] for c in self.api.call_args_list], [1024, 4096])
+
+    def test_truncated_at_ceiling_not_cached(self):
+        with patch.dict("os.environ", VIDEOMIND_OCR_MAX_TOKENS="4096"):
+            self.api.return_value = Mock(choices=[Mock(finish_reason="length", message=Mock(content="半句"))])
+            with self.assertRaisesRegex(ValueError, "截断|上限"):
+                self.client.ocr(b"image", key=self.key)
+            self.api.assert_called_once()
+            self.assertFalse(list(cache.ROOT.glob("**/vision-*.json")))
+
     def test_empty_ocr_reuse_and_invalid_responses(self):
         self.api.side_effect = [
             Mock(choices=[Mock(message=Mock(content=t))]) for t in ("", None, " ", "描述")
@@ -49,7 +83,7 @@ class VisionTests(unittest.TestCase):
     def test_denied_vlm_keeps_only_ocr_and_stops_without_text(self):
         import httpx
         from openai import PermissionDeniedError
-        from videomind.core.runtime import service_error
+        from videomind.runtime.model import service_error
         from videomind.video.vision import analyze_frames
         from videomind.workflow.worker import retry_delay
 

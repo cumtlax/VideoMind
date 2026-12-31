@@ -4,10 +4,10 @@ import argparse
 from pathlib import Path
 from statistics import median
 from time import perf_counter
+from uuid import UUID
 
 from videomind.config import load_environment
 from videomind.rag.hybrid import search
-from videomind.storage.database import connection
 from videomind.storage.repositories import (
     SegmentRepository,
     TaskRepository,
@@ -44,16 +44,7 @@ CASES = {
 }
 
 
-def evaluate(session):
-    with connection() as db:
-        row = db.execute(
-            """SELECT c.id FROM conversations c JOIN users u ON u.id=c.user_id
-                WHERE c.title=%s AND u.external_key=%s""",
-            (session, "cli:" + session),
-        ).fetchone()
-    if not row:
-        raise ValueError("找不到测试会话")
-    cid = row[0]
+def evaluate(cid: UUID):
     videos = TaskRepository().videos_for_conversation(cid)
     timings = []
     scores = {}
@@ -97,6 +88,6 @@ def evaluate(session):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--session", required=True)
+    parser.add_argument("--conversation-id", required=True, type=UUID)
     load_environment()
-    evaluate(parser.parse_args().session)
+    evaluate(parser.parse_args().conversation_id)

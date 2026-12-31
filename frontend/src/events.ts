@@ -1,4 +1,5 @@
-import { api, ApiError, type Step, type Video, type AskResponse } from './api'
+import type { ReplyEvent } from './turns'
+import { api, ApiError, type Step, type Video, type AskTarget, type AskResponse } from './api'
 
 type VideoUpdate = Pick<
   Video,
@@ -14,8 +15,8 @@ async function* packets(response: Response) {
   try {
     while (true) {
       const { done, value } = await reader.read()
-      if (done) return
-      buffer += decoder.decode(value, { stream: true })
+      if (done) buffer += decoder.decode() + "\n\n"
+      else buffer += decoder.decode(value, { stream: true })
       const blocks = buffer.split(/\r?\n\r?\n/)
       buffer = blocks.pop() || ''
       for (const block of blocks) {
@@ -23,6 +24,7 @@ async function* packets(response: Response) {
         const data = block.match(/^data: *(.*)$/m)?.[1]
         if (type && data) yield { type, data: JSON.parse(data), id: block.match(/^id: *(.*)$/m)?.[1] }
       }
+      if (done) return
     }
   } finally {
     reader.releaseLock()
@@ -34,9 +36,10 @@ export async function ask(
   content: string,
   signal: AbortSignal,
   traceId: string,
+  target: AskTarget,
   step: (value: Step) => void,
 ): Promise<AskResponse> {
-  const response = await api.ask(cid, content, signal, traceId)
+  const response = await api.ask(cid, content, signal, traceId, target)
   if (!response.ok) {
     const body = await response.json().catch(() => ({}))
     throw new ApiError(
@@ -60,6 +63,7 @@ export async function listen(
   refresh: (video: boolean) => void,
   expire: () => void,
   update: (v: VideoUpdate) => void,
+  message: (event: ReplyEvent) => boolean,
 ) {
   let cursor: string | null = null
   let delay = 800
@@ -77,7 +81,7 @@ export async function listen(
         if (id) cursor = id
         if (type === 'connected') refresh(true)
         else if (type === 'video.progress') update(data)
-        else if (type.startsWith('message.')) refresh(false)
+        else if (type.startsWith('message.') && !message(data)) refresh(false)
         delay = 800
       }
     } catch {

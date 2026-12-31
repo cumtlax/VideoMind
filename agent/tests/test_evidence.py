@@ -2,18 +2,16 @@
 
 import json
 import unittest
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from videomind.context.session import ToolContext
 from videomind.core.agent import VideoAgent
-from videomind.core.evidence import check_answer, validate, visible_sources
-from videomind.core.runtime import MeteredModel, Usage
-from videomind.core.tools import build_tools
+from videomind.core.claims import validate
+from videomind.core.evidence import check_answer, visible_sources
 from videomind.generation.overview import verify
+from videomind.runtime.model import MeteredModel, Usage
 from videomind.storage.models import SessionVideo
 from videomind.video.media import Cue
 
@@ -163,7 +161,7 @@ class EvidenceTests(unittest.TestCase):
             )
         self.assertEqual(result, "通用建议：先测峰值并发。")
         self.assertFalse(self.agent.evidence)
-        final_prompt = str(self.model.invoke.call_args_list[-2].args[0])
+        final_prompt = "\n".join(m.content for m in self.model.invoke.call_args_list[-2].args[0])
         self.assertNotIn("999", final_prompt)
         self.assertNotIn("最多20个连接", final_prompt)
         self.assertEqual(json.loads(self.model.invoke.call_args.args[0][-1].content)["claims"], [])
@@ -185,6 +183,42 @@ class EvidenceTests(unittest.TestCase):
         self.model.invoke.side_effect = [AIMessage(content='{"facts":false,"analysis":true}')]
         with self.assertRaises(ValueError):
             check_answer(self.model, "这样对吗？", {"opinion": "视频中如此。"}, self.ctx, mode="opinion", final=True)
+
+    def test_explicit_history_and_outside_point(self):
+        from videomind.core.planner import exact_history
+        self.assertEqual(exact_history("我刚才问你的第一个问题是什么？请复述原句。"), 1)
+        self.assertEqual(exact_history("我上一个问题是什么？"), -1)
+        self.assertIsNone(exact_history("视频里第一个问题是什么？"))
+        answer = self.followup("视频第 40 分钟在讲什么？", {"mode":"fact","query":"课程"})
+        self.assertIn("不在可播放范围", answer)
+        self.records.assert_not_called()
+
+    def test_user_reasoning_does_not_require_video_quotes(self):
+        answer = self.followup("把目标换成 4", {"mode":"reasoning","basis":"dialogue","query":"误填"},
+                               AIMessage(content="插入索引 2。"), prior="在 [1,3,5] 查找 5", answer="无关的旧结论")
+        self.assertIn("索引 2", answer)
+        prompt = str(self.model.invoke.call_args.args[0])
+        self.assertIn("[1,3,5]", prompt)
+        self.assertNotIn("无关的旧结论", prompt)
+        self.assertFalse(self.agent.evidence)
+        self.records.assert_not_called()
+
+    def test_video_premise_still_requires_sources(self):
+        from videomind.core.planner import _normalize_plan
+
+        plan = _normalize_plan({"mode":"reasoning","basis":"video"}, "老师如何推导？", [])
+        self.assertEqual(plan.route, "video")
+        self.assertTrue(plan.query)
+
+    def test_interactive_route_only_publishes_validated_spec(self):
+        spec = {"kind":"binary_search", "values":[2,4,8], "target":4, "title":"二分"}
+        result = self.followup("演示如何在 [2,4,8] 中查找 4",
+                               {"mode":"visualization","basis":"independent"},
+                               AIMessage(content="<html>invalid</html>"), {"spec":spec}, {"supported":True})
+        self.assertNotIn("<html>", result)
+        self.assertEqual(self.ctx.visualizations[0]["target"], 4)
+        self.assertEqual(self.agent.tool_log[0]["tool"], "create_visualization")
+        self.records.assert_not_called()
 
     def test_knowledge_skips_tools_and_video_history_even_with_stray_query(self):
         answer = self.followup(
@@ -361,6 +395,11 @@ class EvidenceTests(unittest.TestCase):
                 self.assertNotEqual(self.agent._finish("同一问题"), "画面")
             recover.assert_not_called()
             self.agent.plan = TurnPlan("visual")
+            self.assertNotEqual(self.agent._finish("同一问题"), "画面")
+            recover.assert_not_called()
+            self.ctx.visible = {"F1"}
+            self.ctx.refs["F1"] = {"type":"FRAME"}
+            self.agent.evidence = [self.ctx.refs["F1"]]
             self.assertEqual(self.agent._finish("同一问题"), "画面")
             recover.assert_called_once()
 
@@ -444,6 +483,11 @@ class EvidenceTests(unittest.TestCase):
         self.assertNotIn("下载", answer)
         self.assertIn("其余位置暂未核实", answer)
         self.assertEqual([r["start_ms"] for r in refs], [25890])
+        # 相同输入复用已核验的位置。另起核验范围，再独立测试伪造引用。
+        calls = self.model.invoke.call_count
+        self.assertEqual(check_answer(self.model, "各自从哪开始？", data, self.ctx), (answer, refs))
+        self.assertEqual(self.model.invoke.call_count, calls)
+        self.ctx.review_cache.clear()
         self.model.invoke.return_value = AIMessage(content='{"positions":["S0099","S0004"]}')
         with self.assertRaises(ValueError):
             check_answer(self.model, "各自从哪开始？", data, self.ctx)
@@ -481,6 +525,55 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn(90, times)
         self.assertIn(12, times)
         self.assertLessEqual(len(times), 14)
+
+    def test_resume_rejected_recovery_cannot_publish_unverified_route(self):
+        from videomind.generation.overview import SummaryValidationError
+        from videomind.service import generate_answer
+
+        row = self.rows[0]
+        self.ctx.pinned = {str(row.id): str(row.task_id)}
+        self.ctx.plan_on_resume = True
+        self.ctx.touched.add(row.id)
+        self.agent = VideoAgent(MeteredModel(self.model, Usage()), self.ctx)
+        self.calls.return_value = AIMessage(content="", tool_calls=[
+            {"id":"s", "name":"create_output", "args":{}},
+        ])
+        self.model.invoke.side_effect = [
+            AIMessage(content='{"mode":"summary"}'),
+            reply("去了火车站。", "S0001"),
+            verdict("unsupported"),
+        ]
+        memory = Mock(visible_turns=())
+        memory.build.return_value = ([], "")
+        with patch("videomind.core.tools.reviewed_summary", side_effect=SummaryValidationError()), \
+                self.assertRaisesRegex(ValueError, "未获取可核验"):
+            generate_answer(self.agent, "按顺序整理实际去过的地方", memory)
+        self.assertEqual(self.model.invoke.call_count, 3)
+        self.assertFalse(self.agent.evidence)
+        self.assertFalse(self.ctx.summaries)
+
+    def test_visible_subtitles_recover_after_initial_empty_answer(self):
+        self.calls.side_effect = [read("1"), reply("")]
+        self.model.invoke.side_effect = [
+            AIMessage(content='{"claims":[{"answer":"最多20个连接","sources":[{"id":"S0001"}]}]}'),
+            verdict("supported"),
+        ]
+        self.assertEqual(self.agent.ask("几个连接"), "最多20个连接")
+        self.assertEqual(len(self.agent.evidence), 1)
+        self.assertEqual(self.model.invoke.call_count, 2)
+
+    def test_incomplete_subtitle_keeps_verified_part_when_repair_is_invalid(self):
+        self.calls.side_effect = [read("1"), reply("最多20个连接", "S0001")]
+        self.model.invoke.side_effect = [
+            AIMessage(content='{"verdict":"supported","incomplete":true}'),
+            AIMessage(content='{"claims":[{"answer":"允许重试","sources":[{"id":"S0001"}]}]}'),
+            verdict("unsupported"),
+        ]
+        answer = self.agent.ask("给出连接上限和重试策略")
+        self.assertIn("部分核实", answer)
+        self.assertIn("20", answer)
+        self.assertNotIn("允许重试", answer)
+        self.assertEqual(len(self.agent.evidence), 1)
 
     def test_partial_semantic_result_excludes_rejected_evidence_and_marks(self):
         self.records.return_value = [
@@ -909,7 +1002,7 @@ class EvidenceTests(unittest.TestCase):
     def test_independent_batch_has_bounded_parallelism_and_frame_allowance(self):
         from threading import Barrier
 
-        from videomind.core.telemetry import record_steps
+        from videomind.runtime.telemetry import record_steps
 
         ask = VideoAgent.ask
         barrier = Barrier(3, timeout=4)
@@ -937,14 +1030,29 @@ class EvidenceTests(unittest.TestCase):
         from videomind.core.assembly import synthesize
 
         self.model.invoke.side_effect = [
-            AIMessage(content='{"analysis":"未核实的扩展"}'),
+            AIMessage(content='{"analysis":"未核实的扩展","basis":{"3":"连接池","4":"超时"}}'),
             AIMessage(content='{"supported":false}'),
-            AIMessage(content='{"analysis":"有依据的区别"}'),
+            AIMessage(content='{"analysis":"有依据的区别","basis":{"3":"连接池","4":"超时"}}'),
             AIMessage(content='{"supported":true}'),
         ]
         facts = {3: "连接池", 4: "超时"}
         self.assertNotIn("未核实的扩展", synthesize(self.model, "比较", facts))
         self.assertIn("有依据的区别", synthesize(self.model, "比较", facts))
+
+    def test_verification_deduplicates_long_text_not_source_identity(self):
+        from videomind.core.evidence import review
+
+        text = "不同视频的相同画面表格" * 30
+        claims = [{"answer":str(n), "sources":[{"video":n, "start_ms":n*1000,
+                   "type":"OCR","excerpt":text}]} for n in (1,2)]
+        review(self.model,"对比两片",claims)
+        payload = json.loads(self.model.invoke.call_args.args[0][1].content)
+        self.assertEqual(list(payload["passages"].values()),[text])
+        for i, claim in enumerate(payload["claims"],1):
+            source = claim["sources"][0]
+            self.assertEqual((source["video"],source["start_ms"]),(i,i*1000))
+            self.assertEqual(payload["passages"][source["excerpt_ref"]],text)
+        self.assertEqual(claims[0]["sources"][0]["excerpt"],text)
 
     def test_review_includes_actual_visual_sampling_points(self):
         from videomind.core.evidence import review
@@ -1093,7 +1201,7 @@ class EvidenceTests(unittest.TestCase):
         self.records.assert_not_called()
 
     def test_visual_permission_notice_after_switch(self):
-        from videomind.core.telemetry import record_steps
+        from videomind.runtime.telemetry import record_steps
 
         self.calls.side_effect = [
             AIMessage(
@@ -1225,6 +1333,9 @@ class EvidenceTests(unittest.TestCase):
             AIMessage(content='{"facts":false,"analysis":true}'),
         ]
         self.assertNotIn("999", self.agent.ask("评价连接池配置"))
+        self.assertEqual(self.model.invoke.call_count, 1)  # 重复的被拒草稿直接复用否决结果
+        with self.assertRaises(ValueError):
+            check_answer(self.model, "评价连接池配置", {"claims":[claim], "opinion":"修改后的观点"}, self.ctx)
         self.assertEqual(self.model.invoke.call_count, 2)
         self.assertFalse(self.agent.evidence)
 
@@ -1513,9 +1624,3 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn("证据不足", self.agent.ask("几个连接"))
         self.assertFalse(self.agent.evidence)
         self.model.invoke.assert_not_called()
-
-    def test_note_output_type_is_removed(self):
-        note = next(t for t in build_tools(self.ctx) if t.name == "create_output")
-        self.assertNotIn("note", str(note.args["type"]))
-        with self.assertRaises(ValueError):
-            note.invoke({"type": "note", "content": "允许重试"})

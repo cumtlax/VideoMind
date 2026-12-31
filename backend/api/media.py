@@ -7,7 +7,7 @@ from ..core.dependencies import Owned, PlaybackOwner, Viewer, workspace
 from ..core.security import issue_media_ticket
 from ..services import media
 
-router = APIRouter(prefix="/api/media", tags=["播放与生成文件"])
+router = APIRouter(prefix="/api/media", tags=["视频播放"])
 
 
 @router.post("/{conversation_id}/{video_id}/select")

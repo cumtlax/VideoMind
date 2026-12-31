@@ -78,9 +78,55 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(visual_samples([], 0, 90000), [15, 45, 75])
         self.assertEqual(visual_samples([], 0, 1500), [0.75])
         self.assertEqual(
-            visual_samples([Cue("a", 89, 91, "跨段")], 90000, 180000), [135, 165]
+            visual_samples([Cue("a", 89, 91, "跨段")], 90000, 180000), [106, 136, 165.5]
         )
-        self.assertEqual(visual_samples([Cue("a", 75, 80, "讲话")], 0, 90000), [15, 45])
+        self.assertEqual(visual_samples([Cue("a", 75, 80, "讲话")], 0, 90000), [15, 45, 67.5])
+
+    def test_sparse_speech_and_overlapping_subtitles(self):
+        from videomind.workflow.analyzer import visual_samples
+
+        self.assertEqual(visual_samples([Cue("s", .5, 1, "短句")], 0, 30000), [15.5])
+        self.assertEqual(visual_samples([Cue("b", 8, 19, "乙"), Cue("a", 0, 10, "甲")], 0, 30000), [])
+        self.assertEqual(visual_samples([Cue("b", 15, 75, "乙")], 0, 90000), [7.5, 82.5])
+
+    def test_adaptive_scenes_and_limit(self):
+        from videomind.workflow.analyzer import visual_samples
+
+        images = [bytes([v]) * 32 for v in [20] * 10 + [21] * 10 + [110] * 10 + [200] * 10]
+        with patch("videomind.workflow.analyzer._preview", return_value=images), patch.dict(
+            "os.environ", VIDEOMIND_VISUAL_FRAMES_PER_PART="3"
+        ):
+            self.assertEqual(visual_samples([], 90000, 130000, Path(__file__)), [100, 115, 125])
+            with patch.dict("os.environ", VIDEOMIND_VISUAL_FRAMES_PER_PART="2"):
+                self.assertEqual(len(visual_samples([], 90000, 130000, Path(__file__))), 2)
+            with patch("videomind.workflow.analyzer._preview", side_effect=OSError):
+                self.assertEqual(visual_samples([], 90000, 130000, Path(__file__)), [105, 125])
+
+    def test_ffmpeg_local_and_online_reuse_same_silent_scenes(self):
+        import subprocess
+
+        from videomind.storage import cache
+        from videomind.video.online import OnlineVideo
+        from videomind.workflow.analyzer import visual_samples
+
+        with TemporaryDirectory() as tmp, patch.object(cache, "ROOT", Path(tmp) / "cache"), patch.dict(
+            "os.environ", VIDEOMIND_VISUAL_FRAMES_PER_PART="4"
+        ):
+            clip = Path(tmp) / "sample.mp4"
+            graph = ";".join(
+                f"color={color}:size=160x90:rate=5:duration=7.5[c{i}]"
+                for i, color in enumerate(("red", "blue", "green", "yellow"))
+            ) + ";[c0][c1][c2][c3]concat=n=4:v=1:a=0"
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", graph,
+                            "-t", "30", str(clip)], check=True, timeout=20)
+            local = visual_samples([], 0, 30000, clip)
+            self.assertEqual([int(t / 7.5) for t in local], [0, 1, 2, 3])
+            remote = OnlineVideo("https://example.org/video")
+            with patch.object(remote, "_section", return_value=clip) as download:
+                times = visual_samples([], 90000, 120000, remote)
+                self.assertEqual(times, [t + 90 for t in local])
+                self.assertEqual(sorted(remote.frames(times)), times)
+                download.assert_called_once()
 
     def test_silent_video_indexes_visual_evidence_without_audio(self):
         media, tasks, segments, index = (
@@ -134,7 +180,7 @@ class WorkflowTests(unittest.TestCase):
             patch.dict("os.environ", DASHSCOPE_VISION_ENABLED="true"),
             patch(
                 "videomind.workflow.analyzer.analyze_frames",
-                return_value=[(15, "a.jpg", "动作", "")],
+                return_value=[(15, "a.jpg", "动作", ""), (53, "b.jpg", "结束", "")],
             ) as frames,
         ):
             stream = Segments(Path("test.mp4"), Path(tmp), 60, "mock")
@@ -153,7 +199,7 @@ class WorkflowTests(unittest.TestCase):
                 indexer=FakeIndexer(),
             )
             workflow.run("test.mp4", video_id=uuid4(), task_id=uuid4())
-        self.assertEqual(frames.call_args.args[1], [15])
+        self.assertEqual(frames.call_args.args[1], [15, 53])
         self.assertEqual(
             [r[0] for r in segments.created[:2]], ["ASR", "FRAME_DESCRIPTION"]
         )

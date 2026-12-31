@@ -11,11 +11,12 @@ from openai import OpenAIError
 from pydantic import ValidationError
 
 from videomind.context.session import VideoNotice
+from videomind.core import prompts
 from videomind.core.evidence import PrefetchedEvidence
-from videomind.core.resources import CapacityTimeout
-from videomind.core.runtime import service_error
-from videomind.core.telemetry import measure, tool_progress
 from videomind.generation.overview import SummaryValidationError
+from videomind.runtime.model import service_error
+from videomind.runtime.resources import CapacityTimeout
+from videomind.runtime.telemetry import measure, tool_progress
 from videomind.workflow.coverage import AwaitVideo
 
 READ_TOOLS = {"get_video_content", "search_video"}
@@ -39,8 +40,8 @@ def tool_schemas(tools, scoped):
 
 
 def tool_action(name, args):
-    if name == "create_output" and args.get("type") in ("summary", "note"):
-        return args["type"]
+    if name == "create_output" and args.get("type", "summary") == "summary":
+        return "summary"
     if name == "load_video" and args.get("action", "list") in ("list", "switch", "status", "duration"):
         return args.get("action", "list")
     return None
@@ -62,6 +63,38 @@ class ToolExecutor:
         self.reads_closed = False
         self.frame_failures = 0
         self.no_progress = 0
+        self.allow_operation = not context.pinned and not context.subtask
+
+    def focus_reads(self):
+        """已定位的单片事实只需补证工具，保留原始工具集合供下一轮使用。"""
+        self.tools = [t for t in self.tools if t.name in EVIDENCE_TOOLS]
+        self.by_name = {t.name: t for t in self.tools}
+        self.schemas = tool_schemas(self.tools, scoped=True)
+
+    @staticmethod
+    def call_error(reply, direct):
+        ids = [call.get("id") for call in reply.tool_calls]
+        if direct and ids:
+            return "请使用现有信息按本轮模式回答，不调用工具。"
+        if reply.invalid_tool_calls or not all(ids) or len(set(ids)) != len(ids):
+            return "请重新生成格式正确、编号唯一的工具调用。"
+        return None
+
+    def exhausted(self, calls):
+        return self.no_progress >= 2 or len(calls) > 12 or len(self.executed) >= 20
+
+    def _skip_reason(self, name, args):
+        if name not in self.by_name:
+            raise ValueError("工具不可用")
+        if name == "get_frames" and self.frame_failures >= 2:
+            return "画面服务暂不可用，请依据已读取的资料回答。"
+        signature = self._signature(name, args)
+        if signature in self.executed:
+            return "相同请求已执行，请参考之前的结果，不再重试。"
+        if self.reads_closed and name in READ_TOOLS:
+            return "本轮已经取得视频证据，请直接依据已有证据回答，不要继续读取或抽帧。"
+        self.executed.add(signature)
+        return None
 
     def _signature(self, name, args):
         schema = getattr(self.by_name[name], "args_schema", None)
@@ -105,13 +138,13 @@ class ToolExecutor:
     def after_calls(self, calls, turns, client):
         ctx = self.context
         if self.no_progress >= 2 or self.frame_failures >= 2:
-            turns.append(HumanMessage(content="请只依据已有资料回答，无法核实的部分说明缺失；字幕不能证明画面。"))
+            turns.append(HumanMessage(content=prompts.STOP_READING))
             self.reads_closed = True
             return ctx.model
         if any(c["name"] == "get_frames" for c in calls) and any(k.startswith("F") for k in ctx.seen):
             turns.append(
                 HumanMessage(
-                    content="已取到画面。先逐项检查原问题要求的对象、属性、数量及文字，尤其是同屏小字和按钮，分别用 claims 完整作答。同一帧可支撑多项。资料已足够就停止调用工具。画面事实用 F 编号，不写 quote，不推测身份。可联合字幕回答其他部分。转场区分主体与淡入叠影，若标注与口述冲突，用剩余额度核对前后稳定帧。"
+                    content=prompts.FRAME_GUIDE
                 )
             )
         if ctx.seen and any(c["name"] in EVIDENCE_TOOLS for c in calls):
@@ -124,8 +157,7 @@ class ToolExecutor:
                 turns.append(
                     HumanMessage(
                         content=(
-                            "已读取多轮资料。若尚未看到问题所指画面、专名或文字，按指定时刻或命中时间调用 get_frames。主题相似不能证明具体细节。其余情况直接回答最初的问题。视频事实引用已读资料；"
-                            "计算、举例、练习用 knowledge，推导结果不能放进 claims。若题设来自视频，claims 仅引用原始条件。不要改答清单、时长或文件。"
+                            prompts.READ_GUIDE
                         )
                     )
                 )
@@ -184,8 +216,6 @@ class ToolExecutor:
                 ctx.summary_slots = targets
 
     def execute(self, calls, messages):
-        executed = self.executed
-        reads_closed = self.reads_closed
         ctx = self.context
         summaries = set()
         initially_seen = len(ctx.seen)
@@ -203,42 +233,17 @@ class ToolExecutor:
                     if not isinstance(video_key, str):
                         raise ValueError("请使用字符串形式的视频编号")
                     target = ctx.select(video_key)
-                    key = (
-                        target.id,
-                        bool(args.get("partial")) and target.status != "READY",
-                    )
+                    key = (target.id, bool(args.get("partial")) and target.status != "READY")
                     if key in summaries:
+                        messages.append(ToolMessage(content="已处理本片的概括请求。", tool_call_id=call["id"], id=result_id))
                         continue
                     summaries.add(key)
-                if name not in self.by_name:
-                    raise ValueError("工具不可用")
-                if name == "get_frames" and self.frame_failures >= 2:
-                    messages.append(ToolMessage(content="画面服务暂不可用，请依据已读取的资料回答。",
-                                                tool_call_id=call["id"], id=result_id))
+                if reason := self._skip_reason(name, args):
+                    messages.append(ToolMessage(content=reason, tool_call_id=call["id"], id=result_id))
                     continue
-                signature = self._signature(name, args)
-                if signature in executed:
-                    messages.append(ToolMessage(content="相同请求已执行，请参考之前的结果，不再重试。",
-                                                tool_call_id=call["id"], id=result_id))
-                    continue
-                # 字幕读取达到上限后，抽帧仍受独立预算约束。
-                if reads_closed and name in READ_TOOLS:
-                    messages.append(
-                        ToolMessage(
-                            content="本轮已经取得视频证据，请直接依据已有证据回答，不要继续读取或抽帧。",
-                            tool_call_id=call["id"],
-                            id=result_id,
-                        )
-                    )
-                    continue
-                executed.add(signature)
                 action = tool_action(name, args)
                 result, summary_count = self._invoke(result_id, call, action, before)
-                if (
-                    name == "create_output"
-                    and args.get("type", "summary") == "summary"
-                    and len(ctx.summaries) == summary_count
-                ):
+                if action == "summary" and len(ctx.summaries) == summary_count:
                     if len(calls) == 1:
                         return result
                     if ctx.summary_slots:
@@ -247,9 +252,8 @@ class ToolExecutor:
                 ctx.origins.update({key: result_id for key in ctx.seen.keys() - before})
                 self.tool_log.append({"tool": name, "action": action, "result": result[:320]})
                 if (
-                    name == "load_video"
-                    and args.get("action", "list") in ("list", "switch", "status", "duration")
-                    and ctx.pinned is None
+                    name == "load_video" and action is not None
+                    and (self.allow_operation or (ctx.subtask and not ctx.pinned and action == "duration"))
                     and not ctx.seen
                     and not (ctx.subtask and action in ("list", "switch"))
                     and len(calls) == 1
@@ -277,47 +281,37 @@ class ToolExecutor:
             except AwaitVideo:
                 ctx.remaining_targets(calls[index + 1 :], self.by_name)
                 raise
-            except (
-                OSError,
-                subprocess.TimeoutExpired,
-                TypeError,
-                ValueError,
-            ) as exc:
-                if name == "get_frames":
-                    self.frame_failures += 1
-                    ctx.notice = (
-                        "等待画面缓存超时，请稍后重试。"
-                        if isinstance(exc, Timeout)
-                        else "读取视频画面超时，请稍后重试。"
-                        if isinstance(exc, subprocess.TimeoutExpired)
-                        else "未能读取指定画面，请检查视频来源、时间点和视觉服务配置。"
-                    )
+            except (OSError, subprocess.TimeoutExpired, TypeError, ValueError) as exc:
                 if name == "create_output" and args.get("type", "summary") == "summary":
-                    reason = (
-                        "总结原文复核未通过，暂时无法提供可靠概括。"
-                        if isinstance(exc, SummaryValidationError)
-                        else "暂时无法生成总结，请检查视频资料。"
-                    )
+                    reason = ("总结原文复核未通过，暂时无法提供可靠概括。" if isinstance(exc, SummaryValidationError)
+                              else "暂时无法生成总结，请检查视频资料。")
                     self.tool_log.append({"tool": name, "action": "summary", "result": reason})
                     if len(calls) == 1:
                         return "总结未完成，" + reason
-                    title = target.title if target else "指定视频"
                     if ctx.summary_slots and target:
                         ctx.summary_slots[target.id] = reason
-                    ctx.summaries.append(f"{title}：{reason}")
-                    continue
-                if name == "create_visualization":
-                    ctx.notice = "暂时无法生成可靠的演示，请说明要演示的步骤或示例数据。"
-                    if isinstance(exc, ValidationError):
-                        result = "演示参数无效，请按工具格式修改后重试：" + str(exc.errors()[0]["msg"])[:150]
-                        messages.append(ToolMessage(content=result, tool_call_id=call["id"], id=result_id))
-                        continue
-                result = "工具未完成，请核对参数和权限。" + (
-                    str(exc)[:240] if type(exc) is ValueError else ""
-                )
-                if self.trace:
-                    self.trace("工具失败", name, type(exc).__name__)
+                    ctx.summaries.append(f"{target.title if target else '指定视频'}：{reason}")
+                    result = reason
+                else:
+                    result = self._failure(name, exc)
             messages.append(ToolMessage(content=result, tool_call_id=call["id"], id=result_id))
         if all(c["name"] in EVIDENCE_TOOLS for c in calls):
             self.no_progress = self.no_progress + 1 if len(ctx.seen) == initially_seen else 0
         return None
+
+    def _failure(self, name, exc):
+        if name == "get_frames":
+            self.frame_failures += 1
+            if isinstance(exc, Timeout):
+                self.context.notice = "等待画面缓存超时，请稍后重试。"
+            elif isinstance(exc, subprocess.TimeoutExpired):
+                self.context.notice = "读取视频画面超时，请稍后重试。"
+            else:
+                self.context.notice = "未能读取指定画面，请检查视频来源、时间点和视觉服务配置。"
+        if name == "create_visualization":
+            self.context.notice = "暂时无法生成可靠的演示，请说明要演示的步骤或示例数据。"
+            if isinstance(exc, ValidationError):
+                return "演示参数无效，请按工具格式修改后重试：" + str(exc.errors()[0]["msg"])[:150]
+        if self.trace:
+            self.trace("工具失败", name, type(exc).__name__)
+        return "工具未完成，请核对参数和权限。" + (str(exc)[:240] if type(exc) is ValueError else "")

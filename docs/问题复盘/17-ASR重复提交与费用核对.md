@@ -38,7 +38,7 @@
 
 ~~~powershell
 uv run --locked python -m unittest discover -s agent/tests -p test_asr.py
-uv run --locked python main.py --cache stats
+uv run --locked python -m scripts.manage --cache stats
 ~~~
 
 如果仍有重复提交，先看是否共享同一个缓存目录，再核对工作空间、模型、音频编码和切块边界。不同部署卷、重新编码后的音频和已经清理的缓存都可能触发新的转写。冷却期结束后重新提交仍有计费风险，需结合供应商明细核对。

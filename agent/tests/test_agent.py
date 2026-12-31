@@ -2,7 +2,6 @@
 
 import os
 import unittest
-from contextlib import chdir
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -10,12 +9,12 @@ from uuid import uuid4
 
 import pika
 from langchain_core.messages import AIMessage
-from videomind.cli.app import VideoMindCLI, extract_source
 from videomind.context.session import ToolContext
 from videomind.context.tokens import ContextBudget
 from videomind.core.agent import VideoAgent
-from videomind.core.runtime import MeteredModel, Usage
 from videomind.core.tools import build_tools
+from videomind.runtime.model import MeteredModel, Usage
+from videomind.service import ChatService
 from videomind.storage.database import initialize
 from videomind.storage.models import SessionVideo
 from videomind.storage.repositories import TaskRepository
@@ -70,7 +69,6 @@ class AgentTests(unittest.TestCase):
             fn.assert_not_called()
         self.assertEqual(self.ctx.current_video_id, self.a.id)
         self.assertEqual(self.ctx.frames_left, 4)
-        self.assertFalse(self.ctx.files)
         self.assertFalse(self.ctx.seen)
         self.assertEqual(
             self.ctx.needs[str(self.b.id)],
@@ -164,7 +162,7 @@ class AgentTests(unittest.TestCase):
                 tool.invoke({"timestamps": [7]})
 
     def test_frame_telemetry_reports_budget_without_contacting_provider(self):
-        from videomind.core.telemetry import record_steps, tool_progress
+        from videomind.runtime.telemetry import record_steps, tool_progress
 
         self.ctx.vision = True
         self.ctx.frames_left = 0
@@ -239,17 +237,6 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(answer, "已切换到 算法。")
         model.bind_tools.return_value.invoke.assert_called_once()
 
-    def test_source_masking(self):
-        for source in [str(FIXTURE), "agent/tests/fixtures/demo.mp4"]:
-            path, q = extract_source(f'帮我分析 "{source}"，讲了什么？')
-            self.assertEqual(Path(path), FIXTURE)
-            self.assertNotIn(source, q)
-        link, q = extract_source(
-            "分析 https://www.bilibili.com/video/BV1xG4y1F7nC/?p=2&spm_id=123，概括一下"
-        )
-        self.assertTrue(link.endswith("?p=2"))
-        self.assertIn("概括", q)
-
     def test_agent_rejects_fake_sources_and_keeps_verified_reference(self):
         model = Mock()
         model.bind_tools.return_value.invoke.side_effect = [
@@ -279,13 +266,12 @@ class AgentTests(unittest.TestCase):
             AIMessage(content='{"verdict":"supported"}'),
         ]
         generate = self.tools["create_output"]
-        self.assertNotIn("note", str(generate.args["type"]))
+        self.assertEqual(generate.args["type"]["const"], "summary")
         self.assertEqual(
             generate.invoke({"type": "summary"}),
             "## 缓存\n\n缓存\n\n> **关键时间点**  `00:00:00`",
         )
         self.assertEqual({ref["start_ms"] for ref in self.ctx.refs.values()}, {0, 8000})
-        self.assertFalse(self.ctx.files)
 
     def test_compact_summary_keeps_references_without_header(self):
         self.ctx.model = Mock()
@@ -305,7 +291,6 @@ class AgentTests(unittest.TestCase):
         ]
         result = self.tools["create_output"].invoke({"type": "summary"})
         self.assertIn("60 秒", result)
-        self.assertFalse(self.ctx.files)
 
     def test_frame_permissions_and_budget(self):
         self.ctx.vision = True
@@ -353,15 +338,14 @@ class StorageIntegrationTests(unittest.TestCase):
         self.publisher = self.enterContext(patch("videomind.workflow.tasks.TaskPublisher"))
         self.publisher.return_value.submit.side_effect = pika.exceptions.AMQPConnectionError()
         self.session = uuid4().hex
-        self.cli = VideoMindCLI(self.session)
-        self.chat = self.cli.chat
+        self.chat = ChatService.open(self.session, "测试")
 
     def test_offline_reuse_isolation_and_restart(self):
         self.assertIn("补发", self.chat.register(str(FIXTURE)))
         a = self.chat.context().select()
         self.assertIn("复用", self.chat.register(str(FIXTURE)))
         self.publisher.return_value.submit.assert_called_once()
-        another = VideoMindCLI(uuid4().hex).chat
+        another = ChatService.open(uuid4().hex, "测试")
         another.register(str(FIXTURE))
         for chat in (self.chat, another):
             video = chat.context().select()
@@ -374,7 +358,7 @@ class StorageIntegrationTests(unittest.TestCase):
         self.assertEqual(len(ctx.refs), len({ref["segment_id"] for ref in ctx.refs.values()}))
         self.assertIn("没有匹配", ctx.read(a, "空值", 8000, 12000))
         self.chat.register(str(FIXTURE.with_suffix(".srt")))
-        self.assertEqual(VideoMindCLI(self.session).chat.current_video_id, self.chat.current_video_id)
+        self.assertEqual(ChatService.open(self.session, "测试").current_video_id, self.chat.current_video_id)
         self.assertEqual(self.chat.context().select("1").id, a.id)
 
     def test_frame_round_trip_text_only_and_reuse(self):
@@ -435,5 +419,5 @@ class StorageIntegrationTests(unittest.TestCase):
                 self.assertTrue(worker.process(body))
                 self.assertTrue(worker.process(body))
                 fetch.assert_called_once()
-            self.assertIn("在线课", self.cli.command("/videos"))
-            self.assertIn("READY", self.cli.command("/progress"))
+            self.assertIn("在线课", self.chat.context().video_list_answer())
+            self.assertEqual(self.chat.context().select().status, "READY")

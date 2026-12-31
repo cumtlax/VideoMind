@@ -210,6 +210,22 @@ def managed(kind, relative):
     )
 
 
+def _remove_file(path):
+    path.unlink(missing_ok=True)
+    if re.fullmatch(r"asr-[a-f0-9]{64}\.json", path.name):
+        key = path.stem[4:]
+        index = ROOT / "asr-index"
+        shard = index / key[:2]
+        bucket = shard / key
+        if safe(index) and safe(shard) and safe(bucket):
+            marker = bucket / f"{path.parent.parent.name}-{path.parent.name}"
+            marker.unlink(missing_ok=True)
+            try:
+                bucket.rmdir()
+            except OSError:
+                pass  # 其他来源仍在复用
+
+
 def inventory(path):
     files = []
     dirs = []
@@ -283,7 +299,7 @@ def report(keys=None, *, clean=False, expired=False, apply=False, days=None, pro
                         details.append(f"{kind}/{key}  {length:,} B")
                         if apply:
                             for item in files:
-                                item.unlink()
+                                _remove_file(item)
                             for directory in dirs:
                                 directory.rmdir()
                             path.rmdir()
@@ -314,7 +330,7 @@ def purge_keys(keys):
                     continue
                 files, dirs = inventory(path)
                 for file in files:
-                    file.unlink(missing_ok=True)
+                    _remove_file(file)
                 for directory in dirs:
                     directory.rmdir()
                 path.rmdir()

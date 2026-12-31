@@ -36,7 +36,10 @@ def enqueue(store, version, question, row, spec, *, steps=()) -> tuple[UUID, str
         spec.get("current"),
     ]
     key = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    mid = uuid4()
+    mid = store.client_turn or uuid4()
+    if store.client_turn:
+        key = "client:" + str(mid)
+        spec = dict(spec, signature=store.signature)
     with store.locked(version) as db:
         existing = db.execute(
             """SELECT turn_id,status FROM messages WHERE conversation_id=%s
@@ -81,7 +84,9 @@ def waiting():
             Request(*r)
             for r in db.execute("""SELECT id,conversation_id,video_id,task_id,content,
             required_coverage,created_at FROM messages WHERE request_key IS NOT NULL
-            AND status IN ('WAITING_FOR_VIDEO','READY_TO_RUN') ORDER BY created_at""")
+            AND status IN ('WAITING_FOR_VIDEO','READY_TO_RUN')
+            AND COALESCE((required_coverage->>'retry_at')::timestamptz, '-infinity') <= now()
+            ORDER BY created_at""")
         ]
 
 
@@ -92,13 +97,49 @@ def claim(request, leader=None):
             """UPDATE messages SET status='RUNNING',artifacts='[]'::jsonb,
                updated_at=GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
                WHERE id=%s AND status IN ('WAITING_FOR_VIDEO','READY_TO_RUN')
+               AND required_coverage=%s
+               AND COALESCE((required_coverage->>'retry_at')::timestamptz, '-infinity') <= now()
                RETURNING updated_at""",
-            (request.id,),
+            (request.id, Jsonb(request.spec)),
         ).fetchone()
     if not row:
         return False
     request.claimed_at = row[0]
     return True
+
+
+def wait_for_full(req, video):
+    """已有部分资料触发续答，但生成需要全片。仅提升原先未限定区间的依赖。"""
+    needs = dict(req.spec.get("needs", {}))
+    if video not in needs or not any(n["mode"] == "any" for n in needs[video]):
+        return False
+    needs[video] = [{"mode": "full", "start": None, "end": None}]
+    with connection() as db:
+        return db.execute(
+            """UPDATE messages SET status='WAITING_FOR_VIDEO',
+                   required_coverage=required_coverage || %s,
+                   updated_at=GREATEST(clock_timestamp(),updated_at+interval '1 microsecond')
+               WHERE id=%s AND conversation_id=%s AND task_id=%s AND status='RUNNING'
+                 AND updated_at=%s RETURNING id""",
+            (Jsonb({"needs": needs, "prior_usage": req.usage}), req.id, req.session,
+             req.task, req.claimed_at),
+        ).fetchone() is not None
+
+
+def reschedule(req, delay):
+    """延后一次续答，保留原轮次、任务范围和已产生的用量。旧领取不能覆盖新状态。"""
+    with connection() as db:
+        return db.execute(
+            """UPDATE messages SET status='READY_TO_RUN',
+                   required_coverage=required_coverage || jsonb_build_object(
+                       'retry_at',clock_timestamp()+make_interval(secs=>%s),
+                       'prior_usage',%s::jsonb),
+                   updated_at=GREATEST(clock_timestamp(),updated_at+interval '1 microsecond')
+               WHERE id=%s AND conversation_id=%s AND task_id=%s AND status='RUNNING'
+                 AND updated_at=%s AND NOT (required_coverage ? 'retry_at')
+               RETURNING id""",
+            (delay, Jsonb(req.usage), req.id, req.session, req.task, req.claimed_at),
+        ).fetchone() is not None
 
 
 def progress(req, steps):
@@ -129,7 +170,7 @@ def finish(req, answer=None, evidence=(), artifacts=(), *, error=None):
             ).fetchall()
             if {str(v): str(t) for v, t in latest} != req.spec["tasks"]:
                 error = "来源已变更，请按新视频重新提问。"
-        # /clear 已删除请求时不允许重新插入回答。回写与完成标记原子提交。
+        # 会话清空或删除请求后不允许重新插入回答。回写与完成标记原子提交。
         row = db.execute(
             """UPDATE messages SET status=%s,reply_error=%s,updated_at=clock_timestamp(),
             artifacts=CASE WHEN %s THEN artifacts ELSE '[]'::jsonb END || %s
@@ -165,38 +206,3 @@ def finish(req, answer=None, evidence=(), artifacts=(), *, error=None):
             )
         store.touch(db)
         return True
-
-
-def notices(session, *, include_waiting=False):
-    with connection() as db:
-        return db.execute(
-            """SELECT q.id,v.title,q.content,q.status,q.reply_error,a.content,q.artifacts->-1->'usage'
-          FROM messages q JOIN videos v ON v.id=q.video_id
-          LEFT JOIN messages a ON a.conversation_id=q.conversation_id AND a.turn_id=q.id AND a.role='ASSISTANT'
-          WHERE q.conversation_id=%s AND q.request_key IS NOT NULL AND q.notified_at IS NULL
-            AND (%s OR q.status IN ('COMPLETED','FAILED')) ORDER BY q.created_at""",
-            (session, include_waiting),
-        ).fetchall()
-
-
-def acknowledge(session, mid):
-    with connection() as db:
-        db.execute(
-            """UPDATE messages SET notified_at=now() WHERE conversation_id=%s AND id=%s
-                     AND status IN ('COMPLETED','FAILED')""",
-            (session, mid),
-        )
-
-
-def for_task(session, task):
-    with connection() as db:
-        return db.execute(
-            """SELECT status,content FROM messages WHERE conversation_id=%s
-            AND (task_id=%s OR EXISTS (
-                SELECT FROM jsonb_each_text(required_coverage->'tasks') AS target
-                WHERE target.value=%s
-            ))
-            AND request_key IS NOT NULL AND status IN
-            ('WAITING_FOR_VIDEO','READY_TO_RUN','RUNNING') ORDER BY created_at""",
-            (session, task, str(task)),
-        ).fetchall()

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from openai import OpenAIError
 from pydantic import ValidationError
-from videomind.config import load_environment
+from videomind.config import load_environment, vlm_model
 from videomind.storage import cache
 from videomind.video.media import extract
 from videomind.video.segments import atomic_write
@@ -91,7 +91,7 @@ def main():
     work = root / "evaluation" / "question-cache"
     work.mkdir(parents=True, exist_ok=True)
     tasks = list(jobs(videos, plan, lambda path, t: cache.local_frame(path, t, extract)))
-    model = os.getenv("VIDEOMIND_EXAM_MODEL") or os.getenv("DASHSCOPE_VLM_MODEL") or "qwen4-max"
+    model = os.getenv("VIDEOMIND_EXAM_MODEL") or vlm_model()
     print(f"{model} · {len(videos)} 个视频 · {len(tasks)} 批 · {work}", flush=True)
     if args.check:
         return

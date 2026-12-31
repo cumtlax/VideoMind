@@ -23,13 +23,14 @@ RUN pip install --no-cache-dir uv==0.12.7
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --no-dev --no-install-project
 COPY agent/src/ ./agent/src/
+COPY database/init.sql ./database/init.sql
 # Rebuild the local wheel when COPY changes even if the package version is unchanged.
 RUN uv sync --no-cache --locked --no-dev --no-editable \
     && useradd --create-home --uid 10001 app \
-    && mkdir -p .videomind outputs && chown app:app .videomind outputs
+    && mkdir -p .videomind && chown app:app .videomind
 COPY backend/ ./backend/
 COPY scripts/ ./scripts/
-COPY main.py worker.py ./
+COPY worker.py ./
 COPY deploy/entry.py ./entry.py
 USER app
 ENTRYPOINT ["python", "entry.py"]

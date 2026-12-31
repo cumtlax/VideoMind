@@ -10,7 +10,9 @@ export function submission(text: string, file?: File) {
     ),
   )
   if (videos.length + Number(!!file) > 1) throw new Error('请每次发送一个视频，发送后可继续添加。')
-  const link = videos[0] || (links.length === 1 && text === links[0] ? text : undefined)
+  const link = videos[0]
+  if (!link && (links.length === 1 && text === links[0] || links.some(url => /\.(mp4|mkv|mov|webm|avi|m4v|mts|ts)(?:[?#]|$)/i.test(url))))
+    throw new Error('网页仅支持 B 站、YouTube 和抖音单视频链接，其他来源请上传本地文件。')
   if (!link && !file) return { source: undefined, question: text }
   const rest = link ? text.replace(link, '').trim() : text.trim()
   if (!rest || /^[\s，。！？,.!?：:]+$/.test(rest)) return { source: file || link, question: '' }

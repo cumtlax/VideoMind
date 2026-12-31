@@ -1,4 +1,4 @@
-"""Container-only entry point. The host CLI and its .env stay independent."""
+"""Container-only entry point. The host environment and its .env stay independent."""
 
 import os
 import signal

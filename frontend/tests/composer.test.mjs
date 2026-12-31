@@ -17,7 +17,7 @@ test('英文句末标点和抖音链接', () => {
   }
 })
 test('只发链接或文件时不生成默认问题', () => {
-  for (const url of [link, 'https://youtu.be/oBt53YbR9Kk', 'https://example.com/video.mp4']) {
+  for (const url of [link, 'https://youtu.be/oBt53YbR9Kk']) {
     assert.deepEqual(submission(url), { source: url, question: '' })
   }
   assert.deepEqual(submission(link + '。'), { source: link, question: '' })
@@ -36,4 +36,10 @@ test('普通提问和非视频参考资料保持原文', () => {
 test('多个视频提示分开发送', () => {
   assert.throws(() => submission(link, file), /一个视频/)
   assert.throws(() => submission(link + ' ' + link), /一个视频/)
+})
+
+test('短链和不支持的直链不能吞掉用户问题', () => {
+  assert.equal(submission('https://b23.tv/Ab123 讲了什么').source, 'https://b23.tv/Ab123')
+  assert.throws(() => submission('https://example.org/movie.mp4 讲了什么'), /本地文件/)
+  assert.throws(() => submission('https://example.org/movie.mp4', file), /本地文件/)
 })

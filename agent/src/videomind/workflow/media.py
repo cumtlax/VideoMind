@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from videomind.config import asr_model
 from videomind.video.captions import track_rank
 from videomind.video.media import read_srt
 from videomind.video.online import OnlineVideo
@@ -93,11 +94,11 @@ class MediaProcessor:
         source: str | Path,
         *,
         explicit: str | Path | None = None,
-        model_name: str = "fun-asr-realtime",
+        model_name: str | None = None,
         refresh: bool = False,
     ):
         if isinstance(source, OnlineVideo):
-            return source.subtitles(explicit, "auto", model_name, incremental=True)[0]
+            return source.subtitles(explicit, "auto", model_name or asr_model(), incremental=True)[0]
         path = Path(source).expanduser().resolve()
         if explicit:
             return read_srt(Path(explicit).expanduser().resolve())

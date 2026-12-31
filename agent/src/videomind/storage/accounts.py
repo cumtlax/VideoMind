@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 from psycopg.rows import dict_row
 
 from videomind.storage.cleanup import delete_conversation
-from videomind.storage.database import connection
+from videomind.storage.database import PARSE_MS_SQL, connection
 from videomind.storage.repositories import TaskRepository
 
 
@@ -126,7 +126,7 @@ class Workspace:
                 """SELECT v.id AS video_id,v.source_type,v.title,
                           v.duration_ms,t.id AS task_id,t.status,t.current_stage,t.total_parts,
                           t.completed_parts,t.error_message,t.created_at,t.updated_at,
-                          CASE WHEN t.started_at IS NULL THEN NULL WHEN t.finished_at IS NOT NULL THEN round(extract(epoch FROM (t.finished_at-t.started_at))*1000)::bigint WHEN t.status='PAUSED' THEN round(extract(epoch FROM (t.updated_at-t.started_at))*1000)::bigint ELSE NULL END AS parse_ms
+                          """ + PARSE_MS_SQL + """
                    FROM videos v JOIN video_tasks t ON t.video_id=v.id
                    JOIN conversations c ON c.id=t.conversation_id
                    WHERE v.id=%s AND c.user_id=%s AND v.owner_id=%s
@@ -142,7 +142,7 @@ class Workspace:
                        SELECT DISTINCT ON (v.id) v.id AS video_id,v.title,v.source_type,
                               v.duration_ms,t.id AS task_id,t.status,t.current_stage,
                               t.total_parts,t.completed_parts,t.error_message,t.created_at,t.updated_at,
-                              CASE WHEN t.started_at IS NULL THEN NULL WHEN t.finished_at IS NOT NULL THEN round(extract(epoch FROM (t.finished_at-t.started_at))*1000)::bigint WHEN t.status='PAUSED' THEN round(extract(epoch FROM (t.updated_at-t.started_at))*1000)::bigint ELSE NULL END AS parse_ms
+                              """ + PARSE_MS_SQL + """
                        FROM videos v JOIN video_tasks t ON t.video_id=v.id
                        JOIN conversations c ON c.id=t.conversation_id
                        WHERE v.owner_id=%s AND c.user_id=%s

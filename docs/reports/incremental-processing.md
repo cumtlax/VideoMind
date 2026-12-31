@@ -28,14 +28,4 @@
 
 另通过本机 HTTP 服务提供 205 秒音频直链，yt-dlp 的元数据未包含时长。ffprobe 获取时长后，真实下载工具、FFmpeg 和 Whisper 对 90 至 180 秒进行处理，识别出 34 条字幕。此测试验证区间和输出，不代表视频平台一定支持分段，也没有证明网络只传输了这些字节。
 
-## 本机复现
-
-将以下路径换成没有配套字幕的教学视频。第一条进入交互模式，出现提示时可输入 /progress 和问题。第二条展示指定范围内的离线检索。第三条只运行增量回归测试。
-
-~~~powershell
-.\.venv\Scripts\python.exe main.py E:/VIDEOMIND_DATA/evaluation/bench5787/lecture.webm --asr-lang en --trace
-.\.venv\Scripts\python.exe main.py E:/VIDEOMIND_DATA/evaluation/bench5787/lecture.webm --asr-lang en --range 15:00 16:30 --search "database" --trace
-.\.venv\Scripts\python.exe -X utf8 -m unittest discover -s agent/tests -t agent -p test_incremental.py -v
-~~~
-
-上述 WebM 为本地评测数据，未提交到仓库。已存在外部字幕、内嵌字幕或旧的整片转写缓存时会优先复用。
+当前测试方式见[使用与维护](../usage.md#自动评测)。

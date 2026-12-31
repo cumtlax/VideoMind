@@ -3,6 +3,7 @@
 import logging
 from dataclasses import asdict
 from threading import Event, Thread
+from time import perf_counter
 from uuid import UUID
 
 import psycopg
@@ -15,9 +16,10 @@ from videomind.context.budget import Policy
 from videomind.context.builder import History
 from videomind.context.session import ToolContext
 from videomind.core.agent import VideoAgent
-from videomind.core.observability import span, trace
-from videomind.core.runtime import MeteredModel, Usage
-from videomind.core.telemetry import observe_progress
+from videomind.runtime.model import MeteredModel, Usage
+from videomind.runtime.observability import span, trace
+from videomind.runtime.resources import CapacityTimeout
+from videomind.runtime.telemetry import observe_progress
 from videomind.service import generate_answer
 from videomind.storage import cache, pending
 from videomind.storage.cleanup import drain_cleanup
@@ -53,11 +55,16 @@ def answer(req, factory=model_from_env):
     spec = req.spec
     policy = Policy.load()
     model = MeteredModel(factory, Usage(setting("MAX_CALLS", 96, 1)), policy.budget(), lazy=True)
+    prior = spec.get("prior_usage", {})
+    for name in ("calls", "measured", "inputs", "outputs"):
+        setattr(model.usage, name, prior.get(name, 0))
+    started = perf_counter()
     memory = History(MemoryStore(req.session), policy, model)
     memory.before = req.created
     current = UUID(spec["current"]) if spec.get("current") else req.video
     ctx = ToolContext(req.session, current, vision=spec["vision"], pinned=spec["tasks"])
     ctx.limits = requirements(spec)
+    ctx.plan_on_resume = bool(spec.get("plan_on_resume")) and len(ctx.pinned) == 1
     ctx.touched.update(UUID(video) for video in spec["tasks"])
     ctx.resume_hint = f"\n后台续答。按视频 UUID 分别核实以下原请求范围，时间单位毫秒：{ctx.limits}"
     agent = VideoAgent(model, ctx)
@@ -68,10 +75,14 @@ def answer(req, factory=model_from_env):
                 pending.progress(req, ctx.steps)
 
         with observe_progress(publish):
-            return generate_answer(agent, req.question, memory)
+            result = generate_answer(agent, req.question, memory)
     finally:
-        if spec.get("trace"):
-            req.usage.update(asdict(model.usage))
+        model.usage.duration_ms = prior.get("duration_ms", 0) + round((perf_counter() - started) * 1000)
+        req.usage.update(asdict(model.usage))
+    for artifact in result[2]:
+        if "usage" in artifact:
+            artifact["usage"] = dict(req.usage)
+    return result
 
 
 def scan(responder=answer, *, leader=None, stop=None):
@@ -103,6 +114,17 @@ def _respond(req, responder, leader):
         _finish_claim(req,responder,error,meta)
 
 
+def _retry_delay(exc):
+    # 不重放结果未知的模型超时、权限/余额错误或未通过核验的回答。
+    if isinstance(exc, (CapacityTimeout, PoolTimeout)):
+        return 3
+    if isinstance(exc, APIError) and getattr(exc, "status_code", None) in (429, 503):
+        delay = exc.response.headers.get("retry-after", "5")
+        if delay.isdecimal() and len(delay) <= 3 and int(delay) <= 60:
+            return max(3, int(delay))
+    return None
+
+
 def _finish_claim(req,responder,error,meta):
     if error:
         meta.update(status="error",error="SourceChanged")
@@ -121,9 +143,20 @@ def _finish_claim(req,responder,error,meta):
         KeyError,
         PoolTimeout,
     ) as exc:
+        if isinstance(exc, AwaitVideo):
+            video = str(exc.row.id)
+            if (req.spec["tasks"].get(video) == str(exc.row.task_id)
+                    and pending.wait_for_full(req, video)):
+                meta.update(outcome="WAITING_FOR_VIDEO")
+                return
+        delay = _retry_delay(exc)
+        if delay and "retry_at" not in req.spec:
+            scheduled = pending.reschedule(req, delay)
+            meta.update(outcome="RETRY" if scheduled else "STALE", error=type(exc).__name__)
+            return
         meta.update(status="error",error=type(exc).__name__)
         LOG.warning("续答 %s 未完成（%s）", req.id, type(exc).__name__)
-        pending.finish(req, error=f"未能生成已核实的回答（{type(exc).__name__}），可重新提问。")
+        pending.finish(req, error="本次自动回答未完成，可重新提问，无需重新上传视频。")
     else:
         written = pending.finish(req, *result)
         meta["outcome"] = "COMPLETED" if written else "STALE"

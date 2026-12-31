@@ -104,6 +104,28 @@ class History:
         self.previous_question = ""
         self.auto_attempted = False
         self.before = None
+        self.last_comparison = None
+
+    def comparison_hint(self, current, videos):
+        """历史比较仅提供目标和检索线索，旧视频版本不能继承。"""
+        self.last_comparison = None
+        if not current or len(videos) < 2 or not self.policy.enabled():
+            return None
+        row = self.store.recent_comparison(current, self.before)
+        if not row:
+            return None
+        turn_id, question, scope, evidence, sections = row
+        targets = [n for n, v in enumerate(videos, 1) if v.id in scope]
+        expected = {(str(v.id), str(v.task_id)) for v in videos if v.id in scope}
+        actual = {(ref.get("video_id"), ref.get("task_id")) for ref in evidence}
+        if len(targets) != len(scope) or expected != actual:
+            return None
+        # 旧的多题记录未必是比较，必须有明确的逐片证据编号。
+        if not sections and not all(any(r.get("item") == n and r.get("video_id") == str(videos[n-1].id)
+                                        for r in evidence) for n in targets):
+            return None
+        self.last_comparison = (turn_id, sections or {})
+        return {"targets": targets, "question": question[:400]}
 
     def preview(self, scope):
         """规划仅需近期问答。独立问题不触发长记忆向量化或压缩。"""
@@ -133,7 +155,7 @@ class History:
         if summary and summary[1] != [t.id for t in early[: len(summary[1])]]:
             summary = None
         consumed = len(summary[1]) if summary else 0
-        note = "没有新的早期问答需要压缩。"
+        memory_status = "没有新的早期问答需要压缩。"
         available = self.model.context.available
         pending = []
         if policy.mode == "auto" and not manual and len(early) > consumed:
@@ -150,11 +172,11 @@ class History:
             )
         ):
             self.auto_attempted = True
-            summary, self.version, note = compact(
+            summary, self.version, memory_status = compact(
                 self.store, scope, early, summary, self.model, self.version
             )
         if manual:
-            return [], note
+            return [], memory_status
         chars = policy.chars
         budget = min(policy.tokens, max(0, available - base))
         result = []
@@ -200,5 +222,5 @@ class History:
         self.visible_turns = tuple(t for t in turns if str(t.id) in self.visible)
         if self.model.context.trace:
             cost = sum(message_cost(m) for m in result)
-            note = f"{note} 历史估算 {cost} tokens，摘要覆盖 {len(covered)} 轮，回查 {count} 轮。"
-        return result, note
+            memory_status = f"{memory_status} 历史估算 {cost} tokens，摘要覆盖 {len(covered)} 轮，回查 {count} 轮。"
+        return result, memory_status

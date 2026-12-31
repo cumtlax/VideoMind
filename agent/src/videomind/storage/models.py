@@ -20,6 +20,7 @@ class SessionVideo:
     source_type: str
     current: bool
     parse_ms: int | None = None
+    bili_page: int | None = None
 
 
 @dataclass(frozen=True)
