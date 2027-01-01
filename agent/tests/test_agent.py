@@ -362,6 +362,8 @@ class StorageIntegrationTests(unittest.TestCase):
         self.assertEqual(self.chat.context().select("1").id, a.id)
 
     def test_frame_round_trip_text_only_and_reuse(self):
+        from videomind.video.vision import OCR_INTERACTIVE
+
         self.enterContext(
             patch.dict(os.environ, DASHSCOPE_VISION_ENABLED="true", DASHSCOPE_API_KEY="fake")
         )
@@ -371,7 +373,7 @@ class StorageIntegrationTests(unittest.TestCase):
         def response(**kwargs):
             # 两路调用的先后顺序不固定，按请求用途返回数据。
             prompt = kwargs["messages"][0]["content"][0]["text"]
-            text = "Enter" if "识别图片中可见" in prompt else "键盘"
+            text = "Enter" if prompt == OCR_INTERACTIVE else "键盘"
             return Mock(choices=[Mock(message=Mock(content=text))])
 
         api.side_effect = response

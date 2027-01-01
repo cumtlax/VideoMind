@@ -16,6 +16,61 @@ def segment(kind, start, text):
 
 
 class RetrievalTests(unittest.TestCase):
+    def test_short_object_and_units_rescue_distant_irregular_ocr(self):
+        raw = ("<table><tr><th>准备</th><th>调味</th></tr>"
+               "<tr><td>生姜</td><td>食用盐(约1克)</td></tr>"
+               "<tr><td>食用盐(30克)</td></tr></table>")
+        rows = [segment("ASR", 0, "加入适量的食用盐"), segment("OCR", 270840, raw)]
+        result = search(rows, "视频明确说了放多少克盐吗？请区分原话和估计。", hybrid=False, expand=False)
+        self.assertEqual({r[1] for r in result.hits}, {"ASR", "OCR"})
+        text = next(r[4] for r in result.hits if r[1] == "OCR")
+        self.assertIn("食用盐(约1克)", text)
+        self.assertIn("食用盐(30克)", text)
+        self.assertNotIn("<td>", text)
+        self.assertFalse(list(tables(text)))
+
+    def test_rerank_cannot_drop_both_screen_channels(self):
+        rows = [segment("ASR", i*1000, f"显卡功耗实测第{i}次") for i in range(10)]
+        rows.extend([segment("OCR", 100000, "显卡功耗 30W"),
+                     segment("FRAME_DESCRIPTION", 100000, "显卡功耗测试曲线"),
+                     segment("OCR", 200000, "别的话题")])
+        with patch("videomind.rag.hybrid._semantic", return_value=[]), patch(
+            "videomind.rag.hybrid.rank_documents",
+            side_effect=lambda q, docs: [i for i, text in enumerate(docs) if "实测" in text][:5],
+        ):
+            result = search(rows, "显卡功耗", expand=False)
+        self.assertIn(rows[-3], result.hits)
+        self.assertIn(rows[-2], result.hits)
+        self.assertNotIn(rows[-1], result.hits)
+        self.assertLessEqual(len(result.hits), 8)
+
+    def test_range_ocr_tail_is_not_truncated_to_first_page(self):
+        from types import SimpleNamespace
+
+        from videomind.context.session import ToolContext
+
+        row = SimpleNamespace(id=uuid4(), task_id=uuid4(), status="READY")
+        ctx = ToolContext(uuid4(), question="能辨认出数据源范围吗？", subtask=True, pinned={})
+        data = segment("OCR", 148000, "单元格 " * 800 + "数据源范围 $A$1:$I$543")
+        with patch.object(ctx, "lookup", return_value=([data], None)):
+            text = ctx._read(row, "", 146000, 152000, "OCR")
+        self.assertIn("$A$1:$I$543", text)
+        self.assertLessEqual(len(ctx.seen["S0001"].text), 1200)
+        self.assertEqual(ctx.refs["S0001"]["start_ms"], 148000)
+
+    def test_sparse_asr_does_not_displace_late_visual_actions(self):
+        from videomind.workflow.analyzer import visual_timeline
+
+        rows = [segment("FRAME_DESCRIPTION", t, f"动作 {t}") for t in [*range(0,20000,500),50000,89000]]
+        rows += [segment("ASR", 34000, "The."), segment("OCR", 89000, "END")]
+        selected = visual_timeline(rows, 90000, 6)
+        self.assertTrue(selected)
+        self.assertIn(rows[-3], selected)
+        self.assertIn(rows[-1], selected)
+        self.assertIn(rows[-2], selected)
+        self.assertEqual(len([r for r in selected if r[1] == "FRAME_DESCRIPTION"]),6)
+        self.assertIsNone(visual_timeline(rows+[segment("SUBTITLE",30000,"重要口述")],90000,6))
+
     def test_screen_between_speech_fragments_is_not_a_word(self):
         rows = [segment("ASR", 0, "注意功"), segment("OCR", 500, "图表"),
                 segment("ASR", 1000, "耗情况")]

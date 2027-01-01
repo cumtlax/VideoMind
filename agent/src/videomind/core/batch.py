@@ -1,5 +1,7 @@
 """按计划执行子题。仅并行明确独立的读取，依序合并焦点、预算和续答需求。"""
 
+import re
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from copy import copy
@@ -7,7 +9,7 @@ from copy import copy
 from openai import OpenAIError
 
 from videomind.context.session import ToolContext
-from videomind.core.assembly import combine_items, combine_videos
+from videomind.core.assembly import ClipResult, combine_items, combine_videos
 from videomind.core.executor import EVIDENCE_TOOLS, READ_TOOLS
 from videomind.core.planner import initial_read, prepare_items
 from videomind.core.tools import FrameMemo
@@ -34,13 +36,19 @@ class BatchRunner:
         self.history = () if comparison else history
         self.memory = None if comparison else memory
         self.comparison = comparison
+        self.numbers = tuple(comparison or ())
         self.videos = self.parent.videos()
         self.plan = prepare_items(self.model, self.parent, prefix, items, comparison)
-        self.shared = turn_cache(self.parent.lookup)
-        self.frames = FrameMemo()
+        self.shared = turn_cache(self._lookup)
+        self.compact = bool(comparison and not self.parent.compare_sources and not english(self.parent.question)
+                            and not re.search(r"画面|截图|图中|屏幕上|可见|表格里|逐帧|字幕原文|\d+:\d+",self.parent.question))
+        self.frames = FrameMemo(spatial=agent.limits.spatial)
         self.focus = self.parent.current_video_id
         self.wait = None
         self.results = []
+
+    def _lookup(self, conversation, task, start, end, kind, query, whole=False):
+        return self.parent.lookup(conversation, task, start, end, kind, query, whole=whole)
 
     def _target(self, i):
         return self.plan[i].target(self.parent, self.videos)
@@ -57,6 +65,7 @@ class BatchRunner:
         hint = spec.instructions(parent, row, self.comparison, allowance)
         if spec.options.get("shared_query"):
             hint += "同一事件合并取证。逐项回答数量、原因或后续等实际问题，不重复同一结论。每个事实单独引用。"
+        compact = self.compact and not supplement
         if self.comparison and parent.compare_sources:
             hint += "按本片时间顺序提取开场、主体、结尾各阶段要点，最多六条。只写有依据的部分，避免附加解释。"
         if row:
@@ -77,15 +86,22 @@ class BatchRunner:
             task_ids=parent.task_ids.copy(),
             resume_hint=hint,
             cached_search=self.shared,
-            compare_sources=bool(self.comparison) and self.parent.compare_sources and not supplement,
+            review_cache=parent.review_cache,
+            compare_sources=bool(compact or (self.comparison and parent.compare_sources and not supplement)),
+            comparison_request=parent.question if compact else "",
+            parent_request=parent.request,
             rewrite=parent.rewrite,
             frame_memo=self.frames,
         )
         child.videos = parent.videos
+        child.dimensions = parent.dimensions
         model = self.model
         local = self.memory
         if row and isinstance(model, MeteredModel):
             model = MeteredModel(model.model, model.usage, model.context)
+            # 每个子题共享同一计数器，在锁内保护最终归纳与独立复核的调用名额。
+            if self.comparison:
+                model.reserve = 2
             # 规划器明确标记为自包含的题目不反复注入整轮历史。追问和串行分支仍走原有记忆。
             if options.get("standalone") is True:
                 local = None
@@ -149,7 +165,11 @@ class BatchRunner:
             self.focus = next(iter(child.touched))
         elif child.current_video_id:
             self.focus = child.current_video_id
-        self.results.append((agent, answer))
+        if self.comparison:
+            n = self.numbers[len(self.results)]
+            self.results.append(ClipResult.collect(self.videos[n-1],agent,answer))
+        else:
+            self.results.append((agent,answer))
 
     def _supplement(self, i, current, question):
         result = self._run(i, current, question)
@@ -175,12 +195,12 @@ class BatchRunner:
                     continue
                 if isinstance(self.model, MeteredModel):
                     _ = self.model.model
-                futures = []
+                futures = deque()
                 while i < len(self.items) and self._target(i):
                     futures.append(pool.submit(copy_context().run, self._run, i, self.focus))
                     i += 1
-                for job in futures:
-                    self._merge(job.result())
+                while futures:
+                    self._merge(futures.popleft().result())
         if self.wait:
             raise self.wait
 

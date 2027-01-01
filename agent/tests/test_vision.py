@@ -27,6 +27,62 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(self.client.ocr(b"image", key=self.key), "旧识别结果")
         self.api.assert_called_once()
 
+    def test_interactive_ocr_limits_output_and_does_not_repeat_truncation(self):
+        from videomind.video.vision import TruncatedOutput
+
+        client = AliyunVisionClient(interactive=True)
+        client.client = self.client._client()
+        self.api.return_value = Mock(choices=[Mock(finish_reason="length", message=Mock(content="半截"))])
+        with (
+            patch.dict("os.environ", VIDEOMIND_OCR_CHAT_TOKENS="900", VIDEOMIND_OCR_CHAT_SECONDS="7"),
+            self.assertRaises(TruncatedOutput),
+        ):
+            client.ocr(b"ocr", key=self.key)
+        self.api.assert_called_once()
+        self.assertEqual(self.api.call_args.kwargs["max_tokens"], 900)
+        self.assertEqual(self.api.call_args.kwargs["timeout"], 7)
+        self.assertFalse(list(cache.ROOT.glob("**/vision-*.json")))
+
+    def test_full_ocr_reused_by_chat_but_short_result_not_used_for_full(self):
+        client = AliyunVisionClient(interactive=True)
+        with patch.object(client, "_call", return_value="短") as compact, \
+                patch.object(self.client, "_call", return_value="全") as full:
+            self.assertEqual(self.client.ocr(b"existing", key=self.key), "全")
+            self.assertEqual(client.ocr(b"existing", key=self.key), "全")
+            compact.assert_not_called()
+            self.assertEqual(client.ocr(b"new", key=self.key), "短")
+            self.assertEqual(self.client.ocr(b"new", key=self.key), "全")
+            self.assertEqual(full.call_count, 2)
+
+    def test_chat_ocr_uses_one_deadline_for_all_frames(self):
+        from concurrent.futures import Future
+
+        from videomind.video.vision import analyze_frames
+
+        pending = [Future(), Future()]
+        complete = Future()
+        complete.set_result("可见动作")
+        with (
+            patch("videomind.video.vision.OnlineVideo") as online,
+            patch("videomind.video.vision._workers") as workers,
+            patch("videomind.video.vision.monotonic", side_effect=[0, 15, 16]),
+            patch.dict("os.environ", VIDEOMIND_OCR_CHAT_SECONDS="12"),
+        ):
+            online.return_value.stem = self.key
+            online.return_value.frames.return_value = {1: b"a", 2: b"b"}
+            workers.return_value.submit.side_effect = [complete, pending[0], complete, pending[1]]
+            rows = list(analyze_frames(Mock(source_type="ONLINE", id="test"), [1, 2], interactive=True))
+        self.assertEqual([r[2:] for r in rows], [("可见动作", None)] * 2)
+        self.assertTrue(all(f.cancelled() for f in pending))
+
+    def test_spatial_cache_isolated_from_generic_description(self):
+        self.api.side_effect = [Mock(choices=[Mock(message=Mock(content=t))]) for t in ("画面描述","相对位置")]
+        self.assertEqual(self.client.describe(b"x",key=self.key),"画面描述")
+        for _ in range(2):
+            self.assertEqual(self.client.describe_spatial(b"x",key=self.key),"相对位置")
+        self.assertEqual(self.api.call_count,2)
+        self.assertIn("参照物",self.api.call_args.kwargs["messages"][0]["content"][0]["text"])
+
     def test_toolbar_table_keeps_labels_and_marks_region(self):
         from videomind.video.vision import _toolbar_text
 

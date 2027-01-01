@@ -5,12 +5,12 @@ from dataclasses import asdict, dataclass, field
 from time import perf_counter
 from uuid import UUID
 
-from videomind.config import model_from_env, setting
+from videomind.config import model_from_env
 from videomind.context.budget import Policy
 from videomind.context.builder import History
 from videomind.context.session import ToolContext, public_progress
 from videomind.core.agent import VideoAgent
-from videomind.core.reconcile import reconcile
+from videomind.core.reconcile import check_premise, reconcile
 from videomind.core.tools import build_tools
 from videomind.runtime.model import MeteredModel, Usage
 from videomind.runtime.observability import span, span_id, trace_id
@@ -44,7 +44,12 @@ def generate_answer(agent: VideoAgent, question: str, history: History):
     with record_steps(ctx.steps):
         text = agent.ask(question, memory=history)
         if isinstance(agent, VideoAgent) and isinstance(history, History):
-            text = reconcile(agent, history, text)
+            checked = check_premise(agent, history, text)
+            if checked != text:
+                agent.correction = None
+                text = checked
+            else:
+                text = reconcile(agent, history, text)
     if ctx.pinned is not None:
         if not agent.evidence:
             raise ValueError("未获取可核验的证据")
@@ -126,7 +131,7 @@ class ChatService:
         self.budget.trace = self.trace
         return MeteredModel(
             self._ensure_model,
-            Usage(setting("MAX_CALLS", 96, 1)),
+            Usage.for_turn(),
             self.budget,
             lazy=True,
         )
@@ -149,6 +154,7 @@ class ChatService:
         history = History(self.store, self.policy, model)
         ctx = self.context()
         agent = VideoAgent(model, ctx, trace=self.trace)
+        started = perf_counter()
         try:
             if self.submitted_task:
                 row = ctx.select()
@@ -165,6 +171,7 @@ class ChatService:
                 if row.status not in ("READY", "FAILED", "CANCELLED"):
                     ctx.need(row, "full")
         except AwaitVideo as wait:
+            model.usage.duration_ms = round((perf_counter() - started) * 1000)
             return self._defer(question, history.version, ctx, wait, model.usage)
         finally:
             self.current_video_id = ctx.current_video_id
@@ -209,6 +216,7 @@ class ChatService:
             current=current if current in tasks else str(wait.row.id),
             needs=ctx.needs,
             plan_on_resume=ctx.plan_on_resume,
+            prior_usage=asdict(usage),
         )
         turn_id, status, created = pending.enqueue(
             self.store, version, question, wait.row, spec, steps=ctx.steps

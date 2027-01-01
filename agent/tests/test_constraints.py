@@ -15,6 +15,11 @@ class ConstraintTests(unittest.TestCase):
         self.assertEqual(OutputLimits.read("15字以内").chars, 15)
         self.assertEqual(OutputLimits.read("限制15字节").chars, 0)
         self.assertFalse(OutputLimits.read("整理成表格").error("|甲|乙|\n|---|---|\n|1|2|"))
+        limits = OutputLimits.read("整理成三行表格告诉我")
+        self.assertTrue(limits.table and limits.table_rows == 3)
+        self.assertFalse(limits.error("|甲|乙|\n|---|---|\n|1|2|\n|3|4|\n|5|6|"))
+        self.assertTrue(limits.error("|甲|乙|\n|---|---|\n|1|2|"))
+        self.assertTrue(limits.error("甲是乙"))
 
     def test_exact_list_size(self):
         limits = OutputLimits.read("列出三条建议")
@@ -27,6 +32,7 @@ class ConstraintTests(unittest.TestCase):
         limits = OutputLimits.read("哪个时间段？泡多久？")
         self.assertTrue(limits.playback and limits.duration)
         self.assertTrue(OutputLimits.read("点击菜单上的哪个按钮").toolbar)
+        self.assertTrue(OutputLimits.read("原神测试的温度是多少？红米和 iQOO 呢？").multiple)
         self.assertFalse(OutputLimits.read("右键点击菜单").toolbar)
 
     def test_summary_count_uses_distinct_real_anchors(self):

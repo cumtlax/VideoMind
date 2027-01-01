@@ -89,6 +89,44 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(visual_samples([Cue("b", 8, 19, "乙"), Cue("a", 0, 10, "甲")], 0, 30000), [])
         self.assertEqual(visual_samples([Cue("b", 15, 75, "乙")], 0, 90000), [7.5, 82.5])
 
+    def test_small_local_action_survives_static_background(self):
+        from videomind.workflow.analyzer import _select
+
+        blank = bytes([80]) * (32*18*3)
+        moving = bytearray(blank)
+        for y in range(6,10):
+            for x in range(12,16):
+                pos = (y*32+x)*3
+                moving[pos:pos+3] = bytes([180])*3
+        frames = [blank]*10 + [bytes(moving)]*6 + [blank]*10
+        times = _select(frames, 90, [(90000,116000)], 3)
+        self.assertTrue(any(t < 100 for t in times))
+        self.assertTrue(any(100 <= t < 106 for t in times))
+        self.assertLessEqual(len(times),3)
+        self.assertEqual(len(_select([blank]*26,90,[(90000,116000)],3)),1)
+
+    def test_separate_silent_windows_have_independent_coverage(self):
+        from videomind.workflow.analyzer import _select
+
+        frames = [bytes([90])*32]*60
+        times = _select(frames, 0, [(0,15000),(45000,60000)], 2)
+        self.assertEqual(times,[7,52])
+
+    def test_flash_does_not_count_as_local_action(self):
+        from videomind.workflow.analyzer import _select
+
+        a, b = bytes([50])*32, bytes([210])*32
+        result = _select([a]*9+[b]+[a]*9,0,[(0,19000)],4)
+        self.assertNotIn(9,result)
+        self.assertEqual(len(result),1)
+
+    def test_dense_changes_do_not_starve_late_windows(self):
+        from videomind.workflow.analyzer import _select
+
+        frames = [bytes([v])*32 for v in (20,220,120,200,80,100,140,160) for _ in range(8)]
+        result = _select(frames,0,[(0,64000)],4)
+        self.assertEqual({t//16 for t in result}, {0,1,2,3})
+
     def test_adaptive_scenes_and_limit(self):
         from videomind.workflow.analyzer import visual_samples
 
@@ -278,6 +316,56 @@ class WorkflowTests(unittest.TestCase):
                         any(t.get("status") == "READY" for t in tasks.updates)
                     )
                 self.assertEqual(calls, [(0, False), (1, False), (0, True)])
+
+    def test_audio_gap_is_visible_and_never_claims_missing_words(self):
+        from videomind.video.segments import Segments
+        from videomind.workflow.analyzer import SegmentDraft
+
+        with TemporaryDirectory() as tmp:
+            media = FakeMedia()
+            stream = Segments(Path("test.mp4"), Path(tmp), 180, "mock", track="auto")
+            stream.missing_audio[0] = [[60000,65000]]
+            stream.cached = lambda n: (Cue("S1",n*90,n*90+2,"其他语音"),)
+            media.subtitles = lambda *a,**kw: stream
+            for visual in (False, True):
+                tasks = FakeTasks()
+                segments = FakeSegments()
+                flow = VideoWorkflow(media=media,tasks=tasks,parts=FakeParts(),segments=segments,indexer=FakeIndexer())
+                with (
+                    patch.dict("os.environ", DASHSCOPE_VISION_ENABLED=str(visual)),
+                    patch("videomind.workflow.pipeline.visual_samples", return_value=[10,25,40,85]),
+                    patch("videomind.workflow.pipeline.visual_segments", side_effect=lambda video,times: [
+                        SegmentDraft("FRAME_DESCRIPTION", int(t*1000), int(t*1000)+1, "可见木块")
+                        for t in times]) as frames,
+                ):
+                    result = flow.run("test.mp4",video_id=uuid4(),task_id=uuid4())
+                self.assertEqual((result.status,result.completed_parts),("READY",2))
+                warning = tasks.updates[-1]["error_message"]
+                self.assertIn("00:01:00.000–00:01:05.000",warning)
+                self.assertIn("HTTP 400",warning)
+                self.assertEqual(len([r for r in segments.created if r[0]=="ASR"]),2)
+                if visual:
+                    self.assertIn(62.5,frames.call_args_list[0].args[1])
+                    self.assertIn("画面补充",warning)
+                else:
+                    frames.assert_not_called()
+                    self.assertIn("未取得对应画面",warning)
+
+    def test_total_audio_rejection_without_evidence_is_not_ready(self):
+        from videomind.video.segments import Segments
+        from videomind.video.transcription import BlockError
+
+        with TemporaryDirectory() as tmp:
+            media = FakeMedia()
+            stream = Segments(Path("test.mp4"), Path(tmp), 180, "mock", track="auto")
+            stream.missing_audio = {0:[[0,90000]],1:[[90000,180000]]}
+            stream.cached = lambda n: ()
+            media.subtitles = lambda *a,**kw: stream
+            tasks = FakeTasks()
+            flow = VideoWorkflow(media=media,tasks=tasks,parts=FakeParts(),segments=FakeSegments(),indexer=FakeIndexer())
+            with self.assertRaisesRegex(BlockError,"全部分段"):
+                flow.run("test.mp4",video_id=uuid4(),task_id=uuid4())
+            self.assertNotIn("READY",[t.get("status") for t in tasks.updates])
 
     def test_parallel_local_transcription_commits_in_order(self):
         import os

@@ -279,6 +279,28 @@ class CloudTests(unittest.TestCase):
         self.assertNotIn("secret", message)
         self.post.assert_called_once()
 
+    def test_rejected_audio_becomes_missing_segment_on_compensation(self):
+        from videomind.video.transcription import AudioRejected, BlockError
+
+        with TemporaryDirectory() as tmp, patch(
+            "videomind.video.segments.request_block",
+            side_effect=AudioRejected("HTTP 400 request_id=sample"),
+        ):
+            source = Path(tmp) / "input.wav"
+            with wave.open(str(source), "wb") as wav:
+                wav.setparams((1, 2, 16000, 0, "NONE", ""))
+                wav.writeframes(self.pcm * 30)
+            segments = Segments(source, Path(tmp), 30, asr_model())
+            with self.assertRaises(BlockError):
+                segments.transcribe(0)
+            self.assertIsNone(segments.cached(0))
+            rows = segments.transcribe(0, compensate=True)
+            self.assertEqual(rows, ())
+            self.assertEqual(segments.cached(0), ())
+            restored = Segments(source, Path(tmp), 30, asr_model())
+            self.assertEqual(restored.cached(0), ())
+            self.assertEqual(restored.missing_audio[0], [[i, i+5000] for i in range(0,30000,5000)])
+
     def test_checkpoint_resume_recovers_only_rejected_interval(self):
         from videomind.video.transcription import AudioRejected, BlockError
 

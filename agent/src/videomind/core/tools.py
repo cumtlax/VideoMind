@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
+from dataclasses import replace
 from threading import Lock
 from typing import Literal
 
@@ -16,9 +17,10 @@ from videomind.context.session import (
     duration_extremes,
     public_progress,
 )
-from videomind.core.constraints import OutputLimits
+from videomind.core.constraints import limits_for
 from videomind.generation.overview import (
     SummaryValidationError,
+    recover_events,
     recover_summary,
     reviewed_summary,
     summary_history,
@@ -31,14 +33,15 @@ from videomind.storage.repositories import (
 )
 from videomind.utils import english
 from videomind.video.media import Cue
-from videomind.workflow.analyzer import ScreenText, frame_evidence
+from videomind.workflow.analyzer import ScreenText, frame_evidence, visual_timeline
 from videomind.workflow.tasks import submit
 
 
 class FrameMemo:
     """同轮相同任务和时间只提取一次。并发请求只等待已有作业，失败可重试。"""
 
-    def __init__(self, *, toolbar=False):
+    def __init__(self, *, toolbar=False, spatial=False):
+        self.spatial = spatial
         self.toolbar = toolbar
         self.lock = Lock()
         self.jobs = {}
@@ -62,7 +65,8 @@ class FrameMemo:
                 jobs[t] = self.jobs[key]
         if fresh:
             try:
-                frames = frame_evidence(row, fresh, toolbar=True) if self.toolbar else frame_evidence(row, fresh)
+                options = {"toolbar":True} if self.toolbar else {"spatial":True} if self.spatial else {}
+                frames = frame_evidence(row, fresh, **options)
                 for t, text in frames:
                     if t in fresh and not jobs[t].done():
                         jobs[t].set_result(text)
@@ -205,6 +209,49 @@ def _duration(ctx, video_id, compare_to, seconds):
     return "\n".join(filter(None, lines))
 
 
+def channel_summary(ctx, row):
+    """仅报告索引中实际存在的通道；零散转写和画面均不能证明音轨内容。"""
+    ctx.prepare_output(row, False)
+    rows = SegmentRepository().evidence(ctx.conversation_id, row.task_id)
+    if not rows:
+        return None
+    speech = [r for r in rows if r[1] == "ASR"]
+    subtitles = [r for r in rows if r[1] == "SUBTITLE"]
+    screens = [r for r in rows if r[1] == "OCR"]
+    frames = [r for r in rows if r[1] == "FRAME_DESCRIPTION"]
+    if ctx.select(str(row.id)).task_id != row.task_id:
+        raise ValueError("视频任务已变更，请重新取证")
+    ctx.touched.add(row.id)
+    picks = (speech[:1] + speech[-1:] if len(speech) > 1 else speech) + subtitles[:1] + screens[:1] + frames[:1]
+    for sid, kind, a, b, _ in picks:
+        key = f"R{len(ctx.refs) + 1}"
+        ctx.record(row, key, kind, a, b, sid)
+        ctx.output_keys.add(key)
+    seconds = sum(max(0, r[3] - r[2]) for r in speech) / 1000
+    if english(ctx.question):
+        speech_line = (f"- **Speech**: {len(speech)} automatic transcript segments "
+                       f"(about {seconds:.0f}s in total), this alone does not confirm narration."
+                       if speech else "- **Speech**: no automatic transcript; no verifiable narration found.")
+        subtitle_line = ((f"- **Subtitles**: {len(subtitles)} separate subtitle entries in this index."
+                          if subtitles else "- **Subtitles**: No separate subtitle entries in this index. ")
+                         + ("Screen text does not establish spoken words." if screens and not subtitles
+                            else "Screen text alone does not establish spoken words."))
+        return (speech_line + "\n" + subtitle_line +
+                "\n- **Ambient sound**: The available frame descriptions do not identify audio.")
+    if speech:
+        speech_line = (f"- **口述**：索引中有 {len(speech)} 条自动转写（累计约 {seconds:.0f} 秒），"
+                       "这些统计仅表示识别时长，无法据此确认是否有人讲解。")
+    else:
+        speech_line = "- **口述**：索引中没有自动转写，未识别到可核实的口述内容。"
+    if subtitles:
+        subtitle_line = f"- **字幕**：索引中有 {len(subtitles)} 条独立字幕记录。"
+    else:
+        subtitle_line = ("- **字幕**：索引中没有独立字幕记录。"
+                         + ("画面识别到文字，但不能据此认定是对白字幕。" if screens else "不能排除画面内嵌字幕。"))
+    return (speech_line + "\n" + subtitle_line +
+            "\n- **环境声**：现有资料没有直接的声音分类结果，不能从画面推断具体声音。")
+
+
 def _summarize(ctx, video_id, partial, compact, focus):
     row = ctx.select(video_id)
     ctx.touched.add(row.id)
@@ -218,7 +265,12 @@ def _summarize(ctx, video_id, partial, compact, focus):
         for i, (_, kind, a, b, text) in enumerate(records, 1)
     ]
     request = ctx.question
-    limits = OutputLimits.read(request)
+    keyframes = visual_timeline(records, row.duration_ms)
+    if keyframes:
+        request += ("\nSeparate sampled visual observations from inferences. Never infer audio from frames."
+                    if english(request) else "\n本片以采样画面为主，可能夹杂零散转写，不能仅凭短字幕认定有人持续讲解。按开头、中段、结尾提取不同操作，逐项注明画面观察或推测。"
+                    "只列主要操作，不猜测重量、材料、用途、人物身份、声音或未观察到的过程。")
+    limits = limits_for(ctx,ctx.question)
     if limits.points or limits.items:
         compact = False
     elif limits.single or limits.chars:
@@ -238,28 +290,56 @@ def _summarize(ctx, video_id, partial, compact, focus):
             )
         if focus.strip():
             request += " " + focus.strip()[:250]
-    try:
-        summary = reviewed_summary(
-            ctx.model,
-            cues,
-            request,
-            video_id=row.id if isinstance(ctx.model, MeteredModel) else None,
-            scope=(str(ctx.conversation_id), str(row.task_id), row.status),
-            history=summary_history(ctx.visible_turns, row, ctx.question) if not ctx.summary_slots else (),
-        )
-    except SummaryValidationError:
-        if not isinstance(ctx.model, MeteredModel) or ctx.model.remaining < 2:
-            raise
-        if ctx.summary_slots and compact:
-            summary = reviewed_summary(ctx.model, cues, (
-                "State the single central topic in one sentence. Cite only direct evidence."
-                if english(ctx.question) else
-                "仅用一个短句点明全片讨论的核心问题。只返回一条结论，引用直接说明该主题的原句，不扩展任何细节。"
-            ))
-        elif ctx.pinned and not ctx.summary_slots and not ctx.subtask:
-            summary = recover_summary(ctx.model, cues, request)
-        else:
-            raise
+    if row.error_message and "语音识别失败" in row.error_message:
+        request += "\n以下区间语音未核实，不能推断原话或据此断言没有人声：" + row.error_message
+    # 时间线先逐项提取，超长输入或复核不通过再走原有分批汇总路径。
+    summary = None
+    if ctx.ordered_summary or (keyframes and not ctx.summary_slots and not compact and not limits.items):
+        try:
+            # 画面主导的视频按时间均匀选取代表帧，防止前段密集采样耗尽全部条目。
+            material = cues
+            if keyframes:
+                ids = {r[0] for r in keyframes}
+                material = [cue for cue, record in zip(cues, records, strict=True) if record[0] in ids]
+            summary = recover_summary(ctx.model, material, request, ordered=True)
+            if keyframes and row.duration_ms and not (compact or limits.items or limits.points):
+                by_key = {cue.id:cue.start for cue in material}
+                times = [by_key[source["id"]] for c in summary.claims for source in c["sources"]]
+                # 不把只覆盖局部的取样展示成完整操作流程。
+                if times and (min(times)*1000 > row.duration_ms/3 or max(times)*1000 < row.duration_ms*2/3):
+                    label = "Partial visual timeline" if english(request) else "仅覆盖部分画面的操作时间线"
+                    summary = replace(summary, markdown=f"**{label}**\n\n{summary.markdown}")
+        except SummaryValidationError:
+            if isinstance(ctx.model, MeteredModel) and not compact and not (limits.items or limits.points):
+                try:
+                    summary = recover_events(ctx.model, cues, request)
+                except SummaryValidationError:
+                    pass
+            request += ("\nList only verified events in order." if english(request) else
+                        "\n按时间顺序逐项列出已发生的事实，排除仅有计划的项目。")
+    if summary is None:
+        try:
+            summary = reviewed_summary(
+                ctx.model, cues, request,
+                video_id=row.id if isinstance(ctx.model, MeteredModel) else None,
+                scope=(str(ctx.conversation_id), str(row.task_id), row.status),
+                history=summary_history(ctx.visible_turns, row, ctx.question)
+                if not ctx.summary_slots and not ctx.ordered_summary else (),
+            )
+        except SummaryValidationError:
+            if ctx.ordered_summary or not isinstance(ctx.model, MeteredModel) or ctx.model.remaining < 2:
+                raise
+            if ctx.summary_slots and compact:
+                request = ("State the single central topic in one sentence. Cite only direct evidence."
+                           if english(ctx.question) else
+                           "仅用一个短句点明全片讨论的核心问题。只返回一条结论，引用直接说明该主题的原句，不扩展任何细节。")
+            try:
+                summary = recover_summary(ctx.model, cues, request)
+            except SummaryValidationError:
+                try:
+                    summary = recover_events(ctx.model, cues, request)
+                except Exception as exc:
+                    raise SummaryValidationError("事件提取未通过") from exc
     if ctx.summary_slots and not summary.claims:
         raise SummaryValidationError("本片缺少可核实的来源")
     if ctx.select(str(row.id)).task_id != row.task_id:

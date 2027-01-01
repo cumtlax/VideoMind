@@ -274,6 +274,11 @@ class ToolExecutor:
                     return ctx.notice
                 result = ctx.notice
             except VideoNotice as exc:
+                if name == "get_frames" and ctx.seen and "剩余" in str(exc):
+                    self.frame_failures += 1
+                    messages.append(ToolMessage(content="请根据现有资料作答，不再请求额外画面。",
+                                                tool_call_id=call["id"], id=result_id))
+                    continue
                 ctx.notice = str(exc)
                 if len(calls) == 1 and not ctx.pinned and not ctx.seen:
                     return ctx.notice

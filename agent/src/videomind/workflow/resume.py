@@ -11,7 +11,7 @@ from filelock import Timeout
 from openai import APIError
 from psycopg_pool import PoolTimeout
 
-from videomind.config import model_from_env, setting
+from videomind.config import model_from_env
 from videomind.context.budget import Policy
 from videomind.context.builder import History
 from videomind.context.session import ToolContext
@@ -54,10 +54,8 @@ def check(req):
 def answer(req, factory=model_from_env):
     spec = req.spec
     policy = Policy.load()
-    model = MeteredModel(factory, Usage(setting("MAX_CALLS", 96, 1)), policy.budget(), lazy=True)
     prior = spec.get("prior_usage", {})
-    for name in ("calls", "measured", "inputs", "outputs"):
-        setattr(model.usage, name, prior.get(name, 0))
+    model = MeteredModel(factory, Usage.for_turn(prior), policy.budget(), lazy=True)
     started = perf_counter()
     memory = History(MemoryStore(req.session), policy, model)
     memory.before = req.created
@@ -150,7 +148,8 @@ def _finish_claim(req,responder,error,meta):
                 meta.update(outcome="WAITING_FOR_VIDEO")
                 return
         delay = _retry_delay(exc)
-        if delay and "retry_at" not in req.spec:
+        budget = req.usage or req.spec.get("prior_usage", {})
+        if delay and "retry_at" not in req.spec and budget.get("calls", 0) < budget.get("limit", float("inf")):
             scheduled = pending.reschedule(req, delay)
             meta.update(outcome="RETRY" if scheduled else "STALE", error=type(exc).__name__)
             return

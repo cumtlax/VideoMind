@@ -24,6 +24,10 @@ class PlannerFixTests(unittest.TestCase):
         plan = self.plan("02:00 到 04:30 左右主要讲了什么？", "visual")
         self.assertEqual(plan.mode, "standard")
 
+    def test_spatial_question_at_explicit_time_requires_frame(self):
+        plan = self.plan("约10:00，盛液体的容器与沟槽及人物如何相对摆放？", "fact")
+        self.assertEqual((plan.mode, plan.point), ("visual", 600))
+
     def test_real_visual_question_is_kept(self):
         plan = self.plan("00:20 处的画面里有什么？屏幕上的文字是什么？", "visual")
         self.assertEqual(plan.mode, "visual")

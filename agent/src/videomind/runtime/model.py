@@ -81,6 +81,16 @@ class Usage:
         self.lock = Lock()
         self.deadline = None
 
+    @classmethod
+    def for_turn(cls, prior=None):
+        """重试和后台续答沿用原轮次累计值，不把等待视频的时间计入执行时间。"""
+        prior = prior or {}
+        maximum = setting("MAX_CALLS", 96, 1)
+        usage = cls(min(maximum, prior.get("limit", maximum)))
+        for name in ("calls", "measured", "inputs", "outputs", "duration_ms"):
+            setattr(usage, name, prior.get(name, 0))
+        return usage
+
     def time_left(self):
         return float("inf") if self.deadline is None else self.deadline - perf_counter()
 
@@ -128,6 +138,7 @@ class MeteredModel:
         self.schema = schema
         self.last_input = ()
         self.fast = False
+        self.reserve = 0
 
     @property
     def model(self):
@@ -141,11 +152,12 @@ class MeteredModel:
             return self
         bound = MeteredModel(self.model.bind_tools(tools), self.usage, self.context, schema_cost(tools))
         bound.fast = self.fast
+        bound.reserve = self.reserve
         return bound
 
     @property
     def remaining(self):
-        return 0 if self.usage.time_left() <= 0 else self.usage.limit - self.usage.calls
+        return 0 if self.usage.time_left() <= 0 else max(0, self.usage.limit - self.usage.calls - self.reserve)
 
     def invoke(self, messages, *, stage="agent", response_format=None):
         # 只重试供应商明确拒绝的请求，超时后不盲目重发。每次尝试单独计量。
@@ -170,11 +182,11 @@ class MeteredModel:
         self.last_input = tuple(messages)
         model = self.model
         with u.lock:
-            reserve = 3 if stage == "query_rewrite" else 0
+            reserve = self.reserve + (3 if stage == "query_rewrite" else 0)
             if u.calls >= u.limit - reserve:
                 raise ValueError("达到本次模型请求上限")
             if u.deadline is None:
-                u.deadline = perf_counter() + setting("MODEL_TURN_SECONDS", 120, 1)
+                u.deadline = perf_counter() + setting("MODEL_TURN_SECONDS", 120, 1) - u.duration_ms / 1000
             if u.time_left() <= 0:
                 raise ModelDeadline("本轮模型时间预算已耗尽")
             u.calls += 1
@@ -182,8 +194,8 @@ class MeteredModel:
         # 仅对已验证的直连服务切换模式，生成和独立核验分别计量。
         fast = (self.fast and self.schema > 0) or (
             stage in {"plan", "visual_plan", "intent", "conversation", "discuss", "chat_review", "analysis_review",
-                      "summary", "summary_rewrite", "summary_review", "consistency", "gaps", "reconcile",
-                      "fact_check", "repair_facts", "query_rewrite", "correct", "repair", "frame_retry"}
+                      "summary", "summary_recovery", "summary_rewrite", "summary_review", "consistency", "gaps", "reconcile",
+                      "comparison_extract", "comparison_review", "fact_check", "repair_facts", "query_rewrite", "correct", "repair", "frame_retry"}
             and supports_fast(model)
         )
         start = perf_counter()

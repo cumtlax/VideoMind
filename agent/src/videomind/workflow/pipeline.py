@@ -23,6 +23,7 @@ from videomind.storage.repositories import (
     SegmentRepository,
     TaskRepository,
 )
+from videomind.video.media import stamp
 from videomind.video.online import OnlineVideo
 from videomind.video.segments import Segments
 from videomind.video.transcription import BlockError
@@ -45,6 +46,30 @@ class WorkflowResult:
     completed_parts: int
     segment_count: int
     indexed_count: int
+
+
+def _gap_samples(times, gaps):
+    """优先核实转写失败的短区间，仍遵守每段的取帧预算。"""
+    limit = min(8, setting("VISUAL_FRAMES_PER_PART", 4, 1))
+    selected = []
+    for a,b in gaps:
+        if len(selected) == limit:
+            break
+        selected.append(next((t for t in times if a <= t*1000 < b), (a+b)/2000))
+    return sorted(list(dict.fromkeys([*selected, *times]))[:limit])
+
+
+def _gap_warning(number, gaps, drafts):
+    if not gaps:
+        return None
+    intervals = "、".join(f"{stamp(a/1000)}–{stamp(b/1000)}" for a,b in gaps[:3])
+    if len(gaps)>3:
+        intervals += f"等 {len(gaps)} 处"
+    covered = sum(any(d.segment_type in {"FRAME_DESCRIPTION","OCR"} and a <= d.start_ms < b
+                      for d in drafts) for a,b in gaps)
+    detail = (f"已用画面补充 {covered}/{len(gaps)} 处，无法确认对应原话。" if covered
+              else "该处缺少语音资料，未取得对应画面。")
+    return f"第 {number+1} 段 {intervals} 语音识别失败（HTTP 400），{detail}"
 
 
 class VideoWorkflow:
@@ -124,6 +149,7 @@ class VideoWorkflow:
         self.tasks.update(task_id, current_stage=analysis_stage, total_parts=len(ranges))
         completed = indexed = count = 0
         vision_warning = None
+        warnings = []
         by_part = {}
         coverage = {}
         if not stream:
@@ -171,6 +197,8 @@ class VideoWorkflow:
                     return WorkflowResult(task_id, video_id, reason, len(ranges), completed, count, indexed)
                 existing = self.parts.get(task_id, number) if hasattr(self.parts, "get") else None
                 if existing and existing[4] == "READY":
+                    if len(existing) > 5 and existing[5]:
+                        warnings.append(existing[5])
                     completed += 1
                     continue
                 part_id = self.parts.create(task_id, video_id, number, start, end, status="PROCESSING")
@@ -197,24 +225,35 @@ class VideoWorkflow:
                     if stream and (reason := stop_reason()):
                         return WorkflowResult(task_id, video_id, reason, len(ranges), completed, count, indexed)
                     drafts = self.analyzer.transcript_segments(rows)
+                    gaps = cues.missing_audio.get(number, []) if stream else []
                     if visual:
                         # 外部字幕可能跨越 90 秒边界，上一段延续过来的字幕也算覆盖。
                         times = visual_samples(rows if stream else coverage.get(number, []), start, end, info.source)
+                        if gaps:
+                            times = _gap_samples(times, gaps)
                         if times:
                             self.tasks.update(task_id, current_stage="ANALYZING_FRAMES")
                             try:
                                 samples = visual_segments(video, times)
                             except OpenAIError as exc:
-                                if not drafts:
+                                if not drafts and not gaps:
                                     raise
                                 samples = []
                                 vision_warning = service_error(exc, "视觉模型") + "部分时段仅保留转写或字幕。"
+                            except (OSError, ValueError) as exc:
+                                if not gaps:
+                                    raise
+                                logging.getLogger(__name__).warning("缺口画面补查失败 %s",type(exc).__name__)
+                                samples = []
                             described = {d.start_ms for d in samples if d.segment_type == "FRAME_DESCRIPTION"}
                             if samples and any(round(t * 1000) not in described for t in times):
                                 vision_warning = "部分画面仅识别到文字，缺少画面描述。"
                             if reason := stop_reason():
                                 return WorkflowResult(task_id, video_id, reason, len(ranges), completed, count, indexed)
                             drafts.extend(samples)
+                    warning = _gap_warning(number, gaps, drafts)
+                    if warning:
+                        warnings.append(warning)
                     if number == 0 and isinstance(self.tasks, TaskRepository):
                         title = info.metadata.get("title") or getattr(info.source, "stem", None)
                         if title and (not isinstance(info.source, Path) or info.source.suffix.lower() != ".srt"):
@@ -250,7 +289,7 @@ class VideoWorkflow:
                                 number,
                                 type(exc).__name__,
                             )
-                    self.parts.update(part_id, "READY")
+                    self.parts.update(part_id, "READY", error_message=warning)
                     count += len(ids)
                     completed += 1
                     self.tasks.update(task_id, status="PARTIAL", completed_parts=completed)
@@ -276,6 +315,16 @@ class VideoWorkflow:
             count = self.segments.count_for_task(task_id)
         if reason := stop_reason():
             return WorkflowResult(task_id, video_id, reason, len(ranges), completed, count, indexed)
+        if warnings:
+            if isinstance(self.segments, SegmentRepository):
+                usable = self.segments.count_content(task_id)
+            else:
+                usable = count
+            if not usable:
+                raise BlockError("全部分段均缺少可用的语音或画面资料。" + warnings[0])
+            vision_warning = " ".join(warnings[:3] + ([vision_warning] if vision_warning else []))
+            if len(warnings)>3:
+                vision_warning += f" 共 {len(warnings)} 段资料不完整。"
         self.tasks.update(
             task_id,
             status="READY",

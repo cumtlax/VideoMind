@@ -8,10 +8,15 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import UUID
 
+if TYPE_CHECKING:
+    from videomind.core.planner import TurnInput
+
 from videomind.rag.chunking import with_neighbors
-from videomind.rag.hybrid import search
+from videomind.rag.hybrid import SearchResult, query_terms, search
+from videomind.rag.retrieval import excerpt
 from videomind.rag.tokenization import keywords
 from videomind.runtime.observability import span
 from videomind.runtime.telemetry import retrieval
@@ -20,7 +25,7 @@ from videomind.storage.repositories import (
     TaskRepository,
 )
 from videomind.utils import english
-from videomind.video.boundaries import TOPIC_CHANGE, topic_window
+from videomind.video.boundaries import TOPIC_CHANGE, topic_span, topic_window
 from videomind.video.media import Cue, stamp
 from videomind.video.tables import normalize_ocr, table_excerpt
 from videomind.workflow.coverage import AwaitVideo, require, require_all
@@ -32,9 +37,10 @@ CURRENT_VIDEO_QUESTION = re.compile(
 )
 
 
-def part_hint(row):
-    page = getattr(row, "bili_page", None)
-    return f"（仅解析 P{page}，其他分集需另发链接）" if type(page) is int and page > 0 else ""
+def short_transcript(speech):
+    """只在同一次取证能展示全部原文时省去排序。"""
+    return (0 < len(speech) <= 140 and sum(len(r[4]) for r in speech) <= 5000
+            and all(len(r[4]) <= 1200 for r in speech))
 
 
 def public_progress(row):
@@ -43,7 +49,7 @@ def public_progress(row):
               "PENDING": "正在排队", "PARTIAL": "已部分解析"}
     label = labels.get(row.status, "正在解析")
     count = f"，已完成 {row.completed_parts}/{row.total_parts} 段" if row.total_parts else ""
-    return f"《{row.title}》{part_hint(row)}{label}{count}。"
+    return f"《{row.title}》{label}{count}。"
 
 
 def progress(row):
@@ -61,7 +67,7 @@ def progress(row):
         duration = "原片时长未知，仅标明已有资料范围"
     error = f" | {row.error_message}" if row.error_message else ""
     return (
-        f"{row.title}{part_hint(row)} | {duration} | {row.status}{stage} "
+        f"{row.title} | {duration} | {row.status}{stage} "
         f"{row.completed_parts}/{total} 段 | 可查 {coverage or '暂无'}{error}"
     )
 
@@ -116,7 +122,7 @@ def duration_answer(row, seconds=None, *, en=False):
         return f"{row.title}: duration unknown." if en else f"《{row.title}》的时长暂未确定。"
     length = stamp(row.duration_ms / 1000).removesuffix(".000")
     if seconds is None:
-        return f"{row.title}{part_hint(row)} · {length}"
+        return f"{row.title} · {length}"
     if not math.isfinite(seconds) or not 0 <= seconds < 360000:
         raise ValueError("时间点必须在 0 到 360000 秒之间")
     point = stamp(seconds).removesuffix(".000")
@@ -125,7 +131,7 @@ def duration_answer(row, seconds=None, *, en=False):
         relation = "outside" if outside else "within"
         return f"{point} is {relation} the playback range of {row.title} (duration {length})."
     relation = "不在可播放范围内" if outside else "在可播放范围内"
-    return f"《{row.title}》{part_hint(row)}时长 {length}，{point} {relation}。"
+    return f"《{row.title}》时长 {length}，{point} {relation}。"
 
 
 def balance_sources(hits, candidates, query):
@@ -195,19 +201,29 @@ class ToolContext:
     notice: str = ""
     touched: set = field(default_factory=set)
     expand_context: bool = False
+    sample_hint: tuple[UUID, float] | None = None
     discussion: bool = False
     topic: str = ""
     topic_scoped: bool = False
     compare_sources: bool = False
+    comparison_request: str = ''
+    complete_speech: bool = False
+    dimensions: tuple[str, ...] = ()
     comparison_notes: dict = field(default_factory=dict)
     timelines: dict = field(default_factory=dict)
     subtask: bool = False
     pinned: dict | None = None
     resume_hint: str = ""
     plan_on_resume: bool = False
+    ordered_summary: bool = False
+    requested_video: UUID | None = None
     needs: dict = field(default_factory=dict)
     task_ids: dict = field(default_factory=dict)
     limits: dict = field(default_factory=dict)
+    request: TurnInput | None = None
+    parent_request: TurnInput | None = None
+    field_status: dict[str, str] = field(default_factory=dict)
+    verified_cells: dict[str, str] = field(default_factory=dict)
 
     def need(self, row, mode, start=None, end=None):
         video = str(row.id)
@@ -330,6 +346,8 @@ class ToolContext:
         return ranges
 
     def check_target(self, row):
+        if self.requested_video is not None and row.id != self.requested_video:
+            raise ValueError("取证目标与用户指定的视频不符")
         if self.pinned is not None and self.pinned.get(str(row.id)) != str(row.task_id):
             raise ValueError("自动续答不能访问其他任务")
         return row
@@ -341,7 +359,8 @@ class ToolContext:
         return "【仅依据已解析资料】" + "；".join(partial) + "\n" if partial else ""
 
     def scope(self):
-        return sorted(self.touched or ({self.current_video_id} if self.current_video_id else set()))
+        target = self.requested_video or self.current_video_id
+        return sorted(self.touched or ({target} if target else set()))
 
     def videos(self):
         return TaskRepository().videos_for_conversation(self.conversation_id)
@@ -349,7 +368,7 @@ class ToolContext:
     def select(self, key=""):
         rows = self.videos()
         if not key:
-            key = str(self.current_video_id or "")
+            key = str(self.requested_video or self.current_video_id or "")
         if key.isdecimal() and len(key) <= 8 and 1 <= int(key) <= len(rows):
             return self.check_target(rows[int(key) - 1])
         matches = [row for row in rows if str(row.id) == key or row.title == key]
@@ -370,7 +389,7 @@ class ToolContext:
             duration = f"（{stamp(current.duration_ms / 1000).split('.')[0]}）" if current.duration_ms else ""
             if en:
                 return f"Currently analyzing video {number}: {title}."
-            return f"当前分析的是视频 {number}《{title}》{duration}{part_hint(current)}。"
+            return f"当前分析的是视频 {number}《{title}》{duration}。"
         ready = sum(row.status == "READY" for row in rows)
         labels = {
             "PENDING": ("排队中", "Queued"),
@@ -389,7 +408,7 @@ class ToolContext:
         )
         lines = [header]
         for index, row in enumerate(rows, 1):
-            parts = [f"{index}. {' '.join(row.title.split())}{part_hint(row)}"]
+            parts = [f"{index}. {' '.join(row.title.split())}"]
             if row.duration_ms:
                 parts.append(stamp(row.duration_ms / 1000).split(".")[0])
             if ready != len(rows):
@@ -508,9 +527,11 @@ class ToolContext:
     def _read(self, row, query, start_ms, end_ms, segment_type, *, locate=False):
         limit = 8 if query else 40
         if query and self.cached_search and row.status == "READY" and not locate:
-            hits, result = self.cached_search(
-                self.conversation_id, row.task_id, start_ms, end_ms, segment_type, query
-            )
+            args = (self.conversation_id, row.task_id, start_ms, end_ms, segment_type, query)
+            if self.comparison_request and not self.seen:
+                hits, result = self.cached_search(*args, True)
+            else:
+                hits, result = self.cached_search(*args)
         else:
             hits, result = self.lookup(
                 self.conversation_id, row.task_id, start_ms, end_ms, segment_type, query, locate=locate
@@ -535,6 +556,19 @@ class ToolContext:
             candidates = hits
             hits = list(result.hits)
             lines.append(result.status)
+            speech = [r for r in candidates if r[1] in ("ASR", "SUBTITLE")]
+            if hits and not self.seen and not locate:
+                anchor = next((r for r in hits if r[1] != "VIDEO_METADATA"), None)
+                if anchor:
+                    self.sample_hint = row.id, (anchor[2] + anchor[3]) / 2000
+            window = None if locate else topic_span(self.question, [(r[2],r[4]) for r in speech])
+            if window:
+                # 优先明确主题内的命中，保留转场后的检索结果供核对，不截掉较晚的证据。
+                within = [r for r in candidates if window[0] <= r[2] < window[1]]
+                ranked = [*within[:2], *[r for r in hits if r in within], *within[-2:], *hits]
+                hits = list({r[0]:r for r in ranked}.values())[:16]
+                lines.append("优先核对指定主题。转场前后按不同条件分别引用，不能借用其他主题的数值。")
+                self.topic_scoped = True
             if "主题范围" in result.status:
                 self.topic_scoped = True
                 lines.append("这些资料属于当前子主题。保留本段约定和计量单位，勿套用其他变体的结论。")
@@ -555,11 +589,24 @@ class ToolContext:
                 # 条件和结论可能分成相邻两句，在当前主题中补齐后按时间展示。
                 hits = sorted(with_neighbors(hits, candidates, limit=24, query=query), key=lambda r: r[2])
                 limit = len(hits)
-            elif self.compare_sources and not self.seen:
-                speech = [r for r in candidates if r[1] in ("ASR", "SUBTITLE")]
-                if speech and len(speech) <= 140 and sum(len(r[4]) for r in speech) <= 5000:
+            elif (not self.seen and self.expand_context and speech
+                    and re.search("[一-鿿]", self.question)
+                    and (self.question.count("？") + self.question.count("?") >= 2
+                         or re.search(r"哪[两三四五几2-5][个条种项]|分别", self.question))
+                    and sum(english(r[4]) for r in speech) > len(speech) * 0.7):
+                # 英文口述常把对象、实验条件和结果拆到不同句。短片给连续原文，长片加宽邻域。
+                if len(speech) <= 200 and sum(len(r[4]) for r in speech) <= 16000:
+                    hits = sorted([*speech, *(r for r in hits if r[1] in ("OCR","FRAME_DESCRIPTION"))],
+                                  key=lambda r: r[2])
+                else:
+                    hits = sorted(with_neighbors(hits[:8], candidates, query=query, limit=38), key=lambda r: r[2])
+                limit = len(hits)
+                lines.append("按用户的问题逐项查找对应英文段落。数字与相邻的实验条件、对象或结果一起引用。")
+            elif (self.compare_sources or (self.expand_context and re.search("都有哪些|都在哪些|全部列|列全", self.question))) and not self.seen:
+                if short_transcript(speech):
                     visual = [r for r in hits if r[1] in ("OCR", "FRAME_DESCRIPTION")]
                     hits = sorted([*speech, *visual], key=lambda r: r[2])
+                    self.complete_speech = not (window or start_ms or end_ms or segment_type or self.topic_scoped)
                     lines.append("本片完整口述时间线。按问题维度分别引用原文，未提及的细节不要推断。")
                 else:
                     hits = balance_sources(with_neighbors(hits, candidates, query=query), candidates, query) if hits else []
@@ -576,21 +623,9 @@ class ToolContext:
                 if compact and not self.seen:
                     hits = balance_sources(hits, candidates, query)
                     limit = len(hits)
-        terms = keywords(query or self.question)
-        if query and result and not locate and not segment_type and self.expand_context:
-            # 保留被密集字幕挤掉的文字命中，避免仅凭 OCR 条数少就注入无关帧。
-            known = {r[0] for r in hits[:limit]}
-            screens = []
-            for screen in candidates:
-                if screen[1] != "OCR" or screen[0] in known:
-                    continue
-                overlap = terms & keywords(normalize_ocr(screen[4]))
-                if overlap:
-                    screens.append((len(overlap), screen))
-            if screens:
-                screens.sort(key=lambda pair: -pair[0])
-                hits = [*hits[:limit], *(r for _, r in screens[:2])]
-                limit = len(hits)
+        terms = query_terms(query or self.question)
+        if any(r[1] == "OCR" for r in hits[:limit]):
+            lines.append("OCR 仅证明画面文字。口述和表格可能互补，分开核对对象与单位，不能以口述未提及否定画面。")
         if self.vision and self.frames_left:
             candidates_ms = sorted({r[2] for r in hits[:limit] if r[1] == "FRAME_DESCRIPTION"})
             if candidates_ms:
@@ -601,7 +636,9 @@ class ToolContext:
             if kind == "OCR":
                 content = normalize_ocr(content)
                 if len(content) > 1200:
-                    content = table_excerpt(content, terms, 1200) or content
+                    content = table_excerpt(content, terms, 1200) or excerpt(
+                        Cue(str(sid), start/1000, end/1000, content), terms, limit=1200
+                    ).text
             prior = previous.get(str(sid))
             width = 180 if compact and kind == "FRAME_DESCRIPTION" else 1200
             if prior and self.seen[prior].text == content[:width]:
@@ -624,7 +661,7 @@ class ToolContext:
             lines.append("仅显示部分片段，请缩小时间范围。")
         return "\n".join(lines)
 
-    def lookup(self, conversation, task, start_ms, end_ms, segment_type, query, *, locate=False):
+    def lookup(self, conversation, task, start_ms, end_ms, segment_type, query, *, locate=False, whole=False):
         with span("retrieval", task_id=task, conversation_id=conversation) as meta:
             hits = SegmentRepository().evidence(
                 conversation,
@@ -634,6 +671,14 @@ class ToolContext:
                 segment_type=segment_type,
                 limit=None if query else 41,
             )
+            if whole and query and not (locate or start_ms or end_ms or segment_type):
+                speech = [r for r in hits if r[1] in ("ASR", "SUBTITLE")]
+                if (len(speech)>=2 and short_transcript(speech) and any(re.search("[一-鿿]",r[4]) for r in speech)
+                        and not any(r[1] in ("OCR","FRAME_DESCRIPTION") for r in hits)
+                        and not topic_span(query, [(r[2], r[4]) for r in speech])):
+                    result = SearchResult(speech, "完整口述", {})
+                    meta.update(mode=result.status, count=len(speech))
+                    return hits, result
             if (query and not locate and not self.compare_sources and (self.topic or self.question)
                     and segment_type in ("", "SUBTITLE", "ASR")):
                 focus = topic_window(hits, self.topic or self.question, inferred=not self.topic)

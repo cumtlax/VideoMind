@@ -53,6 +53,37 @@ class OverviewTests(unittest.TestCase):
         self.video = uuid4()
         self.rows = [Cue(f"S{n:04}", n, n + 1, "缓存" * 400) for n in range(1, 17)]
 
+    def test_recovery_does_not_release_rejected_draft(self):
+        from videomind.generation.overview import (
+            SummaryValidationError,
+            recover_summary,
+        )
+
+        model = Mock()
+        model.invoke.side_effect = [draft("S1"), verdict(False)]
+        with self.assertRaises(SummaryValidationError):
+            recover_summary(MeteredModel(model, Usage(2)), [Cue("S1", 0, 1, "缓存。")], "概括")
+        self.assertEqual(model.invoke.call_count, 2)
+        with self.assertRaises(SummaryValidationError):
+            recover_summary(MeteredModel(model, Usage(1)), [Cue("S1", 0, 1, "缓存。")], "概括")
+        self.assertEqual(model.invoke.call_count, 2)
+
+    def test_extract_timeline_only_from_existing_verified_sources(self):
+        from videomind.generation.overview import SummaryValidationError, recover_events
+
+        cues = [Cue("S1", 0, 2, "到达甲地。"), Cue("S2", 60, 65, "到达乙地。")]
+        raw = Mock()
+        selected = AIMessage(content='{"ids":["S2","S999","S1","S1"]}')
+        raw.invoke.side_effect = [
+            selected, AIMessage(content='{"keep":["S2","S1"]}'), selected, verdict(False)
+        ]
+        model = MeteredModel(raw, Usage(4))
+        result = recover_events(model, cues, "按顺序列出路线")
+        self.assertLess(result.markdown.index("甲地"), result.markdown.index("乙地"))
+        self.assertEqual(len(result.claims), 2)
+        with self.assertRaises(SummaryValidationError):
+            recover_events(model, cues, "按顺序列出路线")
+
     def test_models_are_not_quantities(self):
         for spoken, version in [
             ("GPT four", "GPT-4"),

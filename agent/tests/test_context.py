@@ -109,11 +109,22 @@ class ContextTests(unittest.TestCase):
         self.assertNotIn("原结论", str(hint))
         self.assertNotIn("两片结果", str(h.build([self.b], "耗电", 0)[0]))
         self.assertEqual(h.last_comparison[1], notes)
+        self.assertEqual(h.comparison_section(videos[0]), "原结论"+videos[0].title)
+        self.assertEqual(h.comparison_section(replace(videos[0],task_id=uuid4())), "")
         changed = [replace(videos[0],task_id=uuid4()),videos[1]]
         self.assertIsNone(h.comparison_hint(self.b, changed))
         self.assertIsNone(h.last_comparison)
         h.before = previous
         self.assertIsNone(h.comparison_hint(self.a, videos))
+
+    def test_intervening_single_turn_stops_implicit_comparison(self):
+        videos = self.chat.videos()
+        refs = [{"video_id":str(v.id), "task_id":str(v.task_id), "item":i}
+                for i, v in enumerate(videos,1)]
+        self.db.save(None, "比较", "逐片内容", refs, scope=[self.a,self.b])
+        self.assertTrue(self.db.recent_comparison(self.a))
+        self.db.save(self.a, "当前视频", "单片内容", refs[:1], scope=[self.a])
+        self.assertIsNone(self.db.recent_comparison(self.a))
 
     def test_recall_restart_and_scope(self):
         self.assertEqual(ChatService(self.chat.conversation_id).current_video_id, self.b)

@@ -1,7 +1,17 @@
 import re
 from decimal import ROUND_HALF_UP, Decimal
+from itertools import pairwise
 from unicodedata import normalize
 
+from videomind.core.facts import ALIASES as _UNITS
+from videomind.core.facts import MEASURE as _MEASURE
+from videomind.core.facts import (
+    bind_fact,
+    cell_measure,
+    check_attribution,
+    measurements,
+)
+from videomind.video.boundaries import topic_span
 from videomind.video.tables import tables
 
 TIME = re.compile(
@@ -26,8 +36,18 @@ FACTORS = {
 }
 
 
+_COMPOUND_TIME = re.compile(r"(?<![\d.])(\d+)小时\s*([0-5]?\d)分(?:钟)?(?!\d)")
+
+
+def _spoken_time(text):
+    return re.sub(r"(?<![零一二三四五六七八九十百千万])([一二两三四五六七八九])(?=小时)",
+                  lambda m: m[1].replace("两","二").translate(_CN_DIGITS), text)
+
+
 def values(text):
-    return {Decimal(n) * FACTORS[u.lower()] for n, u in TIME.findall(text)}
+    # 连写的小时和分钟是同一时长，不把同句不同对象的时间拆散再任意配对。
+    total = {(Decimal(h)*60 + Decimal(m))*60000 for h,m in _COMPOUND_TIME.findall(text)}
+    return total | {Decimal(n) * FACTORS[u.lower()] for n,u in TIME.findall(_COMPOUND_TIME.sub(" ",text))}
 
 
 # 只把落在实际引用范围内、带明确位置标记的时间视为播放坐标。
@@ -52,7 +72,9 @@ def check_bindings(claims):
     if len({v for c in timed for v in values(c["answer"])}) <= 1:
         return
     for claim in timed:
-        subject = claim.get("subject")
+        if _stage_matches(claim):
+            continue
+        subject = claim.get("subject") or duration_object(claim["answer"])
         if (
             not isinstance(subject, str)
             or not subject.strip()
@@ -93,15 +115,61 @@ def duration_object(text):
     return name.replace("的", "")
 
 
+_STAGE_TIME = re.compile(r"(?:^|[，,；;。])([^，,；;。]{2,20})[,，](?:耗时|用时|需要|历时)"
+                         r"(\d+(?:小时(?:\d+分钟?)?|分钟|秒))")
+
+
+def stage_candidates(question, seen):
+    """仅提取相邻口述间被切开的阶段与时长，交给与模型草稿相同的核验流程。"""
+    if not re.search(r"多久|用时|耗时|时长|多少分钟", question):
+        return []
+    cues = sorted((c for c in seen.values() if c.id.startswith("S")), key=lambda c:c.start)
+    candidates = []
+    for a,b in pairwise(cues):
+        if not 0 <= b.start - a.end <= 0.5 or not a.text.endswith(("，",",")):
+            continue
+        if not re.match(r"(?:耗时|用时|需要|历时)\d", b.text):
+            continue
+        matches = _STAGE_TIME.findall(a.text+b.text)
+        if not matches or len(matches)>4:
+            continue
+        label = matches[0][0]
+        if label not in question and not (re.search(r"\d+%$",label) and label[0] in question):
+            continue
+        candidates.extend({"answer":f"{stage}用时{duration}", "subject":stage.removeprefix("最终"),
+                 "sources":[{"id":a.id},{"id":b.id}]}
+                for stage,duration in matches if not values(stage))
+    return candidates
+
+
+def _stage_matches(claim):
+    """同一连续口述中，阶段名和紧跟的用时可跨一句；禁止从无关引文拼接。"""
+    def compact(text):
+        return re.sub(r"\s+", "", normalize("NFKC", text))
+
+    answer = compact(claim["answer"])
+    for text in claim.get("continuous_quotes", ()):
+        for label, duration in _STAGE_TIME.findall(compact(text)):
+            label = label.removeprefix("最终")
+            if len(label) < 2 or values(label) or label not in answer or values(duration) != values(answer):
+                continue
+            subject = claim.get("subject")
+            if subject is None or (isinstance(subject,str) and compact(subject) == label):
+                return True
+    return False
+
+
 def _duration_quotes(data):
     """只在本地校验时将列单位与对应单元格组合。原引文照常交给复核模型。"""
     for source in data["sources"]:
-        quote = source["quote"]
+        quote = _spoken_time(source["quote"])
         yield quote
+        if len(values(quote)) > 1:
+            yield from re.split(r"[。！？；，,\n]", quote)
         if "|" in quote or "\t" in quote:
             for header, cells, _, _ in tables(quote):
                 for label, cell in zip(header[1:], cells[1:], strict=True):
-                    metric = _cell_measure(label, cell)
+                    metric = cell_measure(label, cell)
                     if metric and metric[1] in FACTORS:
                         yield f"{cells[0]} {metric[0]}{metric[1]}"
 
@@ -118,6 +186,8 @@ def check_durations(data, question=""):
     if not durations.issubset(cited):
         raise ValueError("时长与引文不符，请重新检索原始数值及单位")
     subject = data.get("subject")
+    if _stage_matches(data):
+        return
     if subject is not None:
         if not isinstance(subject, str) or not re.search(r"[A-Za-z\u4e00-\u9fff]", subject):
             raise ValueError("时长结论的 subject 必须是对象原名")
@@ -151,24 +221,25 @@ LABEL = re.compile(
 )
 
 
-# 型号独立核对，不能让 GPT-4 被解释为负数，也不能用同值的普通数量作证。
+# 版本以字母代号和完整版本串为键，数字本身不能证明代号。
 _DIGITS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"]
 _MODEL = re.compile(
-    r"(?<![a-z0-9])(chatgpt|gpt|llama|qwen|gemini|claude|gemma|deepseek-r)[\s-]*(\d+(?:\.\d+)?|"
-    + "|".join(_DIGITS)
-    + r")(o|turbo)?(?![a-z0-9])",
-    re.IGNORECASE,
+    r"(?<![a-z0-9])([a-z]{2,}(?:-[a-z]+)?)[-_]?(\d+(?:\.\d+)?)([a-z]*)(?![a-z0-9]|\.\d)",
+    re.ASCII | re.IGNORECASE,
 )
 
 
-def _versions(text):
-    def version(value):
-        return str(_DIGITS.index(value)) if value in _DIGITS else value
+def _version_text(text):
+    # 口述版本号只跟在专名或大写缩写后，普通英文的数量短语保持不变。
+    raw=normalize("NFKC",text)
+    return re.sub(r"\b([A-Z][A-Za-z]{1,})\s+(\d+(?:\.\d+)?|(?i:"+"|".join(_DIGITS)+r"))\b",
+                  lambda m:m[1]+(str(_DIGITS.index(m[2].lower())) if m[2].isalpha() else m[2]),
+                  raw, flags=re.ASCII)
 
-    normalized = normalize("NFKC", text).lower()
-    return {
-        (family.removeprefix("chat"), version(n), suffix) for family, n, suffix in _MODEL.findall(normalized)
-    }
+
+def _versions(text):
+    return {(family.lower(), n, suffix.lower())
+            for family,n,suffix in _MODEL.findall(_version_text(text))}
 
 
 _CN_DIGITS = str.maketrans("零一二三四五六七八九", "0123456789")
@@ -193,15 +264,24 @@ def _math_mask(text):
     return _MATH_ARITH.sub(" M ", text)
 
 
+_SPELLED_RANGE = re.compile(
+    rf"(?<![\w-])({'|'.join(_DIGITS)})\s+to\s+({'|'.join(_DIGITS)})"
+    r"(?=\s+(?:degrees?|meters?|centimeters?|kilograms?|grams?)\b)", re.IGNORECASE
+)
+
+
 def quantities(text):
-    raw = normalize("NFKC", text).replace("−", "-")
+    raw = _spoken_specs(normalize("NFKC", text)).replace("−", "-")
     # ASR 的中文负号与公式中的减号等价，不允许负数为同值正数作证。
     raw = re.sub(r"负\s*([零一二三四五六七八九])(?![零一二三四五六七八九十百千万亿])",
                  lambda m: "-" + m[1].translate(_CN_DIGITS), raw)
     raw = re.sub(r"负\s*(?=\d)", "-", raw)
+    raw = _SPELLED_RANGE.sub(
+        lambda m: f"{_DIGITS.index(m[1].lower())} to {_DIGITS.index(m[2].lower())}", raw
+    )
     raw = _LIST_NUMBER.sub(r"\1", raw)
     raw = _CN_UNIT.sub(lambda m: m.group(1).translate(_CN_DIGITS), raw)
-    text = TIME.sub(" ", LABEL.sub(" ", raw))
+    text = TIME.sub(" ", _COMPOUND_TIME.sub(" ", LABEL.sub(" ", raw)))
     units = {"": 1, "万": 10000, "亿": 100000000}
     return {
         (Decimal(n.replace(",", "")) * units[scale.strip()], bool(percent))
@@ -209,71 +289,47 @@ def quantities(text):
     }
 
 
-# 型号/参数量写法与 ASR 常见合并（千问31.7b 实为 Qwen3-1.7B，2.53B 实为 2.5 3B）。
-# 仅用于型号与尺度 token，普通数值仍走 quantities 的严格核对。
-TECH = re.compile(
-    r"(?:(?P<model>(?:千问|通义千问|qwen|chatgpt|gpt|llama|gemini|claude|gemma|deepseek-r?|glm|mistral)"
-    r"(?:[\s_-]*\d+(?:\.\d+)?){0,2}\s*[bmk]?)"
-    r"|(?P<size>(?<![\w.])\d+(?:\.\d+)?(?:\s+\d+(?:\.\d+)?)?\s*[bmk]))"
-    r"(?![a-z0-9])",
-    re.IGNORECASE,
-)
+# 保留尺度后缀与小数点，允许口述中的版本号和尺度连写。
+TECH = re.compile(r"(?<![\da-z.])(\d+(?:\.\d+)?)(?:[\s_-]+(\d+(?:\.\d+)?))?\s*([bmk])(?![a-z0-9])",re.IGNORECASE)
+
+
+def _spoken_specs(text):
+    return re.sub(r"(?<![零一二三四五六七八九十百千万])([零一二三四五六七八九])(?:点([零一二三四五六七八九]+))?(?=\s*[bBmMkK](?![a-zA-Z]))",
+                  lambda m: m[1].translate(_CN_DIGITS) + ("." + m[2].translate(_CN_DIGITS) if m[2] else ""), text)
 
 
 def _tech_tokens(text):
-    """剥离型号/参数量写法，返回清理后的文本和 (数字串, 单位) 签名。"""
-    text = normalize("NFKC", text)
-    signatures = []
-
+    text = _spoken_specs(normalize("NFKC",text))
+    # 单独保留带尺度的量，不放宽版本号、其他数量或不同单位之间的匹配。
+    text = re.sub(r"(?i)(?<![a-z0-9])([a-z]{2,})(?=\d+[-_]\d+(?:\.\d+)?[bmk]\b)",r"\1 ",text,flags=re.ASCII)
+    sizes = set()
     def strip(match):
-        raw = match.group(0)
-        digits = re.sub(r"\D", "", raw)
-        tail = re.search(r"[a-zA-Z]$", raw)
-        if digits:
-            signatures.append((digits, tail.group(0).lower() if tail else ""))
+        a,b,u=match.groups()
+        sizes.add((a+(b or ""),u.lower()))
         return " "
-
-    return TECH.sub(strip, text), signatures
-
-
-def _tech_match(signature, quote_signature):
-    digits, unit = signature
-    other_digits, other_unit = quote_signature
-    if unit and not other_unit:
-        return False
-    if not unit and not other_unit:
-        # 都没有单位（如版本号）时必须完全一致，防止 Qwen3 被 Qwen3.5 证明。
-        return digits == other_digits
-    # 至少一侧带 B/M/K 单位时，只要求数字串是引文数字串的连续子序列：
-    # 1.7b → 31.7b（ASR 合并），2.5 3B → 2.53B（空格丢失）。
-    return digits in other_digits
+    return TECH.sub(strip,text), sizes
 
 
 def check_numbers(answer, quotes):
-    quotes = list(quotes)
-    versions_answer = _versions(answer)
-    versions_quotes = set().union(*(_versions(q) for q in quotes))
-    missing_versions = versions_answer - versions_quotes
-    clean_answer, answer_signatures = _tech_tokens(answer)
-    clean_quotes, quote_signatures = [], []
+    quotes=list(quotes)
+    clean_answer, sizes = _tech_tokens(answer)
+    clean_quotes, supported_sizes=[],set()
     for quote in quotes:
-        cleaned, signatures = _tech_tokens(quote)
+        cleaned, found = _tech_tokens(quote)
         clean_quotes.append(cleaned)
-        quote_signatures.extend(signatures)
-
-    def covered(signature):
-        return any(_tech_match(signature, quote) for quote in quote_signatures)
-
-    unmatched = [s for s in answer_signatures if not covered(s)]
-    if missing_versions and (not answer_signatures or unmatched):
+        supported_sizes.update(found)
+    for number,unit in sizes:
+        if (number,unit) not in supported_sizes and not (
+            unit=="b" and "." in number and any(u==unit and x.endswith(number) and x[:-len(number)].isdigit()
+                                              for x,u in supported_sizes)):
+            raise ValueError("型号或参数量与引文不一致，请核对型号及数字")
+    versions=set().union(*(_versions(q) for q in clean_quotes))
+    if _versions(clean_answer) - versions:
         raise ValueError("模型版本与引文不符，请核对型号")
-    validated = {number for _, number, _ in versions_answer & versions_quotes}
-    if any(unit or digits not in validated for digits, unit in unmatched):
-        raise ValueError("型号或参数量与引文不一致，请核对型号及数字")
     supported = set()
     for quote in clean_quotes:
-        supported.update(quantities(_math_mask(quote)))
-    if quantities(_math_mask(clean_answer)) - supported:
+        supported.update(quantities(_math_mask(_version_text(quote))))
+    if quantities(_math_mask(_version_text(clean_answer))) - supported:
         raise ValueError("结论中的数字或百分比缺少对应引文，请核实数值或省略无法证实的数字")
 
 
@@ -300,35 +356,22 @@ def grounded_claim(claim, seen):
         for s in claim["sources"]
     ]
     cues = [seen[ref["id"]] for ref in refs]
-    return dict(claim, sources=refs, answer=without_positions(claim["answer"], cues))
+    continuous = []
+    previous = None
+    for ref in sorted(refs, key=lambda s:seen[s["id"]].start):
+        cue = seen[ref["id"]]
+        if ref["id"].startswith("F") or ref["quote"] != cue.text or "|" in cue.text:
+            previous = None
+            continue
+        if previous and 0 <= cue.start - previous.end <= 0.5 and previous.text.endswith(("，",",")):
+            continuous.append(previous.text + cue.text)
+        else:
+            continuous.append(cue.text)
+        previous = cue
+    return dict(claim, sources=refs, continuous_quotes=continuous, answer=without_positions(claim["answer"], cues))
 
 
 # 只对明确的表格行做确定性校验。普通叙述仍走通用数字检查和独立语义核验。
-_MEASURE = re.compile(
-    r"(?<![\d.])(-?\d{1,12}(?:\.\d{1,8})?)\s*(mW|毫瓦|W|瓦|FPS|帧(?:/秒)?|°C|摄氏度|%|P|分钟|秒|小时)(?![a-z])",
-    re.IGNORECASE,
-)
-_UNITS = {
-    "mw": "mw", "毫瓦": "mw", "w": "w", "瓦": "w", "fps": "fps", "帧": "fps", "帧/秒": "fps",
-    "°c": "°c", "摄氏度": "°c", "p": "p", "%": "%", "分钟": "分钟", "秒": "秒", "小时": "小时",
-}
-
-
-def _cell_measure(label, value):
-    value = normalize("NFKC", value).strip()
-    if match := _MEASURE.fullmatch(value):
-        return Decimal(match[1]), _UNITS[match[2].lower()]
-    if not re.fullmatch(r"-?\d{1,12}(?:\.\d{1,8})?", value):
-        return None
-    header = normalize("NFKC", label).lower()
-    for unit, canonical in _UNITS.items():
-        if re.search(r"(?<![a-z])" + re.escape(unit) + r"(?![a-z])", header):
-            return Decimal(value), canonical
-    if "帧率" in header:
-        return Decimal(value), "fps"
-    return None
-
-
 def _table_numbers(claim, seen, question):
     answer = normalize("NFKC", claim["answer"])
     if not re.search(r"\d", answer):
@@ -340,8 +383,8 @@ def _table_numbers(claim, seen, question):
             continue
         lines = text.splitlines()
         for header, cells, head, _ in tables(text):
-            # 同屏多张表可能以游戏/场景为标题，第一列却都是同一个设备。
-            title = lines[head - 1].strip() if head else ""
+            # 同屏多张表可能标题不同，第一列却都是同一对象。
+            title = next((line.strip() for line in reversed(lines[max(0,head-9):head]) if "《" in line), "")
             group = re.search(r"《([^》]+)》", title)
             name = cells[0].strip("《》 ")
             if not name or name.isdecimal():
@@ -358,10 +401,24 @@ def _table_numbers(claim, seen, question):
 
     groups = {r[4] for r in rows if r[4]}
     active = {g for g in groups if g in answer} or {g for g in groups if g in question}
+    if groups and any(g in question for g in groups) and not active.intersection(g for g in groups if g in question):
+        raise ValueError("表格标题与问题中的测试场景不一致")
     if len(groups) > 1 and len(active) != 1 and _MEASURE.search(answer):
         raise ValueError("同时引用多张表时请逐条明确表格标题与对应对象")
     names = {r[0] for r in rows}
-    targets = {n for n in names if mentioned(n, answer)} or {n for n in names if mentioned(n, question)}
+
+    def named_rows(body):
+        body = re.sub(r"\s+", "", normalize("NFKC", body))
+        matches = set()
+        for name in names:
+            full = re.sub(r"\s+", "", normalize("NFKC", name))
+            base = re.sub(r"\([^()]+\)$", "", full)
+            # 括号内的条件只在行名唯一时允许省略。
+            if mentioned(full, body) or (base and "(" not in body and mentioned(base, body)):
+                matches.add(name)
+        return matches
+
+    targets = named_rows(answer) or named_rows(question)
     targets = {n for n in targets if not any(n != other and n in other for other in targets)}
     if not targets and len(names) == 1:
         targets = names
@@ -378,18 +435,20 @@ def _table_numbers(claim, seen, question):
     for name, header, cells, quote, group in rows:
         matches = name == target and (not active or group in active)
         for label, cell in zip(header[1:], cells[1:], strict=True):
-            if matches and cell and cell in quote:
+            if matches and cell and cell in quote and (name in quote or len(names)==1):
                 cells_for_target.append((label, cell))
             elif not matches:
                 other_numbers.update(quantities(cell))
     own = set().union(*(quantities(c) for _, c in cells_for_target))
     metrics = [(re.split(r"[(（/]", label)[0].strip(), m) for label, cell in cells_for_target
-               if (m := _cell_measure(label, cell))]
+               if (m := cell_measure(label, cell))]
 
     def checked(match):
         value, unit = Decimal(match[1]), _UNITS[match[2].lower()]
         clause = re.split(r"[，,。；;\n]", answer[:match.start()])[-1]
         named = [m for label, m in metrics if len(label) >= 2 and label in clause]
+        if not named:
+            named = [m for label,m in metrics if len(label)>=2 and label in question]
         measures = named or [m for _, m in metrics]
         supported = [v for v, u in measures if u == unit]
         if unit == "w":
@@ -402,8 +461,7 @@ def _table_numbers(claim, seen, question):
                 raise ValueError("表格时长与对象所在行不符")
             return " "
         if not supported:
-            if (unit in {"w", "mw"} and any(u in {"w", "mw"} for _, u in measures)
-                    or any(value == v and unit != u for v, u in measures)):
+            if named or any(value == v and unit != u for v, u in measures):
                 raise ValueError("表格数值单位与对应列不符，请核对表头")
             return match[0]
         if value not in supported:
@@ -416,7 +474,18 @@ def _table_numbers(claim, seen, question):
     return remaining
 
 
-def validate_claim(data, seen, question):
+def _check_attribution(claim, seen, question):
+    answer = claim["answer"]
+    if not measurements(answer):
+        return
+    speech = sorted((round(c.start*1000), c.text) for k,c in seen.items() if not k.startswith("F"))
+    window = topic_span(question, speech)
+    if window and any(not window[0] <= round(seen[r["id"]].start*1000) < window[1] for r in claim["sources"]):
+        raise ValueError("引用超出指定主题区间，不能借用另一场景的测量结果")
+    check_attribution(answer, claim["sources"], seen)
+
+
+def validate_claim(data, seen, question, *, experiment_question=None):
     if not isinstance(data, dict) or not isinstance(data.get("sources"), list):
         raise ValueError("缺少来源列表")  # noqa: TRY004 - 模型返回的 JSON 格式不符合约定
     if not data["sources"]:
@@ -448,28 +517,62 @@ def validate_claim(data, seen, question):
             if not re.search(literal, source.text):
                 raise ValueError("引文截断了原始数字")
     grounded = grounded_claim(data, seen)
+    if data.get("value") is not None:
+        from videomind.video.media import Cue
+        cited = [Cue(r["id"],seen[r["id"]].start,seen[r["id"]].end,r["quote"]) for r in grounded["sources"]]
+        bind_fact(dict(data,field=data.get("attribute",""),text=answer),cited)
+    _check_attribution(grounded, seen, experiment_question or question)
     check_numbers(_table_numbers(grounded, seen, question), [r["quote"] for r in grounded["sources"]])
     check_durations(grounded, question)
     return answer
 
 
-def validate(data, seen, *, question=""):
-    if "claims" not in data:
-        return validate_claim(data, seen, question), data
-    claims = data["claims"]
+def approved_indices(keep, count, *, subset=False):
+    """模型序号从 1 开始；拒绝布尔值、重复、越界以及伪装成部分结果的全选。"""
+    if (not isinstance(keep, list) or not all(type(i) is int and 1 <= i <= count for i in keep)
+            or len(set(keep)) != len(keep) or (subset and not 0 < len(keep) < count)):
+        raise ValueError("部分核验序号无效")
+    return tuple(sorted(i - 1 for i in keep))
+
+
+def checked_claims(claims, seen, question, *, allow_subset=False):
+    """单次校验每项引用与数值，再检查跨项时长绑定。仅单片独立事实允许保留子集。"""
     if not isinstance(claims, list) or not 1 <= len(claims) <= 12:
         raise ValueError("需要 1 到 12 条独立结论")
-    lines = []
-    sources = []
+    accepted = []
     for n, claim in enumerate(claims, 1):
-        if not isinstance(claim, dict) or not claim.get("sources"):
-            raise ValueError("每条结论都需要自己的来源")
         try:
-            lines.append(validate_claim(claim, seen, question if len(claims) == 1 else ""))
+            if not isinstance(claim, dict) or not claim.get("sources"):
+                raise ValueError("每条结论都需要自己的来源")
+            answer = validate_claim(claim, seen, question if allow_subset or len(claims)==1 else "",
+                                    experiment_question=question)
         except ValueError as exc:
+            if allow_subset and len(claims) > 1:
+                continue
             if len(claims) == 1:
                 raise
             raise ValueError(f"第 {n} 条结论：{exc}。补齐该条的直接依据，或删除该条，保留其他有依据的结论") from exc
-        sources.extend(claim["sources"])
-    check_bindings([grounded_claim(c, seen) for c in claims])
-    return "\n".join(lines), {"claims": claims, "sources": sources}
+        accepted.append((claim, answer))
+    if not accepted:
+        raise ValueError("所有结论均缺少有效的本轮来源，请重新核实")
+    try:
+        check_bindings([grounded_claim(c, seen) for c,_ in accepted])
+    except ValueError:
+        remaining = [(c,a) for c,a in accepted if not values(a)]
+        if not allow_subset or not remaining:
+            raise
+        accepted = remaining
+    return combine_claims(accepted)
+
+
+def combine_claims(accepted):
+    return "\n".join(a for _,a in accepted), {
+        "claims": [c for c,_ in accepted],
+        "sources": [r for c,_ in accepted for r in c["sources"]],
+    }
+
+
+def validate(data, seen, *, question=""):
+    if "claims" not in data:
+        return validate_claim(data, seen, question), data
+    return checked_claims(data["claims"], seen, question)

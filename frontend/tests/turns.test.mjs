@@ -125,3 +125,14 @@ test('后台续答更新原问题，迟到的进度和重复事件不会覆盖�
   assert.equal(rows[2].id, 'next')
   assert.equal(ms.length, 3)
 })
+
+test('回执展示对应任务的详细错误、恢复警告和正常完成状态', () => {
+  const detail = '第 7 段 00:10:00.000–00:10:05.000 语音识别失败（HTTP 400）'
+  for (const status of ['READY', 'FAILED', 'RETRYING']) {
+    const rows = conversationRows([sent], [{ ...video, status, error_message: detail }])
+    assert.ok(rows[1].content.includes(detail))
+    if (status === 'READY') assert.match(rows[1].content, /部分资料不完整/)
+  }
+  const rows = conversationRows([sent], [{ ...video, task_id: 'unrelated', status: 'FAILED', error_message: detail }])
+  assert.ok(!rows[1].content.includes(detail))
+})

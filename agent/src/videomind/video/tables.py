@@ -43,8 +43,11 @@ def _convert(match):
     parser.feed(match[0])
     rows = parser.rows
     if (not parser.valid or len(rows) < 2 or len(rows[0]) < 2
-            or any(len(row) != len(rows[0]) or any("|" in c for c in row) for row in rows)):
+            or any(not row or any("|" in c for c in row) for row in rows)):
         return match[0]
+    if any(len(row) != len(rows[0]) for row in rows):
+        # 缺列的位置未知，只保留行内相邻文字，不将字段错误绑定到表头。
+        return "\n【不规则表格，列对应关系未确认】\n" + "\n".join("；".join(row) for row in rows) + "\n"
     rows.insert(1, ["---"] * len(rows[0]))
     return "\n" + "\n".join("| " + " | ".join(row) + " |" for row in rows) + "\n"
 

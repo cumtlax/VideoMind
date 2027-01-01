@@ -47,6 +47,7 @@ class Segments:
         self.video = video
         self.duration = duration
         self.count = math.ceil(duration / STEP)
+        self.missing_audio = {}  # 分段编号 -> 原片绝对毫秒区间，空字幕不等于识别失败。
         self.model_name = model_name
         self.remote = track is not None
         identity = json.dumps(["fun-asr-http-v2", ASR_VERSION, duration, STEP, model_name, track])
@@ -100,6 +101,8 @@ class Segments:
                 ):
                     return None
                 last = row.start
+            gaps = self._gaps(data, start, end)
+            self.missing_audio[number] = gaps
             return rows
         except (ValueError, TypeError, KeyError, OSError):
             return None
@@ -109,7 +112,22 @@ class Segments:
         # 固定编号空间保证乱序解析不会改变已经引用的 ID。
         return f"S{number * 100000 + ordinal:04}"
 
-    def _block(self, number, offset, pcm, rate, *, compensate=False):
+    @staticmethod
+    def _gaps(data, start, end):
+        gaps = data.get("missing_audio_ms", [])
+        if not isinstance(gaps, list) or not all(
+            isinstance(pair, list) and len(pair) == 2 and all(type(t) is int for t in pair)
+            and round(start*1000) <= pair[0] < pair[1] <= round(end*1000) for pair in gaps
+        ):
+            raise ValueError("无效的音频缺口记录")
+        return gaps
+
+    def _block(self, number, offset, pcm, rate, *, compensate=False, gaps=None):
+        if gaps is None:
+            gaps = []
+        before = len(gaps)
+        start = self.bounds(number)[0] + offset / rate
+        end = start + len(pcm) / (2 * rate)
         path = self.folder / f"block-{number}-{offset}-{len(pcm)}.json"
         split = False
         signature = sha256(pcm).hexdigest()
@@ -128,6 +146,7 @@ class Segments:
                         for a, b, text in rows
                     )
                 ):
+                    gaps.extend(self._gaps(data, start, end))
                     return rows
             except (ValueError, KeyError, OSError, TypeError, AttributeError):
                 pass
@@ -148,6 +167,16 @@ class Segments:
             except AudioRejected as exc:
                 position = stamp(self.bounds(number)[0] + offset / rate)
                 if samples <= chunk:
+                    if compensate:
+                        logging.getLogger(__name__).warning(
+                            "%s 语音识别仍拒绝该段音频且无法确认人声（%s），按资料缺失跳过",
+                            position, exc,
+                        )
+                        interval = [round(start * 1000), round(end * 1000)]
+                        gaps.append(interval)
+                        atomic_write(path, json.dumps({"sha256": signature, "rows": [],
+                                                       "missing_audio_ms": [interval]}))
+                        return []
                     raise BlockError(f"{position} {exc}") from exc
                 logging.getLogger(__name__).warning(
                     "%s 音频改用 %g 秒分块：%s", position, chunk / rate, exc
@@ -164,7 +193,7 @@ class Segments:
                         offset + i,
                         pcm[i * 2 : (i + chunk) * 2],
                         rate,
-                        compensate=compensate,
+                        compensate=compensate, gaps=gaps,
                     )
                 except BlockError as exc:
                     failed = failed or exc
@@ -173,7 +202,7 @@ class Segments:
             if failed:
                 raise failed
         atomic_write(
-            path, json.dumps({"sha256": signature, "rows": rows}, ensure_ascii=False)
+            path, json.dumps({"sha256": signature, "rows": rows, "missing_audio_ms": gaps[before:]}, ensure_ascii=False)
         )
         return rows
 
@@ -209,6 +238,7 @@ class Segments:
             if result.returncode or not audio.is_file():
                 raise ValueError("FFmpeg 无法提取该段音频")
             rows = []
+            gaps = []
             with wave.open(str(audio), "rb") as wav:
                 length = wav.getnframes() / wav.getframerate()
                 if self.remote and (not length or length + 1 < end - start):
@@ -221,7 +251,7 @@ class Segments:
                         origin=start,
                         max_frames=round((end - start) * wav.getframerate()),
                         process=lambda offset, pcm, rate: self._block(
-                            number, offset, pcm, rate, compensate=compensate
+                            number, offset, pcm, rate, compensate=compensate, gaps=gaps
                         ),
                     ):
                         a, b = (
@@ -235,7 +265,8 @@ class Segments:
                 Cue(self.cue_id(number, i), *row)
                 for i, row in enumerate(sorted(rows), 1)
             )
-            data = {"range": [start, end], "cues": [asdict(c) for c in cues]}
+            self.missing_audio[number] = gaps
+            data = {"range": [start, end], "cues": [asdict(c) for c in cues], "missing_audio_ms": gaps}
             atomic_write(
                 self.folder / f"{number}.json", json.dumps(data, ensure_ascii=False)
             )

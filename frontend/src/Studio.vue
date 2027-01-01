@@ -286,6 +286,7 @@ onMounted(() => {
       video.current_stage = data.current_stage
       video.completed_parts = data.completed_parts
       video.total_parts = data.total_parts
+      if (data.error !== undefined) video.error_message = data.error
     },
     (event) => {
       const atEnd = !feed.value || feed.value.scrollTop + feed.value.clientHeight >= feed.value.scrollHeight - 60

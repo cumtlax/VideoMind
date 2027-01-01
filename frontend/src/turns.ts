@@ -11,10 +11,12 @@ const stages: Record<string, string> = {
 
 export function progressText(video: Video) {
   if (video.status === 'PENDING') return '视频已提交，正在排队等待解析。'
-  if (video.status === 'READY') return '视频已解析完成。'
-  if (video.status === 'FAILED') return '视频解析失败，请检查视频来源后重新提交。'
+  if (video.status === 'READY')
+    return video.error_message ? '视频已处理，部分资料不完整。' + video.error_message : '视频已解析完成。'
+  if (video.status === 'FAILED')
+    return '视频解析失败' + (video.error_message ? '：' + video.error_message : '，请检查视频来源后重新提交。')
   if (video.status === 'CANCELLED') return '视频解析已取消。'
-  if (video.status === 'RETRYING') return '解析暂时中断，正在等待重试。'
+  if (video.status === 'RETRYING') return '解析暂时中断，正在等待重试。' + (video.error_message || '')
   if (video.status === 'PAUSED') return '视频解析已暂停。'
   const stage = stages[video.current_stage || ''] || '正在解析视频'
   return (
@@ -28,7 +30,7 @@ function pendingText(m: StoredMessage, videos: Video[]) {
   const targets = videos.filter((v) => ids.includes(v.task_id))
   const ready =
     ids.length > 0 && targets.length === ids.length && targets.every((v) => v.status === 'READY')
-  const lead = ready ? '视频已解析完成。' : ''
+  const lead = ready ? (targets.some(v => v.error_message) ? '视频已处理，部分资料不完整。' : '视频已解析完成。') : ''
   if (m.status === 'FAILED') {
     const failed = targets.find((v) => v.status === 'FAILED' || v.status === 'CANCELLED')
     if (failed) return progressText(failed)
@@ -50,7 +52,9 @@ function pendingText(m: StoredMessage, videos: Video[]) {
 }
 
 function receipt(m: StoredMessage, videos: Video[]) {
-  const status = videos.find(v => v.task_id === m.task_ids?.[0])?.status ?? m.upload_status
+  const video = videos.find(v => v.task_id === m.task_ids?.[0])
+  const status = video?.status ?? m.upload_status
+  if (video && ['READY', 'FAILED', 'RETRYING', 'CANCELLED'].includes(video.status)) return progressText(video)
   if (status === 'READY') return '视频已解析完成。'
   if (status === 'FAILED') return '视频解析失败，请检查视频来源后重新提交。'
   if (status === 'CANCELLED') return '视频解析已取消。'

@@ -51,6 +51,34 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(read("a"), "a")
         self.assertEqual(len(calls), 2)
 
+    def test_frame_invalidation_during_inflight_read(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        from videomind.runtime.resources import turn_cache
+
+        started, release = Event(), Event()
+        calls = []
+
+        @turn_cache
+        def read(query):
+            calls.append(query)
+            if len(calls) == 1:
+                started.set()
+                release.wait(3)
+                return "旧字幕"
+            return "新画面"
+
+        with ThreadPoolExecutor(1) as pool:
+            old = pool.submit(read, "同一片段")
+            self.assertTrue(started.wait(2))
+            read.cache_clear()
+            self.assertEqual(read("同一片段"), "新画面")
+            release.set()
+            self.assertEqual(old.result(), "旧字幕")
+            self.assertEqual(read("同一片段"), "新画面")
+            self.assertEqual(len(calls), 2)
+
     def test_failed_read_can_recover_and_turns_are_isolated(self):
         from videomind.runtime.resources import turn_cache
 
@@ -91,6 +119,35 @@ except CapacityTimeout:
             subprocess.run(
                 [sys.executable, "-c", program, str(cache.ROOT)], timeout=10, check=True
             )
+
+    def test_reserved_calls_are_protected_even_after_tool_binding(self):
+        raw = Mock()
+        raw.invoke.return_value = raw.bind_tools.return_value.invoke.return_value = AIMessage(content="ok")
+        parent = MeteredModel(raw, Usage(3))
+        child = MeteredModel(raw, parent.usage)
+        child.reserve = 2
+        bound = child.bind_tools([{"name":"read"}])
+        bound.invoke([])
+        self.assertEqual(bound.remaining, 0)
+        with self.assertRaises(ValueError):
+            child.invoke([])
+        self.assertEqual(parent.remaining, 2)
+        parent.invoke([], stage="synthesis")
+        parent.invoke([], stage="synthesis_review")
+        self.assertEqual(parent.remaining, 0)
+
+    def test_resumed_turn_never_restarts_clock_or_call_cap(self):
+        from videomind.runtime.model import ModelDeadline
+
+        with patch.dict(os.environ, VIDEOMIND_MODEL_TURN_SECONDS="10", VIDEOMIND_MAX_CALLS="12"):
+            raw = Mock()
+            usage = Usage.for_turn({"limit": 6, "calls": 3, "duration_ms": 10001})
+            model = MeteredModel(raw, usage)
+            self.assertEqual(usage.limit, 6)
+            with self.assertRaises(ModelDeadline):
+                model.invoke([])
+            self.assertEqual(usage.calls, 3)
+            raw.invoke.assert_not_called()
 
     def test_bounded_retry_counts_attempts(self):
         raw = Mock()

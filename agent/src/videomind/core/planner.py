@@ -7,7 +7,9 @@ from dataclasses import dataclass, replace
 from langchain_core.messages import HumanMessage, SystemMessage
 from openai import OpenAIError
 
+from videomind.context.session import VideoNotice, duration_answer
 from videomind.core import prompts
+from videomind.core.constraints import OutputLimits, question_parts, question_text
 from videomind.runtime.model import MeteredModel, invoke_at
 from videomind.runtime.telemetry import report
 from videomind.utils import parse
@@ -46,19 +48,19 @@ class TurnPlan:
     show_times: bool = False
     recheck: bool = False
     per_video: tuple[str, ...] = ()
+    dimensions: tuple[str, ...] = ()
+    inventory: bool = False
 
     @property
     def route(self):
-        if self.mode in {"history", "visualization", "reasoning"}:
-            return self.mode
-        if self.mode == "operation":
-            return "operation"
+        """五条执行路径。mode 保留回答风格、取证和操作权限的差异。"""
+        if self.mode == "visualization":
+            return "visualization"
         if self.targets or self.mode in {"compare", "structure"}:
             return "compare"
-        if self.mode == "chat" or (self.mode == "knowledge" and not self.query):
-            return "chat"
-        return "video"
-
+        if self.mode in {"history", "reasoning", "chat"} or (self.mode == "knowledge" and not self.query):
+            return "conversation"
+        return "summary" if self.mode == "summary" else "video"
 
     @property
     def conversational(self):
@@ -73,13 +75,85 @@ class TurnPlan:
         return self.conversational or self.general
 
 
+_ORDINAL = r"(?:[1-9]\d?|[一二三四五六七八九十])"
+_VIDEO_REF = re.compile(
+    rf"第({_ORDINAL}(?:\s*[个段部条]?\s*(?:和|与|、|及|跟)\s*第?\s*{_ORDINAL})*\s*[个段部条]?视频)"
+    rf"|第({_ORDINAL}(?:\s*[段部]\s*(?:和|与|、|及|跟)\s*第?\s*{_ORDINAL})*)\s*[段部](?![落分])"
+    rf"|视频([一二三四五六七八九十])(?!共|起|直|样|定|点|下|半|部分|分|秒|小时|[一二三四五六七八九十])"
+    r"|(?:视频|\bvideos?)\s*#?([1-9]\d?(?:(?:\s*(?:和|与|、|及|and|&)\s*)[1-9]\d?)*)"
+    r"(?![\d.:：分秒])", re.IGNORECASE,
+)
+_CN_ORDINAL = {ch: i for i, ch in enumerate("一二三四五六七八九十", 1)}
+
+
+def collective_count(text, total):
+    """识别“这三段视频 / 这几个视频 / 上述视频”这类整体指代，返回指代数量。"""
+    match = re.search(
+        r"(?:这|上述|前面?|以上)\s*([一两二三四五六七八九十\d几些]*)\s*[个段部]?\s*视频", text
+    )
+    if match:
+        raw = match[1]
+    else:
+        match = re.search(r"(?:这|上述|前面?)\s*([两三])\s*[段部](?!分)", text)
+        if not match:
+            return None
+        raw = match[1]
+    if raw in ("", "几", "些"):
+        return total
+    if raw.isdecimal():
+        return int(raw)
+    if len(raw) == 1 and raw in _CN_ORDINAL:
+        return _CN_ORDINAL[raw]
+    return None
+
+
 def explicit_targets(text):
-    """只解析显式会话编号，隐含目标由规划器选择。"""
+    """只解析绑定到“视频”的编号，跳过时间、章节与例题序号。"""
     ids = []
-    for match in re.finditer(r"(?:视频|\bvideos?)\s*#?([1-9]\d?(?:(?:\s*(?:和|与|、|及|and|&)\s*)[1-9]\d?)*)"
-                             r"(?![\d.:：分秒])", text, re.IGNORECASE):
-        ids.extend(map(int, re.findall(r"\d+", match[1])))
+    for match in _VIDEO_REF.finditer(text):
+        for number in re.findall(_ORDINAL, match[match.lastindex]):
+            ids.append(int(number) if number.isdecimal() else "一二三四五六七八九十".index(number) + 1)
     return tuple(dict.fromkeys(ids))
+
+
+_CURRENT_REF = re.compile(r"(?:这[段个部条]|当前|选中[的]?)视频|本片|这段片子|\b(?:this|current|selected) video\b", re.IGNORECASE)
+_OTHER_REF = re.compile(
+    r"另[一外]|其他视频|其余视频|上[个部段]视频|两[段个部]视频|这[几些]个?视频|"
+    r"\b(?:other|previous|both) videos?\b", re.IGNORECASE
+)
+
+
+def single_reference(question, named=None):
+    """返回用户明确指向的单片编号，0 表示当前片，None 表示未指定或多个目标。"""
+    named = explicit_targets(question) if named is None else named
+    current = _CURRENT_REF.search(question)
+    if len(named) > 1 or (current and named) or _OTHER_REF.search(question):
+        return None
+    if named:
+        return named[0]
+    return 0 if current else None
+
+
+def duration_check(question, ctx):
+    """仅匹配单一时长比较，不把播放定位、复合提问当成总时长。"""
+    text = re.sub(r"\s+", "", question)
+    match = re.fullmatch(
+        r"(?:这[个段部条]?|当前|第[一二三四五六七八九十1-9][个段部条]?)?视频(?:比|是否比)"
+        r"(\d{1,5})(分钟|秒|小时)(?:还|更)?(长|短)(?:吗|[，,]对吗)?[？?。]?"
+        r"(?:请(?:给我|说明|给出)?实际时长(?:并直接判断)?[。]?)?", text)
+    if not match or not ctx.current_video_id:
+        return None
+    target = explicit_targets(text)
+    if target and target[0] > len(ctx.videos()):
+        return "当前会话没有这个编号的视频，请检查视频列表。"
+    row = ctx.select(str(target[0]) if target else "")
+    if not row.duration_ms:
+        return "视频时长尚未探测完成，暂时无法比较。"
+    number, unit, direction = match.groups()
+    delta = row.duration_ms - int(number) * {"小时":3600000, "分钟":60000, "秒":1000}[unit]
+    actual = "长" if delta > 0 else "短" if delta < 0 else "相等"
+    relation = f"比{number}{unit}{actual}" if delta else f"等于{number}{unit}"
+    return f"{'是' if direction == actual else '不是'}，{duration_answer(row)}，{relation}。"
 
 
 INTENT_MODES = ["history", "visualization", "reasoning", "operation", "structure", "compare", "standard", "chat", "feedback", "knowledge", "extension", "advice", "opinion", "fact", "visual", "summary"]
@@ -91,6 +165,7 @@ INTENT_FORMAT = {
             "type": "object", "additionalProperties": False,
             "properties": {
                 "point": {"type":"string","description":"原文明确指定的单个视频回放时间，如 2分10秒、01:40、3分钟。非定位、计算用量、多个时间点或范围填空字符串"},
+                "inventory": {"type":"boolean","description":"只问有哪些资料通道及其覆盖情况，不涉及具体内容时为真"},
                 "show_times": {"type":"boolean","description":"明确要求提供回看位置或时间标注"},
                 "recheck": {"type":"boolean"},
                 "inherit_comparison": {"type":"boolean"},
@@ -108,7 +183,7 @@ INTENT_FORMAT = {
                 "topic": {"type": "string"},
                 "targets": {"type": "array", "items": {"type": "integer"}},
             },
-            "required": ["point","show_times","recheck","inherit_comparison","history_position", "history_role", "mode", "subject", "query", "video", "compact", "targets", "topic", "basis", "case_detail", "premise", "reference"],
+            "required": ["point","inventory","show_times","recheck","inherit_comparison","history_position", "history_role", "mode", "subject", "query", "video", "compact", "targets", "topic", "basis", "case_detail", "premise", "reference"],
         },
     },
 }
@@ -124,8 +199,10 @@ def _comparison_schema():
                   "properties": {"video": {"type": "integer"}, "question": {"type": "string"}},
                   "required": ["video", "question"]},
     }
-    extended = {**schema, "properties": {**schema["properties"], "per_video": questions},
-                "required": [*schema["required"], "per_video"]}
+    dimensions = {"type":"array", "items":{"type":"string"},
+                  "description":"用户原文中要求逐片核实的维度，按优先级排列，不含视频名或编号"}
+    extended = {**schema, "properties": {**schema["properties"], "per_video": questions, "dimensions": dimensions},
+                "required": [*schema["required"], "per_video", "dimensions"]}
     return {**INTENT_FORMAT, "json_schema": {**base, "schema": extended}}
 
 
@@ -135,6 +212,11 @@ COMPARISON_FORMAT = _comparison_schema()
 def exact_history(question):
     """显式序号按本会话历史定位，避免模型把本轮输入当作第一轮。"""
     text = re.sub(r"\s+", "", question)
+    if re.fullmatch(
+        r"(?:请)?(?:复述|重复)?我(?:刚才|上次|上一轮|之前)(?:让|请)你(?:做的是什么|做什么|做了什么|干什么)"
+        r"[？?，,。]?(?:只(?:复述|重复)我的(?:要求|问题|请求))?[。]?", text
+    ):
+        return -1
     match = re.fullmatch(
         r"(?:请|请你)?(?:告诉我|复述|重复|回顾)?(?:我(?:刚才|之前|最初)?(?:问你|问过你|问|提出)?的?)?"
         r"(第[一二三四五六七八九十]|第[1-9][0-9]{0,4}|上|上一)(?:个|次|条|轮)?(问题|提问)"
@@ -147,12 +229,63 @@ def exact_history(question):
     return int(ordinal[1:]) if ordinal[1:].isdigit() else "一二三四五六七八九十".index(ordinal[1:]) + 1
 
 
-def plan_turn(model, question, messages, *, comparison=None, videos=()):
+@dataclass(frozen=True)
+class TurnInput:
+    """每个根问题或子题独立解析一次；历史和模型不能扩展用户明确限定的范围。"""
+    original: str
+    text: str
+    limits: OutputLimits
+    named: tuple[int, ...]
+    focus: int | None
+    exclusive: bool
+    clocks: tuple[re.Match[str], ...]
+    prefix: str
+    items: tuple[str, ...]
+    checklist: tuple[str, ...]
+
+    @classmethod
+    def read(cls, question):
+        text = question_text(question)
+        named = explicit_targets(text)
+        focus = single_reference(text, named)
+        exclusive = focus is not None and bool(re.search(
+            r"(?:只|仅)(?:看|查|按|依据|根据|针对|分析|限|限定|以)|限于|不要看其他|"
+            r"\bonly\b|\bexclusively\b", text, re.IGNORECASE))
+        prefix, parts = split_questions(text)
+        return cls(question, text, OutputLimits.read(text), named, focus, exclusive,
+                   tuple(CLOCK.finditer(text)), prefix, tuple(parts),
+                   tuple(parts or question_parts(text)))
+
+    def scope(self, ctx, videos):
+        if not ctx.pinned and self.focus and self.focus <= len(videos):
+            return [videos[self.focus - 1].id]
+        return ctx.scope()
+
+    def bind(self, plan, ctx, videos):
+        """约束普通请求与后台续答。版本变化时拒绝使用旧清单中的位置编号。"""
+        if (plan.per_video or plan.targets or self.focus is not None) and (
+                [(r.id,r.task_id) for r in videos] != [(r.id,r.task_id) for r in ctx.videos()]):
+            raise VideoNotice("会话中的视频任务已变化，请重新提问。")
+        if ctx.pinned:
+            if plan.mode not in {"standard","fact","summary","visual","visualization"} or plan.targets:
+                return TurnPlan()
+            return replace(plan, video=str(ctx.current_video_id))
+        if self.focus is not None and (self.exclusive or plan.route in {"video","summary","visualization"}):
+            if self.focus > len(videos) or (not self.focus and not ctx.current_video_id):
+                raise VideoNotice("当前会话没有这个编号的视频，请检查视频列表。")
+            ctx.requested_video = videos[self.focus-1].id if self.focus else ctx.current_video_id
+            if self.exclusive and plan.route == "compare":
+                plan = TurnPlan("fact", query=self.text[:160], basis="video")
+            return replace(plan, video=str(ctx.requested_video))
+        return plan
+
+
+def plan_turn(model, question, messages, *, comparison=None, videos=(), request=None):
     """在给模型工具之前区分对话、延伸请求和取证。只接收当前上下文内的近期问答。"""
-    if position := exact_history(question):
-        return TurnPlan("history", history_position=position)
     if not isinstance(model, MeteredModel) or model.remaining < 5:
         return TurnPlan()
+    request = request or TurnInput.read(question)
+    question = request.text
     recent = [
         {"role": m.type, "text": m.content[:750],
          "video_evidence": m.additional_kwargs.get("grounded", False)}
@@ -160,19 +293,71 @@ def plan_turn(model, question, messages, *, comparison=None, videos=()):
         if (m.id or "").startswith(("vm-q-", "vm-a-")) and isinstance(m.content, str)
     ][-8:]
     payload = {"videos": messages[1].content[:1200], "recent": recent, "question": question}
+    focus = request.focus
+    if focus is not None:
+        comparison = None
+        payload["single_video"] = focus or "current"
     if comparison:
         payload["comparison_history"] = comparison
     multi = len(videos) > 1
     prompt = prompts.PLAN_TURN + (prompts.INLINE_COMPARISON if multi else "")
     data = _request_plan(model, prompt, payload, "intent", COMPARISON_FORMAT if multi else INTENT_FORMAT)
-    named = explicit_targets(question)
+    named = request.named
+    if (data.get("inherit_comparison") is True and not comparison and not named
+            and data.get("mode") == "compare" and not re.search(r"比较|对比|共同点|区别|几段|全部|所有|compare|versus", question, re.IGNORECASE)):
+        data.update(mode="fact", basis="video", video=0, targets=[], query=question[:160],
+                    premise="", topic="", subject="")
+    if focus is not None and data.get("basis") != "detached":
+        data.update(video=focus, targets=[], inherit_comparison=False)
+        if data.get("mode") in ("compare", "structure"):
+            data.update(mode="fact" if data["mode"] == "compare" else "summary", basis="video",
+                        query=question[:160], premise="", topic="", subject="")
+        if data.get("mode") in ("fact", "standard", "visual") and VISUAL_QUESTION.search(question):
+            data.update(mode="visual", basis="video")
+    attribution = bool(re.search(
+        r"(?:是不是|是否|有没有)[^。！？?？]{0,16}(?:提到|说过|提过|讲到|测过|测试过|出现|包含)",
+        question))
+    if multi and not request.exclusive and focus is not None and focus <= len(videos) and attribution and data.get("basis") != "detached" \
+            and data.get("mode") in ("fact", "standard", "visual", "compare"):
+        # “第N段里是不是提到 X”需要核对其余视频才能纠正归属，不能只看第 N 段。
+        data.update(mode="compare", video=0, targets=list(range(1, len(videos) + 1)),
+                    inherit_comparison=False)
+        focus = None
     if comparison and data.get("inherit_comparison") is True and not named and data.get("mode") in ("compare", "structure"):
         data["targets"] = comparison["targets"]
     recheck = data.get("recheck") is True and data.get("basis") != "detached"
     if recheck and data.get("mode") in ("feedback", "chat", "standard", "knowledge", "fact"):
         data.update(mode="fact", basis="video", show_times=True)
-    plan = replace(_normalize_plan(data, question, recent), recheck=recheck)
+    plan = replace(_normalize_plan(data, question, recent, named), recheck=recheck)
+    # 全部视频的逐片概括不应受当前选中项或不完整的模型编号列表影响。
+    if multi and focus is None and not named and not re.search(r"前[一二三四五六七八九十\d]+[个部段]|其中|任选", question):
+        n = collective_count(question, len(videos))
+        if n == len(videos) and plan.mode in {"standard", "summary", "compare", "structure", "advice", "fact", "visual"}:
+            overview = plan.mode == "summary" or (
+                "分别" in question and re.search(r"概括|介绍|总结", question)
+                and not re.search(r"共同|不同|对比|比较|区别|建议|选择", question))
+            plan = replace(plan, mode="summary" if overview else "compare",
+                           compact=plan.compact or "一句话" in question,
+                           targets=tuple(range(1, n+1)))
+    if not plan.targets and plan.mode in {"standard", "fact", "visual", "summary"}:
+        clocks = request.clocks
+        spatial = request.limits.spatial
+        if spatial and not plan.targets and plan.mode != "summary":
+            plan = replace(plan, mode="visual", point=None if len(clocks)>1 else plan.point)
+        if len(clocks) == 2 and re.search(r"屏幕|画面|对话框|界面|按钮", question):
+            plan = replace(plan, mode="visual", point=None)
+        if len(clocks) == 1 and (plan.mode == "visual" or re.search(
+                r"相对|摆放|落在|手里|可见|位置关系|动作|画面|屏幕", question)):
+            plan = replace(plan, mode="visual", point=_point(clocks[0][0], question))
+        if request.limits.periods and not clocks:
+            plan = replace(plan, mode="standard", basis="video", query=plan.query or question,
+                           show_times=True, point=None)
     if multi and plan.route == "compare" and plan.mode != "summary":
+        dimensions = data.get("dimensions")
+        if isinstance(dimensions, list):
+            labels = dict.fromkeys(k.strip() for k in dimensions if isinstance(k, str)
+                                   and 2 <= len(k.strip()) <= 24 and k.strip() in question)
+            plan = replace(plan, dimensions=tuple(labels)[:6])
         queries = comparison_plan({"comparison": data.get("per_video")}, videos)
         if queries and set(queries) == set(plan.targets):
             plan = replace(plan, per_video=tuple(queries[n] for n in plan.targets))
@@ -180,13 +365,13 @@ def plan_turn(model, question, messages, *, comparison=None, videos=()):
         moment = re.search(r"(?<![0-9])([0-9]+(?:分[0-9]+)?秒)(?:左右|附近|时|处)", question)
         if moment and re.search(r"工具|动作|手里|正在做|画面|屏幕|按钮", question):
             plan = replace(plan, mode="visual", point=_point(moment[1], question))
-        if re.search(r"菜单上|实际点击|屏幕上写", question):
+        if request.limits.toolbar:
             plan = replace(plan, mode="visual")
-    if plan.route in ("video", "operation") and not plan.targets:
+    if plan.route == "video" and not plan.targets:
         offsets = re.findall(r"第\s*[0-9]{1,5}\s*(?:分钟|秒)(?:\s*[0-9]+秒)?", question)
         if len(offsets) == 1 and ("视频" in question or "画面" in question):
             plan = replace(plan, point=_point(offsets[0], question))
-    return plan
+    return replace(plan, inventory=data.get("inventory") is True and not plan.targets)
 
 
 def _request_plan(model, prompt, payload, stage="plan", schema=None):
@@ -214,7 +399,7 @@ def _point(raw, question):
     return None
 
 
-def _normalize_plan(data, question, recent):
+def _normalize_plan(data, question, recent, named=None):
     subject = data.get("subject", "")
     if not isinstance(subject, str):
         subject = ""
@@ -253,19 +438,24 @@ def _normalize_plan(data, question, recent):
         targets = ()
     if mode == "operation":
         return TurnPlan("operation", point=_point(data.get("point"), question))
-    explicit = explicit_targets(question)
+    explicit = explicit_targets(question) if named is None else named
+    if len(explicit) == 1 and mode not in {"compare", "structure"}:
+        targets = ()
     if len(explicit) >= 2 and (mode != "standard" or targets):
         targets = explicit
     if len(targets) >= 2:
         return TurnPlan("summary" if mode == "summary" else "compare",
                         query=query[:240], targets=targets, compact=data.get("compact") is True,
                         timeline=mode == "structure")
-    if mode in {"compare", "structure"}:
-        return TurnPlan(mode, query=query, timeline=mode == "structure")
+    if mode == "compare":
+        return TurnPlan(mode, query=query)
+    ordered = mode == "structure"
+    if ordered:
+        mode = "summary"
     if basis == "video" and mode in {"knowledge", "chat"}:
         mode = "fact"
     reference = data.get("reference")
-    if mode in {"summary", "fact", "extension", "opinion", "advice", "visual"}:
+    if mode in {"summary", "fact", "extension", "opinion", "advice", "visual", "standard"}:
         if len(explicit) == 1:
             video = explicit[0]
         elif video and (not isinstance(reference, str) or not reference.strip()
@@ -280,7 +470,7 @@ def _normalize_plan(data, question, recent):
     if mode in {"knowledge", "chat"}:
         return TurnPlan(mode, subject=subject, premise=premise if basis == "dialogue" else "", basis=basis or "")
     if mode == "summary":
-        return TurnPlan(mode, video=str(video) if video else "", compact=data.get("compact") is True)
+        return TurnPlan(mode, video=str(video) if video else "", compact=data.get("compact") is True, timeline=ordered)
     if mode == "extension":
         mode = "knowledge"
         query = query.strip() or question
@@ -288,6 +478,8 @@ def _normalize_plan(data, question, recent):
         query = query.strip() or question
         if subject and subject not in query:
             query = subject[:60] + " " + query
+    if mode == "standard" and basis == "video":
+        query = query.strip() or question
     if mode in {"opinion", "fact"} and not query.strip():
         query = question
     topic = data.get("topic", "")
@@ -317,6 +509,7 @@ def same_request(parts, question):
 
 def split_questions(text):
     """优先保留用户原有编号和公共题干，避免把小数、链接拆开。"""
+    text = question_text(text)
     marks = list(NUMBERED.finditer(text))
     if len(marks) > 1 and all(int(m[1]) == i for i, m in enumerate(marks, int(marks[0][1]))):
         prefix = text[: marks[0].start()].strip()
@@ -380,6 +573,13 @@ def comparison_plan(data, videos):
     return plan
 
 
+def _named_targets(context, question):
+    request = getattr(context, "request", None)
+    if isinstance(request, TurnInput) and request.original == question:
+        return request.named
+    return explicit_targets(question_text(question))
+
+
 def parse_plan(content, question, context):
     """普通回复没有计划。空比较字典表示目标无效，需要模型重新选择。"""
     try:
@@ -388,7 +588,7 @@ def parse_plan(content, question, context):
         return [], None
     if "comparison" in data:
         targets = comparison_plan(data, context.videos())
-        named = explicit_targets(question)
+        named = _named_targets(context, question)
         if len(named) >= 2:
             if set(named) != set(targets):
                 return [], {}
@@ -424,7 +624,7 @@ def plan_parallel_reads(model, context, calls):
         return {}
     videos = context.videos()
     targets = [n for n, v in enumerate(videos, 1) if v.id in ids]
-    named = explicit_targets(context.question)
+    named = _named_targets(context, context.question)
     if len(named) >= 2 and not summaries:
         if max(named) > len(videos):
             return {}
@@ -457,11 +657,18 @@ def plan_comparison(model, question, videos, targets, *, summaries=False, bound=
     return {n: plan[n] for n in titles} if set(plan) == set(titles) else {}
 
 
+def indexed_facts(facts):
+    """按来源单独编号，补查后重新生成，不允许把别片的行号当作本片证据。"""
+    return {n: {i: line for i, line in enumerate(
+        dict.fromkeys(line.strip() for line in text.splitlines() if line.strip()), 1
+    )} for n, text in facts.items()}
+
+
 def missing_facts(model, question, titles, facts, *, draft=None):
     """比较前检查用户要求的事实维度。每片最多补查一个缺口，不追加新主题。"""
     if isinstance(model, MeteredModel) and model.remaining < 5:
         return {}
-    payload = {"request": question, "titles": titles, "verified": facts}
+    payload = {"request": question, "titles": titles, "verified": indexed_facts(facts)}
     propose = draft is not None and set(titles) == set(facts)
     try:
         report("verify")
@@ -470,7 +677,7 @@ def missing_facts(model, question, titles, facts, *, draft=None):
             "gaps",
             [
                 SystemMessage(content=prompts.CHECK_GAPS + (prompts.PROPOSE_IF_COMPLETE if propose else "")),
-                HumanMessage(content=json.dumps(payload, ensure_ascii=False)),
+                HumanMessage(content=json.dumps(payload, ensure_ascii=False, separators=(",",":"))),
             ],
         )
         decision = parse(raw.content)
@@ -532,11 +739,11 @@ class ItemPlan:
         if row:
             hint = parent.resume_hint + f"\n限定视频 {options['video']}，本题独立取证，别讨论其他视频。"
         if comparison:
-            hint += "只提取本片事实，按比较维度分条，写明对象、条件和单位。区分实测、转述与推测，专名不确定时省略。"
+            hint += "只提取本片事实，每条按“维度：事实”写明对象、条件和单位，维度沿用提问原词。区分实测、转述与推测，专名不确定时省略。每个维度先给最关键的一条短结论，不列无关参数。若问时长，区分中途进度、完成与后续阶段，subject 用原句中该阶段的原词。"
         if options.get("visual") is True:
             hint += "\n需要视觉证据。优先指定时刻，未给时间先从相应讲解段定位画面。若标签缺失，检查更早或更晚的相关帧。遇到讲解方法切换，选择切换后稳定的画面，区分新旧标注。"
         else:
-            hint += "\n优先使用字幕或已有OCR；已有充分依据就直接回答，不要额外抽帧。"
+            hint += "\n优先核对字幕与已有OCR，足够时不再抽帧。口述缺少数值而测试画面可能有表格时，在本片已定位的测试段内调用 get_frames 核对，禁止凭字幕缺失断言未测。"
         hint += f"\n本题最多 {allowance} 帧。只答本题，不附带背景、其他题的答案、引文或时间数字，时间由程序添加。避免重复查证。"
         if not comparison:
             hint += "优先一两句，仅答本题，不要扩展。资料里的公式、例题或代码属于事实，用 claims。若用户要求自行推导，再使用 knowledge。"

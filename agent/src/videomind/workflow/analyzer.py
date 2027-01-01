@@ -9,6 +9,7 @@ from pathlib import Path
 
 from videomind.config import setting
 from videomind.storage.repositories import SegmentRepository, VideoRepository
+from videomind.utils import sample
 from videomind.video.media import Cue
 from videomind.video.online import OnlineVideo
 from videomind.video.transcription import REQUEST_SECONDS
@@ -59,7 +60,16 @@ def _preview(path, start, length):
 
 
 def _distance(a, b):
-    return sum(abs(x - y) for x, y in zip(a, b, strict=True)) / len(a)
+    changes = [abs(x-y) for x,y in zip(a,b,strict=True)]
+    global_change = sum(changes) / len(changes)
+    if len(changes) != 32 * 18 * 3 or global_change >= 7:
+        return global_change
+    # 全局均值会淹没手部、工具等局部变化。4×3 像素区域必须有持续的明显变化。
+    peak = max(
+        sum(sum(changes[k:k+12]) for k in (base, base+96, base+192)) / 36
+        for band in range(0, len(changes), 288) for base in range(band, band+96, 12)
+    )
+    return max(global_change, peak * 0.25)
 
 
 def _select(previews, origin, gaps, limit):
@@ -83,8 +93,12 @@ def _select(previews, origin, gaps, limit):
     if not samples:
         return []
     samples = [run[len(run) // 2] for run in samples]
-    chosen = [samples[0]]
-    nearest = {t: float("inf") for t, _ in samples}
+    # 跨语音区间分别留一个代表帧，即使两处背景相似也不能合并。
+    windows = [[entry for entry in samples if left <= entry[0]*1000 < right] for left,right in gaps]
+    # 预算不足时先覆盖不同区间。单区间有密集动作时优先覆盖不同时间段。
+    chosen = sample([entries[0] for entries in windows if entries], limit)
+    nearest = {t: min((_distance(image, prev) for _, prev in chosen[:-1]), default=float("inf"))
+               for t, image in samples}
     while len(chosen) < limit:
         candidates = []
         for t, image in samples:
@@ -96,12 +110,41 @@ def _select(previews, origin, gaps, limit):
                 continue
             diff = nearest[t] = min(nearest[t], _distance(image, chosen[-1][1]))
             if diff >= 7:
-                candidates.append((diff * min(1, spacing / 8), spacing, t, image))
+                window = next((a,b) for a,b in gaps if a <= t*1000 < b)
+                a,b = window
+                bins = max(1, round(limit * (b-a) / sum(right-left for left,right in gaps)))
+                width = (b-a) / bins
+                bucket = int((t*1000-a) / width)
+                covered = any(a <= prev*1000 < b and int((prev*1000-a)/width) == bucket
+                              for prev,_ in chosen)
+                diversity = min(diff, 40) * min(1, spacing / 8)
+                candidates.append((not covered, diversity, spacing, t, image))
         if not candidates:
             break
-        _, _, t, image = max(candidates)
+        _, _, _, t, image = max(candidates)
         chosen.append((t, image))
     return sorted(t for t, _ in chosen)
+
+
+def visual_timeline(rows, duration_ms, limit=10):
+    """按实际时间分布选画面，保留同帧 OCR 和少量 ASR，不把短转写当成完整解说。"""
+    frames = [r for r in rows if r[1] == "FRAME_DESCRIPTION"]
+    if not frames or any(r[1] == "SUBTITLE" for r in rows):
+        return None
+    speech = [r for r in rows if r[1] == "ASR"]
+    if speech and (not duration_ms or len(speech) > 8 or sum(len(r[4]) for r in speech) > 160
+                   or sum(max(0, r[3]-r[2]) for r in speech) > duration_ms * 0.12):
+        return None
+    frames.sort(key=lambda r: r[2])
+    picked = [frames[0]]
+    if limit > 1 and frames[-1][2] != frames[0][2]:
+        picked.append(frames[-1])
+    remaining = {r[2]:r for r in frames if r[2] not in (frames[0][2], frames[-1][2])}
+    while remaining and len(picked) < limit:
+        t = max(remaining, key=lambda t: min(abs(t-r[2]) for r in picked))
+        picked.append(remaining.pop(t))
+    times = {r[2] for r in picked}
+    return sorted([*picked, *speech, *(r for r in rows if r[1] == "OCR" and r[2] in times)], key=lambda r:r[2])
 
 
 def visual_samples(cues, start_ms, end_ms, source=None):
@@ -188,11 +231,11 @@ class ScreenText(str):
     """纯 OCR 观察。保留字符串接口，但不能升级为视觉描述。"""
 
 
-def frame_evidence(row, times, *, toolbar=False):
+def frame_evidence(row, times, *, toolbar=False, spatial=False):
     """按需采集画面，将描述和 OCR 分开存储、建索引。"""
     video = VideoRepository().get(row.id)
     segments = SegmentRepository()
-    for t, path, description, ocr in analyze_frames(video, times, interactive=True, toolbar=toolbar):
+    for t, path, description, ocr in analyze_frames(video, times, interactive=True, toolbar=toolbar, spatial=spatial):
         ms = round(t * 1000)
         part = segments.part_for_time(row.task_id, ms)
         if part:

@@ -72,6 +72,113 @@ class EvidenceTests(unittest.TestCase):
         self.agent = VideoAgent(MeteredModel(self.model, Usage()), self.ctx)
         return self.agent.ask(question, memory=memory)
 
+    def test_history_request_reads_failed_user_turn_without_model(self):
+        from videomind.context.builder import History
+        memory = Mock(spec=History, before=None, store=Mock())
+        memory.store.history_text.return_value = "请按顺序整理旅行路线。"
+        self.agent = VideoAgent(MeteredModel(self.model, Usage()), self.ctx)
+        text = self.agent.ask("我刚才让你做的是什么？只复述我的要求。", memory=memory)
+        self.assertEqual(text, "请按顺序整理旅行路线。")
+        memory.store.history_text.assert_called_once_with(-1, "USER", None)
+        self.model.invoke.assert_not_called()
+
+    def test_duration_comparison_uses_metadata_only(self):
+        text = self.followup("这个视频比40分钟还长，对吗？请给我实际时长并直接判断。")
+        self.assertIn("00:00:30", text)
+        self.assertIn("短", text)
+        self.model.invoke.assert_not_called()
+        self.records.assert_not_called()
+
+    def test_chinese_video_numbers_take_precedence(self):
+        from videomind.core.planner import exact_history, explicit_targets
+        self.assertEqual(explicit_targets("第一和第三个视频有什么不同？"), (1, 3))
+        self.assertEqual(explicit_targets("视频二和视频三"), (2, 3))
+        self.assertEqual(explicit_targets("第二个视频主要在哪些场景实拍？"), (2,))
+        self.assertEqual(explicit_targets("视频一共多长？第一个例子是啥？"), ())
+        self.assertEqual(explicit_targets("第二段里原神测试的温度是多少？红米和 iQOO 呢？"), (2,))
+        self.assertEqual(explicit_targets("只比较第一段和第三段，它们对影像/拍照的看法有什么不同？"), (1, 3))
+        self.assertEqual(explicit_targets("第一段视频里是不是提到电池能量密度 910 瓦时每升？"), (1,))
+        self.assertEqual(explicit_targets("第一段落大意与第一部分内容"), ())
+        self.assertIsNone(exact_history("我刚才让你做的是什么？再给出建议。"))
+        self.calls.return_value = reply("最多20个连接", "S0001")
+        with patch("videomind.context.session.search", return_value=Mock(
+                hits=self.records.return_value, status="ok", ranks={})):
+            self.followup("第二个视频讲了什么参数？", {"mode": "fact", "video": 1, "query": "参数"},
+                          verdict("supported"))
+        self.assertEqual(self.agent.evidence[0]["video_id"], str(self.rows[1].id))
+
+    def test_standard_video_task_reads_before_answering(self):
+        self.calls.return_value = reply("最多20个连接", "S0001")
+        with patch("videomind.context.session.search", return_value=Mock(
+                hits=self.records.return_value, status="ok", ranks={})):
+            text = self.followup("按视频顺序列出操作清单。", {"mode":"standard", "basis":"video"},
+                                 verdict("supported"))
+        self.assertIn("20", text)
+        self.assertEqual(self.calls.call_count, 1)
+        self.records.assert_called_once()
+
+    def test_advice_keeps_only_approved_facts_when_analysis_fails(self):
+        claims = [{"answer":"最多20个连接", "sources":[{"id":"S0001"}]}]
+        with patch("videomind.context.session.search", return_value=Mock(
+                hits=self.records.return_value, status="ok", ranks={})):
+            text = self.followup("原配置是什么？给我建议", {"mode":"advice","query":"配置"},
+                                 {"claims": claims, "advice":"虚构建议A"},
+                                 {"facts":True,"analysis":False},
+                                 {"advice":"虚构建议B"}, {"facts":True,"analysis":False})
+        self.assertIn("20", text)
+        self.assertIn("部分", text)
+        self.assertNotIn("虚构", text)
+        self.assertEqual(len(self.agent.evidence), 1)
+        self.assertEqual(self.model.invoke.call_count, 5)
+
+    def test_mixed_claims_discard_invented_number_before_single_review(self):
+        self.calls.side_effect = [read("1"), AIMessage(content=json.dumps({"claims": [
+            {"answer": "最多20个连接", "sources": [{"id": "S0001"}]},
+            {"answer": "最多999个连接", "sources": [{"id": "S0001"}]},
+        ]}))]
+        text = self.agent.ask("连接池有哪些设置？")
+        self.assertIn("部分核实", text)
+        self.assertIn("20", text)
+        self.assertNotIn("999", text)
+        self.assertEqual(self.model.invoke.call_count, 1)
+        self.assertEqual(self.calls.call_count, 2)
+
+    def test_analysis_invalid_rewrite_retains_only_reviewed_facts(self):
+        with patch("videomind.context.session.search", return_value=Mock(
+                hits=self.records.return_value, status="ok", ranks={})):
+            text = self.followup("给我原配置和建议", {"mode":"advice","query":"配置"},
+                                 {"claims":[{"answer":"最多20个连接","sources":[{"id":"S0001"}]}],
+                                  "advice":"未经核准"},
+                                 {"facts":True,"analysis":False}, AIMessage(content="bad json"))
+        self.assertIn("20", text)
+        self.assertNotIn("未经核准", text)
+        self.assertEqual(len(self.agent.evidence), 1)
+
+    def test_single_requested_video_cannot_read_another(self):
+        self.ctx.requested_video = self.rows[1].id
+        self.assertEqual(self.ctx.select().id, self.rows[1].id)
+        with self.assertRaises(ValueError):
+            self.ctx.select("1")
+
+    def test_duration_equality_and_compound_request(self):
+        from videomind.core.planner import duration_check
+
+        self.assertIn("等于", duration_check("第二个视频比30秒长吗？", self.ctx))
+        self.assertIsNone(duration_check("这个视频比30秒长吗？还讲了什么？", self.ctx))
+        self.assertIn("没有", duration_check("第三个视频比30秒长吗？", self.ctx))
+
+    def test_visual_sampling_covers_both_halves_not_two_early_frames(self):
+        self.ctx.vision = True
+        self.ctx.touched.add(self.rows[0].id)
+        for n,t in enumerate([1000, 6000, 20000]):
+            self.ctx.refs[str(n)] = {"type":"FRAME_DESCRIPTION", "start_ms":t}
+        self.ctx.refs["speech"] = {"type":"ASR", "start_ms":6500}
+        executor = Mock()
+        from videomind.core.constraints import OutputLimits
+        periods=OutputLimits.read("前半段和后半段").ranges(self.rows[0].duration_ms)
+        self.agent._prefetch_visual_evidence(executor, [], periods)
+        self.assertEqual(executor.prefetch.call_args.args[0]["args"]["timestamps"], [1,20])
+
     def test_feedback_is_about_assistant_even_if_model_requests_frames(self):
         attempted = AIMessage(content="", tool_calls=[{
             "name": "get_frames", "id": "f1", "args": {"timestamps": [3]},
@@ -542,13 +649,14 @@ class EvidenceTests(unittest.TestCase):
             AIMessage(content='{"mode":"summary"}'),
             reply("去了火车站。", "S0001"),
             verdict("unsupported"),
+            AIMessage(content='{"ids":[]}'),
         ]
         memory = Mock(visible_turns=())
         memory.build.return_value = ([], "")
         with patch("videomind.core.tools.reviewed_summary", side_effect=SummaryValidationError()), \
                 self.assertRaisesRegex(ValueError, "未获取可核验"):
             generate_answer(self.agent, "按顺序整理实际去过的地方", memory)
-        self.assertEqual(self.model.invoke.call_count, 3)
+        self.assertEqual(self.model.invoke.call_count, 4)
         self.assertFalse(self.agent.evidence)
         self.assertFalse(self.ctx.summaries)
 
@@ -718,6 +826,74 @@ class EvidenceTests(unittest.TestCase):
             bind_frame(ref, invalid, refs)
             self.assertEqual(ref["id"], "S0001")
 
+    def test_half_labels_cannot_swap_verified_observations(self):
+        self.ctx.question = "前半段、后半段分别做什么？"
+        row = self.rows[0]
+        self.ctx.touched.add(row.id)
+        for key, time, value in (("F1", 2, "制砖"), ("F2", 22, "砌墙")):
+            self.ctx.seen[key] = Cue(key,time,time,value)
+            self.ctx.record(row,key,"FRAME",time*1000,time*1000)
+        self.ctx.visible = {"F1","F2"}
+        claims = [{"answer":"前半段砌墙","sources":[{"id":"F2"}]},
+                  {"answer":"后半段制砖","sources":[{"id":"F1"}]}]
+        with self.assertRaisesRegex(ValueError,"区间与引用时间不符"):
+            check_answer(self.model,self.ctx.question,{"claims":claims},self.ctx)
+
+    def test_spatial_claim_requires_direct_frame_not_screen_label(self):
+        from videomind.core.evidence import _source_checks
+
+        self.ctx.question = "瓶子相对位置如何？"
+        self.ctx.record(self.rows[0], "S1", "OCR", 1000, 1000)
+        seen = {"S1":Cue("S1", 1, 1, "瓶子")}
+        with self.assertRaisesRegex(ValueError, "空间位置"):
+            _source_checks(self.ctx, {"answer":"在右侧","sources":[{"id":"S1"}]}, seen, False)
+
+    def test_channel_inventory_does_not_claim_silence_from_sparse_asr(self):
+        self.records.return_value = [
+            (uuid4(),"ASR",0,500,"The."),
+            (uuid4(),"FRAME_DESCRIPTION",2000,2001,"有人在工作"),
+            (uuid4(),"OCR",2000,2001,"标签"),
+        ]
+        answer = self.followup("片中是否有人口头讲解？请把环境声、字幕和口述分开说明。",
+                               {"mode":"fact","query":"口述","inventory":True})
+        self.assertIn("无法据此确认",answer)
+        self.assertIn("环境声",answer)
+        self.assertIn("独立字幕",answer)
+        self.assertEqual(self.model.invoke.call_count,1)
+        self.calls.assert_not_called()
+        self.assertEqual({r["type"] for r in self.agent.evidence}, {"ASR","OCR","FRAME_DESCRIPTION"})
+
+    def test_protocol_error_is_not_repeated_until_step_limit(self):
+        bad = AIMessage(content="",invalid_tool_calls=[{"name":"bad","args":"{","id":"bad","error":"invalid"}])
+        self.calls.return_value = bad
+        result = self.agent.ask("核实视频")
+        self.assertEqual(self.calls.call_count,2)
+        self.assertFalse(self.agent.evidence)
+        self.assertNotIn("invalid",result)
+
+    def test_ambiguous_spatial_claim_uses_one_full_review(self):
+        from videomind.core.evidence import review
+
+        raw = Mock(model_name="qwen4-max",openai_api_base="https://dashscope.aliyuncs.com",extra_body=None)
+        raw.invoke.return_value = verdict("supported")
+        model = MeteredModel(raw,Usage(2))
+        data = [{"answer":"在坑边", "sources":[{"type":"FRAME","start_ms":1000,"excerpt":"砖位于坑边"}]}]
+        self.ctx.review_cache = {}
+        for _ in range(2):
+            review(model,"砖放在什么位置？",data,cache=self.ctx.review_cache)
+        self.assertEqual(raw.invoke.call_count,1)
+        self.assertNotIn("extra_body",raw.invoke.call_args.kwargs)
+
+    def test_timeout_after_retrieval_does_not_send_another_request(self):
+        from videomind.runtime.model import ModelDeadline
+
+        self.calls.side_effect = [read("1"), ModelDeadline("timeout")]
+        agent = VideoAgent(MeteredModel(self.model,Usage()),self.ctx)
+        agent.ask("采取了什么处理？")
+        self.assertEqual(self.calls.call_count,2)
+        self.model.invoke.assert_not_called()
+        self.assertFalse(agent.evidence)
+
     def test_frame_retry_must_be_verified_and_visible(self):
         row = self.rows[0]
         self.ctx.seen["F1"] = Cue("F1", 5, 5, "画面描述：桌子")
@@ -877,14 +1053,13 @@ class EvidenceTests(unittest.TestCase):
             read(""),
             reply("最多20个连接", "S0001"),
             read(""),
-            *[reply("允许重试", "S0001")] * 3,
+            *[reply("允许重试", "S0001")] * 2,
             read(""),
             reply("不允许重试", "S0001"),
         ]
         self.model.invoke.side_effect = [
             verdict("supported"),
             verdict("unsupported"),  # 同一份被拒绝的草稿不重复计费
-            AIMessage(content="{}"),  # 仅使用可见资料补证仍无解
             verdict("supported"),
             AIMessage(content='{"issues":[]}'),
         ]
@@ -892,7 +1067,8 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue(result.startswith("1. 最多20个连接\n2. 现有资料未能核实"))
         self.assertIn("\n3. 不允许重试", result)
         self.assertEqual([ref["item"] for ref in self.agent.evidence], [1, 3])
-        self.assertEqual(self.model.invoke.call_count, 5)
+        self.assertEqual(self.model.invoke.call_count, 4)
+        self.assertEqual(self.calls.call_count, 7)
         self.assertEqual(
             [call.args[1] for call in self.records.call_args_list],
             [self.rows[0].task_id] * 3,

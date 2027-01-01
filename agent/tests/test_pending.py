@@ -307,6 +307,49 @@ class PendingTests(unittest.TestCase):
         self.assertIn("00:00:00", notice["content"])
         self.assertEqual(len(self.chat.history()), 1)
 
+    def test_ordered_resume_is_scoped_verified_and_written_once(self):
+        video, task, _ = self.repo.register(self.session, str(uuid4()), "LOCAL", "旅行", "demo")
+        self.chat.current_video_id = video
+        self.chat.submitted_task = task
+        turn = self.chat.ask("按时间顺序整理博主实际去过的地方。")
+        self.assertEqual(turn.wait_status, "WAITING_FOR_VIDEO")
+        self.repo.register(self.session, str(uuid4()), "LOCAL", "另一部视频", "demo")
+        for n, text in enumerate(("先到开元寺。", "随后去钟楼。")):
+            part = PartRepository().create(task, video, n, n*90000, (n+1)*90000, status="READY")
+            SegmentRepository().create(video, "SUBTITLE", n*90000, n*90000+9000, text, part_id=part)
+        self.repo.update(task, status="READY", total_parts=2, completed_parts=2)
+        self.chat.model.invoke.side_effect = [
+            AIMessage(content='{"mode":"structure","basis":"video"}'),
+            AIMessage(content='{"claims":[{"answer":"随后去钟楼。","sources":[{"id":"S0002"}]},'
+                              '{"answer":"未发生的计划。","sources":[{"id":"S9999"}]},'
+                              '{"answer":"先到开元寺。","sources":[{"id":"S0001"}]}]}'),
+            AIMessage(content='{"verdict":"supported"}'),
+        ]
+        resume.scan(lambda req: resume.answer(req, lambda: self.chat.model))
+        resume.scan(Mock(side_effect=AssertionError("重复续答")))
+        result, = self.results()
+        self.assertEqual(result["status"], "COMPLETED")
+        self.assertEqual(result["turn_id"], turn.turn_id)
+        self.assertLess(result["content"].index("开元寺"), result["content"].index("钟楼"))
+        self.assertNotIn("未发生", result["content"])
+        self.assertIn("仅列出已核实", result["content"])
+        self.assertEqual(result["usage"]["calls"], 3)
+
+    def test_foreground_and_resume_share_budget(self):
+        with patch.dict(os.environ, VIDEOMIND_MAX_CALLS="8"):
+            self.queue()
+        request, = pending.waiting()
+        prior = request.spec["prior_usage"]
+        self.assertGreater(prior["calls"], 0)
+        self.assertEqual(prior["limit"], 8)
+        self.part(1)
+        self.invoke.side_effect = [self.end, self.reply]
+        resume.scan(lambda req: resume.answer(req, lambda: self.chat.model))
+        result, = self.results()
+        self.assertEqual(result["usage"]["calls"], prior["calls"] + 3)
+        self.assertEqual(result["usage"]["limit"], 8)
+        self.assertGreaterEqual(result["usage"]["duration_ms"], prior["duration_ms"])
+
     def test_transient_failure_resumes_once_after_restart(self):
         from videomind.runtime.resources import CapacityTimeout
         from videomind.storage.database import connection

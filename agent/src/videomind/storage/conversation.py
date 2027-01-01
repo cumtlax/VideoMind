@@ -168,22 +168,24 @@ class MemoryStore:
         return [Turn(*r) for r in reversed(rows)]
 
     def recent_comparison(self, video, before=None):
-        """只取包含当前视频的近期比较。单片历史和长期向量的精确范围不变。"""
+        """仅上一轮请求为有效比较时允许隐式继承，按用户提交顺序而非后台完成顺序。单片历史和长期向量的精确范围不变。"""
         with connection() as db:
             return db.execute(
                 """WITH recent AS (
-                    SELECT turn_id,scope,evidence,artifacts,created_at FROM messages
-                    WHERE conversation_id=%s AND role='ASSISTANT' AND status='COMPLETED'
-                      AND NOT invalidated AND turn_id IS NOT NULL
+                    SELECT turn_id FROM messages
+                    WHERE conversation_id=%s AND role='USER' AND turn_id IS NOT NULL
                       AND (%s::timestamptz IS NULL OR created_at<%s)
-                    ORDER BY created_at DESC,id DESC LIMIT 4
+                    ORDER BY created_at DESC,id DESC LIMIT 1
                 )
                 SELECT a.turn_id,q.content,a.scope,a.evidence,a.artifacts->0->'comparison'
-                FROM recent a JOIN messages q ON q.turn_id=a.turn_id
-                WHERE q.conversation_id=%s AND q.role='USER' AND NOT q.invalidated
+                FROM recent r JOIN messages q ON q.turn_id=r.turn_id
+                JOIN messages a ON a.conversation_id=q.conversation_id AND a.turn_id=q.turn_id
+                WHERE q.conversation_id=%s AND q.role='USER' AND NOT q.invalidated AND q.status='COMPLETED'
+                  AND a.role='ASSISTANT' AND a.status='COMPLETED' AND NOT a.invalidated
+                  AND (%s::timestamptz IS NULL OR a.created_at<%s)
                   AND cardinality(a.scope)>1 AND %s=ANY(a.scope)
                 ORDER BY a.created_at DESC LIMIT 1""",
-                (self.session, before, before, self.session, video),
+                (self.session, before, before, self.session, before, before, video),
             ).fetchone()
 
     def history_text(self, position, role, before=None):

@@ -127,6 +127,16 @@ class History:
         self.last_comparison = (turn_id, sections or {})
         return {"targets": targets, "question": question[:400]}
 
+    def comparison_section(self, row):
+        """只供消歧和核对旧说法；不可当作本轮引文。"""
+        if not self.last_comparison or not self.policy.enabled():
+            return ""
+        section = self.last_comparison[1].get(str(row.id), {})
+        if not isinstance(section, dict) or section.get("task") != str(row.task_id):
+            return ""
+        text = section.get("answer")
+        return text[:1600] if isinstance(text, str) else ""
+
     def preview(self, scope):
         """规划仅需近期问答。独立问题不触发长记忆向量化或压缩。"""
         if not self.policy.enabled():

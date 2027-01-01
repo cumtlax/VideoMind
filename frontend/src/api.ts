@@ -16,6 +16,7 @@ export type Video = {
   total_parts: number
   parse_ms?: number | null
   bili_page?: number | null
+  error_message?: string | null
 }
 export type User = { id: string; username: string }
 export type VideoSubmission = { video_id: string; task_id: string; status: string }

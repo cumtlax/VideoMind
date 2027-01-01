@@ -477,6 +477,14 @@ class SegmentRepository:
             return self.evidence(conversation_id, task_id, summary=True)
         return [r for r in self.evidence(conversation_id, task_id) if r[1] in ("ASR", "SUBTITLE")]
 
+    def count_content(self, task_id):
+        with connection() as db:
+            return db.execute(
+                """SELECT count(*) FROM video_segments s JOIN video_parts p ON p.id=s.part_id
+                   WHERE p.task_id=%s AND p.status='READY' AND s.segment_type IN
+                   ('ASR','SUBTITLE','OCR','FRAME_DESCRIPTION') AND trim(s.content)<>''""", (task_id,)
+            ).fetchone()[0]
+
     def count_for_task(self, task_id):
         with connection() as db:
             return db.execute(

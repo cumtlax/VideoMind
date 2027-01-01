@@ -54,3 +54,4 @@ class Video(BaseModel):
     completed_parts: int
     parse_ms: int | None = None
     bili_page: int | None = None
+    error_message: str | None = None

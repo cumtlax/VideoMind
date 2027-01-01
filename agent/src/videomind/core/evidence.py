@@ -3,13 +3,21 @@
 import json
 import re
 from collections import Counter
+from dataclasses import dataclass
 
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from openai import OpenAIError
 
 from videomind.core import prompts
-from videomind.core.claims import clean_answer, validate, validate_claim
-from videomind.core.constraints import OutputLimits
+from videomind.core.claims import (
+    approved_indices,
+    checked_claims,
+    clean_answer,
+    combine_claims,
+    validate,
+    values,
+)
+from videomind.core.constraints import OutputLimits, limits_for, question_parts
 from videomind.runtime.model import MeteredModel, invoke_at, supports_fast
 from videomind.runtime.telemetry import report
 from videomind.storage.database import DatabaseError
@@ -24,6 +32,8 @@ class PrefetchedEvidence(HumanMessage):
 
 class IncompleteAnalysis(ValueError):
     """引文已核实，仅需重写判断或建议。"""
+
+    verified = None
 
 
 def visible_sources(messages, seen, origins):
@@ -76,7 +86,14 @@ def _judge(model, stage, rules, payload, *, quick):
             decision = parse(raw.content, singleton=True)
         except ValueError:
             decision = {}
-        if decision.get("verdict") == "partial" or decision in ({"verdict": "supported"}, {"verdict": "unsupported"}, {"verdict":"supported","incomplete":True}):
+        if decision.get("verdict") == "partial":
+            try:
+                approved_indices(decision.get("keep"), len(json.loads(payload)["claims"]), subset=True)
+            except ValueError:
+                pass
+            else:
+                return decision
+        if decision in ({"verdict": "supported"}, {"verdict": "unsupported"}, {"verdict":"supported","incomplete":True}):
             return decision
         report("verify", escalated=True)
     reply = invoke_at(model, stage, [SystemMessage(content=rules), HumanMessage(content=payload)])
@@ -99,16 +116,22 @@ def review(
     scope=(),
     timeline=None,
     mode="standard",
+    request=None,
 ):
     """核验只使用本轮引文，上一问限用于消解指代。"""
+    limits = request.limits if request else OutputLimits.read(question)
     data, rules, subset_allowed, can_complete = _review_input(
-        question, claims, chat, previous, transcript, analysis, timeline, mode
+        question, claims, chat, previous, transcript, analysis, timeline, mode, limits, request
     )
     payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     stage = "summary_review" if transcript else "analysis_review" if analysis else "chat_review" if chat else "evidence_review"
     # 只复用本题完全相同的语义裁决。调用前后仍由 check_answer 检查任务、数字和可见引用。
     key = (stage, mode, scope, rules, payload)
     factual = stage == "evidence_review" and not any("interval" in c for c in claims)
+    # 空间关系和多对象表格直接走独立复核，避免快速审核无法裁决后再完整审核。
+    if factual and (limits.spatial or
+                    len(claims) >= 3 and any(s.get("type") in {"OCR","FRAME"} for c in claims for s in c["sources"])):
+        factual = False
     if cache is not None and key in cache:
         verdict = cache[key]
         report("verify", cached=True)
@@ -159,7 +182,7 @@ def _share_passages(data):
     return "\nexcerpt_ref、context_ref 对应 passages 中的原文与上下文。仍按每条来源各自的视频、时刻和类型核验，不跨条借证。"
 
 
-def _review_input(question, claims, chat, previous, transcript, analysis, timeline, mode):
+def _review_input(question, claims, chat, previous, transcript, analysis, timeline, mode, limits, request):
     data = {"question": question, "claims": claims}
     rules = prompts.REVIEW + prompts.RELATION_CHECK
     subset_allowed = (
@@ -170,15 +193,20 @@ def _review_input(question, claims, chat, previous, transcript, analysis, timeli
     )
     if subset_allowed:
         rules += prompts.CHECK_SUBSET
-    if OutputLimits.read(question).toolbar:
+    if limits.toolbar:
         rules += "菜单文字可引用画面标签，点击动作可由单独引用的口述支持，不能用单帧断言点击瞬间。回看时间由程序从证据附加。"
     frame = not analysis and any(s.get("type") == "FRAME" for c in claims for s in c.get("sources", []))
     can_complete = not (analysis or chat or transcript) and not any("interval" in c for c in claims)
     if can_complete:
+        if limits.multiple:
+            data["checklist"] = request.checklist if request else question_parts(question)
+            rules += "分别核对 checklist 中的每问，包括并列对象和原因。列出建议不能代替解释原因。"
         rules += ('\n核对用户要求的每一项。已答内容有用且全部成立，仅遗漏独立问题时，返回 '
                   '{"verdict":"supported","incomplete":true}。答非所问不能通过。')
     if frame:
         rules += prompts.CHECK_FRAME
+        if limits.spatial:
+            rules += prompts.SPATIAL
         rules += "\nFRAME 为本轮指定时刻的视觉模型观察，允许据此描述直接可见的物体和动作。核对视频与时刻。不得凭外观推断菜名、做法、身份或动机；OCR 只证明画面文字。"
     if chat:
         if mode == "feedback":
@@ -234,12 +262,7 @@ def _review_input(question, claims, chat, previous, transcript, analysis, timeli
 
 def _interpret(verdict, claims, subset_allowed, can_complete, timeline, transcript, analysis, chat, mode):
     if subset_allowed and set(verdict) == {"verdict", "keep"} and verdict["verdict"] == "partial":
-        keep = verdict["keep"]
-        if (isinstance(keep, list) and 0 < len(keep) < len(claims)
-                and all(type(n) is int and 1 <= n <= len(claims) for n in keep)
-                and len(set(keep)) == len(keep)):
-            return tuple(sorted(n - 1 for n in keep))
-        raise ValueError("部分核验序号无效")
+        return approved_indices(verdict["keep"], len(claims), subset=True)
     if transcript and "keep" in verdict:
         selected = _supported_subset(verdict, claims, transcript)
         if selected is not None:
@@ -358,6 +381,24 @@ def _location_context(check, ref, ctx, seen):
     check["before"] = {k: seen[k].text for k in keys} if "topic" in check else [seen[k].text for k in keys[-2:]]
 
 
+def _ambiguous_times(key, seen, refs):
+    """仅同视频、同任务、同期的可见画面可以提示语音断句冲突。"""
+    cue, meta = seen[key], refs[key]
+    for match in re.finditer(r"(?<![\d.])(\d+\.\d+)\s*(小时|分钟|秒)", cue.text):
+        if re.search(r"(?:版本|版号|\b[vV])\s*$",cue.text[:match.start()]):
+            yield match[0]
+            continue
+        for other, item in seen.items():
+            ref=refs[other]
+            if (ref["type"] not in {"OCR","FRAME"} or ref["task_id"]!=meta["task_id"]
+                    or ref["video_id"]!=meta["video_id"] or item.start>cue.end or item.end<cue.start):
+                continue
+            if any(version+duration == match[1] and unit==match[2] for version,duration,unit in
+                   re.findall(r"(\d+\.\d+)\s*版\s*(\d+)\s*(小时|分钟|秒)",item.text)):
+                yield match[0]
+                break
+
+
 def _source_checks(ctx, checked, seen, locations):
     rows = {str(row.id): (i, row) for i, row in enumerate(ctx.videos(), 1)}
     checks = []
@@ -383,6 +424,21 @@ def _source_checks(ctx, checked, seen, locations):
             )
             if sources[-1]["excerpt"] != seen[key].text:
                 sources[-1]["context"] = seen[key].text
+        # ASR 可能把版本号和后续时长粘成一个小数。只有独立来源能解除该歧义。
+        for ref in claim["sources"]:
+            key=ref["id"]
+            if ctx.refs[key]["type"]!="ASR":
+                continue
+            for raw in _ambiguous_times(key,seen,ctx.refs):
+                if not values(claim["answer"]) & values(raw):
+                    continue
+                if not any(src["type"] in {"OCR","FRAME"} and src["video"]==rows[ctx.refs[key]["video_id"]][0]
+                           and src["start_ms"]<=ctx.refs[key]["end_ms"] and src["end_ms"]>=ctx.refs[key]["start_ms"]
+                           and values(raw)<=values(src["excerpt"]) for src in sources):
+                    raise ValueError("转写中的小数可能合并了版本与时长，请核对同一时刻表头，或省略该时长。")
+        if (not locations and limits_for(ctx,ctx.question or "").spatial
+                and not any(source["type"] == "FRAME" for source in sources)):
+            raise ValueError("空间位置必须由本轮实际画面核实，字幕或屏幕文字不能单独证明位置")
         checks.append({"answer": clean_answer(claim["answer"]), "sources": sources})
         if locations:
             checks[-1]["topic"] = checks[-1]["answer"]
@@ -408,7 +464,41 @@ def _replay_end(ctx, seen, evidence, start, end):
     return end
 
 
-def check_answer(model, question, data, ctx, previous="", *, complete=False, final=False, mode="standard"):
+@dataclass(frozen=True)
+class VerifiedPartial:
+    """已有可靠答案，但仍缺某些问点。核验器不自行发起下一轮。"""
+    answer: str
+    evidence: list
+    show_times: bool
+
+    def resolve(self, fixed, question, limits):
+        # 引用条数相同不代表同一批事实，修订稿不能用别的片段替掉已有依据。
+        if (fixed and fixed[1] and not limits.error(fixed[0])
+                and all(ref in fixed[1] for ref in self.evidence)):
+            return fixed
+        report("partial_verified", count=len(self.evidence))
+        return ("Partial answer: " if english(question) else "（部分核实）") + self.answer, self.evidence
+
+
+def check_answer(model, question, data, ctx, previous="", *, complete=False, final=False, mode="standard",
+                 repair=None):
+    result = _verify_once(model, question, data, ctx, previous, complete=complete, final=final, mode=mode)
+    if not isinstance(result, VerifiedPartial):
+        return result
+    if repair is None:
+        fixed = repair_answer(model, ctx, question, prior=result.answer, show_times=result.show_times, mode=mode)
+    else:
+        fixed = repair(question, prior=result.answer, show_times=result.show_times)
+    # 修订期间任务版本可能改变，失败保底也必须重查原引用。
+    current = {str(row.id): str(row.task_id) for row in ctx.videos()}
+    if any(current.get(ref["video_id"]) != ref["task_id"] for ref in result.evidence):
+        raise ValueError("修订期间视频任务已变更，请重新取证")
+    return result.resolve(fixed, question, limits_for(ctx, question))
+
+
+def _verify_once(model, question, data, ctx, previous="", *, complete=False, final=False, mode="standard"):
+    request = ctx.request if ctx.request and ctx.request.original == question else None
+    limits = limits_for(ctx, question)
     if "chat" in data:
         if set(data) != {"chat"} or ctx.pinned is not None or not isinstance(data["chat"], str):
             raise ValueError("视频回答必须提供本轮来源")
@@ -416,7 +506,7 @@ def check_answer(model, question, data, ctx, previous="", *, complete=False, fin
         if not answer:
             raise ValueError("缺少回答正文")
         result = review(
-            model, question, [{"answer": answer, "sources": []}], chat=True, previous=previous, mode=mode, cache=ctx.review_cache
+            model, question, [{"answer": answer, "sources": []}], chat=True, previous=previous, mode=mode, request=request, cache=ctx.review_cache
         )
         if result == "video_list":
             return ctx.video_list_answer(), []
@@ -436,7 +526,7 @@ def check_answer(model, question, data, ctx, previous="", *, complete=False, fin
         conditional = final and not ctx.visible and mode == "opinion" and set(data) == {"opinion"}
         if ctx.pinned is not None or (not conditional and set(data) not in ({"knowledge"}, {"advice"})):
             raise ValueError("视频评价和拓展必须提供带来源的 claims")
-        review(model, question, [], previous=previous, analysis=analysis, mode=mode, cache=ctx.review_cache)
+        review(model, question, [], previous=previous, analysis=analysis, mode=mode, request=request, cache=ctx.review_cache)
         if conditional:
             label = "Conditional assessment" if english(question) else "条件性评价，未核实片中细节"
             return f"**{label}**\n\n{analysis['opinion']}", []
@@ -445,17 +535,13 @@ def check_answer(model, question, data, ctx, previous="", *, complete=False, fin
     if analysis and not data.get("claims"):
         raise ValueError("视频事实需要独立引文，纯通用解释请省略 claims")
 
-    if OutputLimits.read(question).toolbar and not analysis:
-        for claim in data.get("claims", [data]):
-            if re.search(r"\$?[A-Z]{1,3}\$?\d+:\$?[A-Z]{1,3}\$?\d+", claim.get("answer", "")):
-                raise ValueError("工具栏局部文字不能证明工作表数据范围，请只回答所问按钮及操作")
     seen = {key: ctx.seen[key] for key in ctx.visible}
     locations = "locations" in data
     if locations:
         if set(data) - {"locations", "show_times", "corrects", "correction_quote"}:
             raise ValueError("定位单独返回 locations，不能与其他回答混用")
         data = {"claims": _location_claims(data["locations"], seen, ctx.refs)}
-    answer, checked, partial = _validate_sources(data, seen, ctx, question, final, locations)
+    answer, checked, partial = _validate_sources(data, seen, ctx, question, final or complete, locations)
     if not checked["sources"]:
         return ("Insufficient evidence to confirm." if english(question) else answer), []
     evidence = [ctx.refs[r["id"]] for r in checked["sources"]]
@@ -469,16 +555,28 @@ def check_answer(model, question, data, ctx, previous="", *, complete=False, fin
         answer = _location_answer(checks[0], evidence[0], ctx, seen, english(question))
     scope = tuple((r["video_id"], r["task_id"], r.get("segment_id")) for r in evidence)
     timeline = _timeline(ctx, evidence, seen) if locations else {}
-    verdict = review(
-        model, question, checks, previous=previous, analysis=analysis, cache=ctx.review_cache, scope=scope,
-        timeline=timeline, mode=mode,
-    )
+    rejected_analysis = None
+    try:
+        verdict = review(
+            model, question, checks, previous=previous, analysis=analysis, cache=ctx.review_cache, scope=scope,
+            timeline=timeline, mode=mode, request=request,
+        )
+    except IncompleteAnalysis as exc:
+        # 只有核验明确返回 facts=true、analysis=false 才能保留原文事实。
+        # 仍经过下方任务版本检查和证据去重，禁止输出未通过的建议或判断。
+        if (not complete or mode not in {"advice", "opinion", "knowledge"} or not evidence
+                or locations or len({r["task_id"] for r in evidence}) != 1):
+            raise
+        rejected_analysis = exc
+        analysis = {}
+        partial = True
+        verdict = None
     if isinstance(verdict, tuple):
         if (locations or analysis or "claims" not in checked or len({r["task_id"] for r in evidence}) != 1
                 or set(data) - {"claims", "show_times"}):
             raise ValueError("此类回答不能只保留部分结论")
-        retained = [checked["claims"][i] for i in verdict]
-        answer, subset = validate({"claims": retained}, seen, question=question)
+        # 语义裁决仅选择已经通过本地校验的条目，不重新解析模型引文。
+        answer, subset = combine_claims([(checked["claims"][i],checks[i]["answer"]) for i in verdict])
         checks = [checks[i] for i in verdict]
         evidence = [ctx.refs[r["id"]] for r in subset["sources"]]
         partial = True
@@ -492,55 +590,82 @@ def check_answer(model, question, data, ctx, previous="", *, complete=False, fin
     latest = {str(row.id): str(row.task_id) for row in ctx.videos()}
     if any(latest.get(r["video_id"]) != r["task_id"] for r in evidence):
         raise ValueError("核验期间视频任务已变更，请重新取证")
-    limits = OutputLimits.read(question)
     if (limits.duration and limits.playback and not locations and "location" not in data
             and not re.search(r"(?:[0-9一二两三四五六七八九十半]+)\s*(?:秒|分钟|小时|天|分半)", answer)):
         if not complete:
             raise ValueError("缺少实际持续时间")
         verdict = "incomplete"
     if data.get("show_times") is True and "location" not in data:
-
-        def marks(refs):
-            times = sorted({(r["start_ms"], r["end_ms"]) for r in refs})
-            labels = dict.fromkeys(replay_mark(a / 1000, b / 1000) for a, b in times)
-            return " (" + ", ".join(labels) + ")"
-
-        if limits.toolbar and not analysis and any(r["type"] == "FRAME" for r in evidence):
-            answer += marks([r for r in evidence if r["type"] == "FRAME"])
-        elif limits.playback and limits.duration and not analysis:
-            spans = sorted((r["start_ms"], r["end_ms"]) for r in evidence)
-            if len({r["video_id"] for r in evidence}) == 1 and max(b for _, b in spans) - spans[0][0] <= 30000:
-                end = max(b for _, b in spans)
-                last = _replay_end(ctx, seen, evidence, spans[0][0], end)
-                interval = stamp(spans[0][0] / 1000) + "–" + stamp(last / 1000)
-                label = "Replay" if english(question) else "回看时间"
-                if last > end:
-                    label += " (with context)" if english(question) else "（含后续上下文）"
-                answer += f"\n{label} {interval}"
-            else:
-                answer += marks(evidence)
-        elif not analysis and len(checks) > 1:
-            answer = "\n".join(c["answer"] + marks(c["sources"]) for c in checks)
-        else:
-            answer += marks(evidence)
-    missing_parts = partial and complete and limits.multiple
-    if verdict == "incomplete" or missing_parts:
-        if not complete:
-            raise ValueError("仍有能核实的漏项")
-        # 已核实的草稿作为保底。仅补一次，并对新答案执行完整核验。
-        fixed = repair_answer(model, ctx, question, prior=answer, show_times=data.get("show_times") is True,
-                              mode=mode)
-        if fixed and not limits.error(fixed[0]) and (not missing_parts or len(fixed[1]) >= len(evidence)):
-            return fixed
-        partial = True
-    if partial:
+        answer = _with_times(answer, evidence, checks, ctx, seen, limits, analysis, question)
+    missing_parts = partial and complete and limits.multiple and not rejected_analysis
+    needs_repair = verdict == "incomplete" or missing_parts
+    if needs_repair and not complete:
+        raise ValueError("仍有能核实的漏项")
+    if (not analysis and not locations and limits.periods
+            and len({r["video_id"] for r in evidence}) == 1):
+        row = next((r for r in ctx.videos() if str(r.id) == evidence[0]["video_id"]), None)
+        for label,start,end in limits.ranges(row.duration_ms if row else None):
+            if not any(start<=r["start_ms"]<end for r in evidence):
+                raise ValueError(f"{label}缺少对应区间的资料")
+            for check in checks:
+                if (label in check["answer"].casefold().replace(" ","") and
+                        not any(start<=r["start_ms"]<end for r in check["sources"])):
+                    raise ValueError(f"标注的区间与引用时间不符：{label}")
+    if limits.table and not analysis and not locations and "claims" in checked and limits.error(answer):
+        answer = _render_table(answer, question)
+    if partial and not needs_repair:
         report("partial_verified", count=len(checks))
         answer = ("Partial answer: " if english(question) else "（部分核实）") + answer
     unique = {}
     for ref in evidence:
         key = (ref["video_id"], ref["task_id"], ref.get("segment_id"), ref["type"], ref["start_ms"], ref["end_ms"])
         unique.setdefault(key, ref)
-    return answer, list(unique.values())
+    if needs_repair:
+        return VerifiedPartial(answer, list(unique.values()), data.get("show_times") is True)
+    result = answer, list(unique.values())
+    if rejected_analysis and not final:
+        rejected_analysis.verified = result
+        raise rejected_analysis
+    return result
+
+
+def _render_table(answer, question):
+    cells = []
+    for line in answer.splitlines():
+        pair = re.split(r"[:：]", line, maxsplit=1)
+        if len(pair) != 2 or not all(s.strip() for s in pair):
+            break
+        cells.append("| " + " | ".join(s.strip().replace("|", r"\|") for s in pair) + " |")
+    else:
+        header = "| Field | Value |" if english(question) else "| 字段 | 内容 |"
+        answer = "\n".join([header, "| --- | --- |", *cells])
+    return answer
+
+
+def _with_times(answer, evidence, checks, ctx, seen, limits, analysis, question):
+    def marks(refs):
+        times = sorted({(r["start_ms"], r["end_ms"]) for r in refs})
+        labels = dict.fromkeys(replay_mark(a / 1000, b / 1000) for a, b in times)
+        return " (" + ", ".join(labels) + ")"
+    if limits.toolbar and not analysis and any(r["type"] == "FRAME" for r in evidence):
+        answer += marks([r for r in evidence if r["type"] == "FRAME"])
+    elif limits.playback and limits.duration and not analysis:
+        spans = sorted((r["start_ms"], r["end_ms"]) for r in evidence)
+        if len({r["video_id"] for r in evidence}) == 1 and max(b for _, b in spans) - spans[0][0] <= 30000:
+            end = max(b for _, b in spans)
+            last = _replay_end(ctx, seen, evidence, spans[0][0], end)
+            interval = stamp(spans[0][0] / 1000) + "–" + stamp(last / 1000)
+            label = "Replay" if english(question) else "回看时间"
+            if last > end:
+                label += " (with context)" if english(question) else "（含后续上下文）"
+            answer += f"\n{label} {interval}"
+        else:
+            answer += marks(evidence)
+    elif not analysis and len(checks) > 1:
+        answer = "\n".join(c["answer"] + marks(c["sources"]) for c in checks)
+    else:
+        answer += marks(evidence)
+    return answer
 
 
 def _location_answer(check, ref, ctx, seen, en):
@@ -554,36 +679,32 @@ def _location_answer(check, ref, ctx, seen, en):
     return answer
 
 
-def _validate_sources(data, seen, ctx, question, final, locations):
+def _validate_sources(data, seen, ctx, question, allow_subset, locations):
     if set(data) == {"location"}:
         key = data["location"]
         if not isinstance(key, str) or key not in seen or not key.startswith("S"):
             raise ValueError("定位需要本轮可见的字幕编号")
         data = {"location": key, "answer": seen[key].text, "sources": [{"id": key}]}
-    for claim in data.get("claims", [data]):
-        for ref in claim.get("sources", []):
+    items = data.get("claims", [data])
+    if not isinstance(items,list):
+        raise ValueError("结论列表格式无效")  # noqa: TRY004 - 模型协议错误统一交给纠正流程
+    for claim in items:
+        if not isinstance(claim,dict) or not isinstance(claim.get("sources"),list):
+            continue
+        for ref in claim["sources"]:
+            if not isinstance(ref,dict):
+                continue
             bind_frame(ref, seen, ctx.refs)
             key = ref.get("id")
-            if key in seen and key.startswith("S") and "quote" not in ref:
+            if isinstance(key,str) and key in seen and key.startswith("S") and "quote" not in ref:
                 ref["quote"] = seen[key].text
-    # 最后一轮纠正时，只允许单片独立事实保留子集。剩余结论仍须通过完整的语义核验。
+    # 单片可独立核实的结论先过滤无效引文，剩余部分仍需通过语义核验。
     claims = data.get("claims")
-    partial = False
-    if (final and not locations and len(ctx.touched) == 1
+    if (allow_subset and not locations and len(ctx.touched) == 1
             and set(data) <= {"claims", "show_times"} and isinstance(claims, list) and 2 <= len(claims) <= 12):
-        kept = []
-        for claim in claims:
-            if not claim.get("sources"):
-                continue
-            try:
-                validate_claim(claim, seen, question)
-            except ValueError:
-                continue
-            kept.append(claim)
-        if 0 < len(kept) < len(claims):
-            data = dict(data, claims=kept)
-            partial = True
-    return (*validate(data, seen, question=question), partial)
+        answer, checked = checked_claims(claims, seen, question, allow_subset=True)
+        return answer, checked, len(checked["claims"]) < len(claims)
+    return (*validate(data, seen, question=question), False)
 
 
 def _timeline(ctx, evidence, seen):
@@ -642,7 +763,7 @@ def recover_frame(model, ctx, question):
         if key not in frames or not isinstance(draft.get("answer"), str):
             return None
         data = {"answer": draft["answer"], "sources": [{"id": key}]}
-        return check_answer(model, question, data, ctx)
+        return _verify_once(model, question, data, ctx)
     except DatabaseError:
         raise
     except (ValueError, TypeError, OpenAIError, OSError):
@@ -673,8 +794,13 @@ def repair_answer(
     if not sources:
         return None
     payload = {"question": question, "sources": sources, "draft": prior, "other_answers": peers}
-    limits = OutputLimits.read(question)
+    limits = limits_for(ctx,question)
     prompt = prompts.REPAIR + "\n" + limits.instruction()
+    if limits.multiple:
+        payload["checklist"] = ctx.request.checklist if ctx.request and ctx.request.original == question else question_parts(question)
+        prompt += ("逐个核对 checklist。对每个独立问题单列短句，解释原因时引用说明因果的原句，"
+                   "不要拿推荐数值代替原因。只写用户问的内容，省略未要求的数字。"
+                   "原句跨行时同一条 claim 引用所有相关行。")
     if limits.duration and limits.playback:
         prompt += prompts.DURATION_AND_LOCATION
     elif not partial:
@@ -697,13 +823,13 @@ def repair_answer(
         )
         data = parse(raw.content)
         if not partial and "locations" in data and mode != "visual" and not (limits.playback and limits.duration):
-            return check_answer(model, question, data, ctx)
+            return _verify_once(model, question, data, ctx)
         if not data.get("claims"):
             return None
         checked = {"claims": data["claims"], "show_times": show_times or data.get("show_times") is True}
         if "knowledge" in data and not partial and mode not in {"fact", "visual"}:
             checked["knowledge"] = data["knowledge"]
-        answer, refs = check_answer(model, question, checked, ctx, mode=mode)
+        answer, refs = _verify_once(model, question, checked, ctx, mode=mode)
         if mode == "visual" and not any(r["type"] in {"FRAME", "OCR"} for r in refs):
             return None
         if refs:
@@ -716,7 +842,7 @@ def repair_answer(
         return None
 
 
-def verify_reply(model, ctx, question, data, previous, memory, show_times, *, final=False, mode="standard"):
+def verify_reply(model, ctx, question, data, previous, memory, show_times, *, final=False, mode="standard", repair=None):
     correction = data.get("corrects")
     quote = data.get("correction_quote")
     valid = (
@@ -730,7 +856,7 @@ def verify_reply(model, ctx, question, data, previous, memory, show_times, *, fi
     correction_id = correction if valid else None
     if show_times and ("sources" in data or "claims" in data):
         data["show_times"] = True
-    answer, evidence = check_answer(model, question, data, ctx, previous, complete=True, final=final, mode=mode)
+    answer, evidence = check_answer(model, question, data, ctx, previous, complete=True, final=final, mode=mode, repair=repair)
     if not evidence:
         correction_id = None
     return answer, evidence, correction_id

@@ -24,12 +24,13 @@ const states: Record<string, string> = {
 }
 const failed = computed(() => ['FAILED', 'CANCELLED'].includes(video.status))
 const ready = computed(() => video.status === 'READY')
+const warning = computed(() => ready.value && !!video.error_message)
 const paused = computed(() => video.status === 'PAUSED')
 const canPause = computed(() =>
   ['PENDING', 'PROCESSING', 'PARTIAL', 'RETRYING'].includes(video.status),
 )
 const label = computed(
-  () => states[video.status] || stageNames[video.current_stage || ''] || '正在处理视频',
+  () => warning.value ? '部分资料不完整' : states[video.status] || stageNames[video.current_stage || ''] || '正在处理视频',
 )
 const percent = computed(() =>
   ready.value
@@ -72,9 +73,9 @@ async function control(action: 'pause' | 'resume') {
 </script>
 
 <template>
-  <section class="processing" :class="{ failed }" aria-label="视频解析进度">
+  <section class="processing" :class="{ failed, warning }" aria-label="视频解析进度">
     <div role="status">
-      <CircleAlert v-if="failed" /><CircleCheck v-else-if="ready" /><Pause v-else-if="paused" /><Clock3
+      <CircleAlert v-if="failed || warning" /><CircleCheck v-else-if="ready" /><Pause v-else-if="paused" /><Clock3
         v-else-if="states[video.status]"
       /><LoaderCircle v-else class="spin" />
       <strong>{{ label }}</strong>
@@ -100,20 +101,22 @@ async function control(action: 'pause' | 'resume') {
     </div>
     <progress v-if="percent !== null" :value="percent" max="100" :aria-label="label"></progress>
     <progress v-else-if="!failed && !paused" :aria-label="label"></progress>
-    <small v-if="video.bili_page" class="parse-time">
-      仅解析 P{{ video.bili_page }}。如有其他分集，请发送对应分集链接。
-    </small>
     <small v-if="parseTime" class="parse-time">解析用时 {{ parseTime }}</small>
     <small v-if="error" class="error" role="alert">{{ error }}</small>
-    <small v-else-if="video.total_parts && !ready"
+    <small v-else-if="warning || (video.status === 'RETRYING' && video.error_message)" class="detail" role="status">
+      {{ video.error_message }}
+    </small>
+    <small v-else-if="video.status === 'FAILED'" class="error" role="alert">
+      {{ video.error_message || '解析失败，请检查视频来源后重新提交。' }}
+    </small>
+    <small v-if="video.total_parts && !ready"
       >已完成 {{ video.completed_parts }} / {{ video.total_parts }} 段<span
         v-if="video.status === 'PARTIAL'"
       >
         · 可提问已解析部分</span
       ></small
     >
-    <small v-else-if="failed">请检查视频来源后重新提交</small>
-    <small v-else-if="!ready && !paused">等待确定总分段数</small>
+    <small v-else-if="!ready && !paused && !failed">等待确定总分段数</small>
   </section>
 </template>
 <style scoped>
@@ -121,6 +124,14 @@ async function control(action: 'pause' | 'resume') {
   padding: 0 9px;
   color: var(--main);
   font-size: 13px;
+}
+.processing.warning, .processing .detail {
+  color: #875100;
+}
+.processing .detail, .processing .error {
+  display: block;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .processing.failed {
   color: #a8422d;

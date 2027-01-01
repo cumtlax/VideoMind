@@ -95,3 +95,21 @@ def topic_window(rows, topic, *, inferred=False):
     begin = blocks[i][0][2] if i else rows[0][2]
     end = blocks[i+1][0][2] if i+1 < len(blocks) else float("inf")
     return [r for r in rows if begin <= r[2] < end and r[1] != "VIDEO_METADATA"]
+
+
+def topic_span(question, speech):
+    """只有用户点名一个主题且原文出现明确转场才划界，不按时长截断。"""
+    match = re.search(r"《([^》]+)》|([\w+·]{2,24})\s*(?:测试|实测|实验|阶段|环节|场景)",question)
+    if not match:
+        return None
+    name=match[1] or re.split(r"里|中的|中|的|在|下|看",match[2])[-1]
+    if len(name)<2 or re.search("和|以及|与",name):
+        return None
+    anchors=[t for t,text in speech if name.casefold() in text.casefold()]
+    if len(anchors)!=1:
+        return None
+    start=anchors[0]
+    for t,text in speech:
+        if t>start and (TOPIC_CHANGE.search(text) or re.search(r"换到|切换到|转到另|接下来换|下一(?:款|组|场|项)",text)):
+            return start,t
+    return None

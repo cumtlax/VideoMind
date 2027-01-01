@@ -30,18 +30,26 @@ def turn_cache(func):
     active = {}
     lock = Lock()
 
+    def invalidate():
+        nonlocal cached
+        # 整体换代，旧的在途请求仍可交付，不能覆盖新帧入库后的查询结果。
+        with lock:
+            cached = lru_cache(maxsize=24)(func)
+
     def lookup(*args):
         with lock:
-            job = active.get(args)
+            current = cached
+            key = (current, args)
+            job = active.get(key)
             if job is None:
-                active[args] = job = Future()
+                active[key] = job = Future()
                 owner = True
             else:
                 owner = False
         if not owner:
             return job.result()
         try:
-            value = cached(*args)
+            value = current(*args)
             job.set_result(value)
             return value
         except BaseException as exc:
@@ -49,8 +57,9 @@ def turn_cache(func):
             raise
         finally:
             with lock:
-                del active[args]
+                del active[key]
 
+    lookup.cache_clear = invalidate
     return lookup
 
 

@@ -6,12 +6,13 @@ from contextvars import copy_context
 from dataclasses import dataclass
 from functools import lru_cache
 
-from videomind.rag.chunking import with_neighbors
+from videomind.rag.chunking import SCREENS, SPEECH, with_neighbors
 from videomind.rag.embedding import model_id, query_vector, rank_documents
 from videomind.rag.rerank import cross_rank, fuse, rerank
 from videomind.rag.retrieval import Retriever, excerpt
 from videomind.rag.rewrite import topic_words
 from videomind.rag.tokenization import keywords, normalize
+from videomind.rag.tokenization import terms as terms_from
 from videomind.runtime.telemetry import trace_sink
 from videomind.storage.repositories import VectorRepository
 from videomind.video.media import Cue
@@ -34,6 +35,61 @@ def _semantic(rows, query):
     return VectorRepository().nearest([r[0] for r in rows], model_id(), query_vector(query.strip()))
 
 
+_AMOUNT = re.compile(
+    r"(?:多少|几|若干)\s*(?:毫升|毫克|千克|公斤|克|斤|升|个|片|块|颗|勺|瓶|杯)\s*(?:的)?([\u4e00-\u9fff])"
+)
+_GENERIC = {"视频", "画面", "显示", "看到", "内容", "什么", "可以", "这个", "字幕", "文字", "出现", "多少"}
+
+
+_SCREEN_QUERY = re.compile(r"分辨率|2k|1\.5k|1080p|720p|屏幕|护眼屏|刷新率|调光", re.IGNORECASE)
+_SCREEN_TERMS = frozenset(terms_from("护眼屏 刷新率 分辨率 屏幕 调光 1.5k 2k 1080p 720p 2800 1272"))
+
+
+def query_terms(query):
+    """中文双字切分可能漏掉紧随量词的单字对象。"""
+    terms = keywords(query)
+    terms.update(_AMOUNT.findall(query))
+    if _SCREEN_QUERY.search(query):
+        terms.update(_SCREEN_TERMS)
+    return terms
+
+
+def reserve_modalities(rows, ranked, keys, sparse, dense, index):
+    """同一任务和时间窗内补充独立命中，不增加网络请求或替换全局首选。"""
+    if not any(row[1] in SCREENS for row in rows):
+        return []
+    keys = keys - _GENERIC
+    singles = {k for k in keys if len(k) == 1 and not k.isascii()}
+    buckets = {"OCR": [], "FRAME_DESCRIPTION": [], "speech": []}
+    for i, (_, kind, _, _, text) in enumerate(rows):
+        if kind not in SCREENS and kind not in SPEECH:
+            continue
+        group = "speech" if kind in SPEECH else kind
+        if group == "speech" and not singles and i not in sparse and i not in dense:
+            continue
+        overlap = keys & index.vocab[i]
+        overlap.update(k for k in singles if k in text)
+        if not overlap and i not in dense:
+            continue
+        score = (len(overlap), dense.get(i, 0), sparse.get(i, 0))
+        buckets[group].append((score, i))
+    extra = []
+    for group, count in (("OCR", 2), ("FRAME_DESCRIPTION", 1), ("speech", 1)):
+        seen = set()
+        for _, i in sorted(buckets[group], key=lambda pair: pair[0], reverse=True):
+            signature = index.normalized[i]
+            if signature in seen:
+                continue
+            seen.add(signature)
+            if i not in ranked:
+                extra.append((len(seen), i))
+            if len(seen) == count:
+                break
+    # 先保留每种模态的首选，再给同模态的第二个命中分配余量。
+    extra.sort(key=lambda pair: pair[0])
+    return [i for _, i in extra[:max(0, 8 - len(ranked))]]
+
+
 def search(rows, query, *, trace=None, hybrid=True, expand=True, scores=None, rewrite=None):
     # 生成摘要不作为原始证据。索引中的位置始终映射到原视频片段 UUID。
     rows = [
@@ -45,7 +101,7 @@ def search(rows, query, *, trace=None, hybrid=True, expand=True, scores=None, re
         return SearchResult([], "无已提交资料", {})
     cues = [Cue(str(sid), a / 1000, b / 1000, text) for sid, _, a, b, text in rows]
     q = normalize(query)
-    keys = keywords(q)
+    keys = query_terms(q)
     with ThreadPoolExecutor(max_workers=1) as pool:
         if hybrid:
             future = pool.submit(copy_context().run, _semantic, rows, query)
@@ -123,6 +179,9 @@ def search(rows, query, *, trace=None, hybrid=True, expand=True, scores=None, re
         except (ValueError, OSError, RuntimeError):
             status += "（百炼重排不可用，使用特征排序）"
     stages["重排序"] = ranked
+    reserved = reserve_modalities(rows, ranked, keys, sparse, dense, index)
+    if reserved:
+        stages["分模态补充"] = reserved
     ranks = {name: [rows[i][0] for i in order[:5]] for name, order in stages.items()}
     if scores is not None:
         # 只在离线消融时导出分数。原始向量排序不依赖 BM25 命中与否。
@@ -135,7 +194,7 @@ def search(rows, query, *, trace=None, hybrid=True, expand=True, scores=None, re
         )
     if trace:
         trace_sink(trace)(status, {k: [str(x)[:8] for x in v] for k, v in ranks.items()})
-    primary = [rows[i] for i in ranked]
+    primary = [rows[i] for i in (*ranked, *reserved)]
     candidates = with_neighbors(primary, rows, limit=8, query=query) if expand else primary
     selected = []
     seen = set()
