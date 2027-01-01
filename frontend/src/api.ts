@@ -1,4 +1,6 @@
+import { isSchemaV2 } from './visualization/types'
 import type { Visualization } from './visualization'
+import type { LearningArtifact, LearningNote, VisualizationCommand, VisualizationDetail } from './visualization/types'
 
 export type Evidence = { video_id: string; start_ms: number; end_ms: number; type: string }
 export type Tool = { tool: string; action?: string | null }
@@ -16,6 +18,7 @@ export type Video = {
   total_parts: number
   parse_ms?: number | null
   bili_page?: number | null
+  source?: string | null
   error_message?: string | null
 }
 export type User = { id: string; username: string }
@@ -24,8 +27,10 @@ export type Token = { access_token: string; token_type: string; expires_in: numb
 export type Conversation = { id: string; title: string | null; created_at: string; updated_at: string }
 export type StoredMessage = {
   upload?: 'LOCAL' | 'ONLINE' | null
+  video_id?: string | null
   upload_status?: string | null
   visualizations?: Visualization[]
+  learning_artifacts?: LearningArtifact[]
   trace_id?: string | null
   usage?: Usage | null
   id: string
@@ -48,8 +53,11 @@ export type Usage = {
   duration_ms: number
 }
 export type AskTarget = { video_id?: string; submitted_task_id?: string }
+export type AskContext = { visualization_id: string; revision: number; step: number }
 export type AskResponse = {
   visualizations?: Visualization[]
+  learning_artifacts?: LearningArtifact[]
+  visualization_command?: VisualizationCommand | null
   turn_id: string
   answer: string
   status: string
@@ -88,6 +96,11 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     throw new ApiError(response.status, detail, response.headers.get("X-Trace-ID"))
   }
   return body as T
+}
+
+function checkedTrace(data: VisualizationDetail) {
+  if (!isSchemaV2(data)) throw new Error('暂时无法播放此版本的演示。')
+  return data
 }
 
 export const api = {
@@ -167,15 +180,17 @@ export const api = {
       `/api/conversations/${conversationId}/messages?limit=100&offset=${offset}`,
     )
   },
-  ask(conversationId: string, content: string, signal: AbortSignal, traceId: string, target: AskTarget) {
+  ask(conversationId: string, content: string, signal: AbortSignal, traceId: string, target: AskTarget, context?: AskContext) {
     const headers = new Headers({ Accept: 'text/event-stream', 'Content-Type': 'application/json', 'X-Trace-ID': traceId })
     const accessToken = token()
     if (accessToken) headers.set('Authorization', 'Bearer ' + accessToken)
+    const body: Record<string, unknown> = { content, vision: true, request_id: traceId, ...target }
+    if (context) body.visualization_context = context
     return fetch(API_BASE + '/api/conversations/' + conversationId + '/messages', {
       method: 'POST',
       headers,
       signal,
-      body: JSON.stringify({ content, vision: true, request_id: traceId, ...target }),
+      body: JSON.stringify(body),
     })
   },
   openEvents(conversationId: string, lastEventId: string | null, signal: AbortSignal) {
@@ -184,6 +199,19 @@ export const api = {
     if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`)
     if (lastEventId) headers.set('Last-Event-ID', lastEventId)
     return fetch(`${API_BASE}/api/conversations/${conversationId}/events?timeout=120`, { headers, signal })
+  },
+  visualization(id: string, revision?: number) {
+    const query = revision ? `?revision=${revision}` : ''
+    return request<VisualizationDetail>('/api/visualizations/' + id + query).then(checkedTrace)
+  },
+  createRevision(id: string, body: { base_revision: number; input: Record<string, unknown>; request_id: string }) {
+    return request<VisualizationDetail>('/api/visualizations/' + id + '/revisions', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }).then(checkedTrace)
+  },
+  note(id: string) {
+    return request<LearningNote>('/api/notes/' + id)
   },
 }
 

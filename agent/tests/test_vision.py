@@ -71,25 +71,22 @@ class VisionTests(unittest.TestCase):
             online.return_value.stem = self.key
             online.return_value.frames.return_value = {1: b"a", 2: b"b"}
             workers.return_value.submit.side_effect = [complete, pending[0], complete, pending[1]]
-            rows = list(analyze_frames(Mock(source_type="ONLINE", id="test"), [1, 2], interactive=True))
+            rows = list(analyze_frames(Mock(source_type="ONLINE", id="test", source="https://www.bilibili.com/video/BV1xG4y1F7nC?p=1"), [1, 2], interactive=True))
         self.assertEqual([r[2:] for r in rows], [("可见动作", None)] * 2)
         self.assertTrue(all(f.cancelled() for f in pending))
 
-    def test_spatial_cache_isolated_from_generic_description(self):
-        self.api.side_effect = [Mock(choices=[Mock(message=Mock(content=t))]) for t in ("画面描述","相对位置")]
-        self.assertEqual(self.client.describe(b"x",key=self.key),"画面描述")
+    def test_same_frame_uses_one_description_across_questions(self):
+        self.api.return_value = Mock(choices=[Mock(message=Mock(content="指针位于下标 2"))])
         for _ in range(2):
-            self.assertEqual(self.client.describe_spatial(b"x",key=self.key),"相对位置")
-        self.assertEqual(self.api.call_count,2)
-        self.assertIn("参照物",self.api.call_args.kwargs["messages"][0]["content"][0]["text"])
+            self.assertEqual(self.client.describe(b"x", key=self.key), "指针位于下标 2")
+        self.api.assert_called_once()
 
-    def test_toolbar_table_keeps_labels_and_marks_region(self):
-        from videomind.video.vision import _toolbar_text
-
-        result = _toolbar_text("<table><tr><td>插入</td><td>A&amp;B</td></tr></table>")
-        self.assertIn("工具栏", result)
-        self.assertIn("插入 A&B", result)
-        self.assertNotIn("<td>", result)
+    def test_interactive_ocr_preserves_code_instructions(self):
+        client = AliyunVisionClient(interactive=True)
+        with patch.object(client, "_result", return_value="left <= right") as invoke:
+            self.assertEqual(client.ocr(b"full-frame"), "left <= right")
+        self.assertEqual(invoke.call_args.args[-1], b"full-frame")
+        self.assertIn("运算符", invoke.call_args.args[-2])
 
     def test_only_truncation_retries_and_only_final_text_is_cached(self):
         with patch.dict("os.environ", VIDEOMIND_OCR_MAX_TOKENS="1024"):
@@ -155,7 +152,7 @@ class VisionTests(unittest.TestCase):
             online.return_value.frames.return_value = {1:b"a"}
             provider.return_value.describe.side_effect = exc
             provider.return_value.ocr.return_value = "标题"
-            video = Mock(source_type="ONLINE", id="test")
+            video = Mock(source_type="ONLINE", id="test", source="https://www.bilibili.com/video/BV1xG4y1F7nC?p=1")
             self.assertEqual(next(analyze_frames(video,[1],interactive=True))[2:], (None,"标题"))
             provider.return_value.ocr.return_value = ""
             with self.assertRaises(PermissionDeniedError):
@@ -192,7 +189,7 @@ class VisionTests(unittest.TestCase):
             online.return_value.frames.return_value = {1: b"a"}
             provider.return_value.describe.side_effect = describe
             provider.return_value.ocr.side_effect = ocr
-            video = Mock(source_type="ONLINE", id="test")
+            video = Mock(source_type="ONLINE", id="test", source="https://www.bilibili.com/video/BV1xG4y1F7nC?p=1")
             (sample,) = analyze_frames(video, [1], interactive=True)
             self.assertEqual(sample[2:], ("观察", None))
             with self.assertRaises(APIConnectionError):
@@ -204,7 +201,7 @@ class VisionTests(unittest.TestCase):
         with patch("videomind.video.vision.OnlineVideo") as online:
             online.return_value.stem = self.key
             online.return_value.frames.return_value = {1: b"a", 2: b"a", 3: b"b"}
-            video = Mock(source_type="ONLINE", id="v")
+            video = Mock(source_type="ONLINE", id="v", source="https://www.bilibili.com/video/BV1xG4y1F7nC?p=1")
             self.api.return_value = Mock(choices=[Mock(message=Mock(content="text"))])
             cold = list(analyze_frames(video, [1, 2, 3]))
             self.assertEqual([x[0] for x in cold], [1, 2, 3])
@@ -244,7 +241,7 @@ class VisionTests(unittest.TestCase):
             online.return_value.frames.return_value = {1: b"a", 2: b"b"}
             provider.return_value.describe.side_effect = call
             provider.return_value.ocr.side_effect = call
-            video = Mock(source_type="ONLINE", id="v")
+            video = Mock(source_type="ONLINE", id="v", source="https://www.bilibili.com/video/BV1xG4y1F7nC?p=1")
             self.addCleanup(vision._workers().shutdown)
             replies = list(callers.map(lambda _: list(vision.analyze_frames(video, [1, 2])), range(2)))
             self.assertEqual(peak, 2)

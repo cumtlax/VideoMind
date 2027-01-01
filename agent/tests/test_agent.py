@@ -200,7 +200,7 @@ class AgentTests(unittest.TestCase):
     def test_catalog_and_permissions(self):
         self.assertEqual(
             set(self.tools),
-            {"load_video", "search_video", "get_video_content", "get_frames", "create_output", "create_visualization"},
+            {"load_video", "search_video", "get_video_content", "get_frames", "create_output"},
         )
         for name, args in [
             ("load_video", {"action": "open"}),

@@ -109,7 +109,7 @@ file=<mp4、mkv、webm、avi、mov、m4v、mts 或 ts 文件>
 
 ## 播放与产物
 
-- 用 `POST /api/media/{conversation_id}/{video_id}/select` 切换提问目标。对应的 `/play` 接口为本地上传视频签发限于媒体读取的 HttpOnly Cookie，为线上视频返回平台链接。网页端支持 B 站、YouTube、抖音规范单视频地址，平台访问限制仍然适用。
+- 用 `POST /api/media/{conversation_id}/{video_id}/select` 切换提问目标。对应的 `/play` 接口为本地上传视频签发限于媒体读取的 HttpOnly Cookie，为线上视频返回 B 站单视频链接（历史其他来源只读，不提供外部播放）。仅支持 B 站规范单视频地址，平台访问限制仍然适用。
 - 本地播放器以 `GET /api/media/{conversation_id}/{video_id}/stream` 请求 Range。后端每次检查所属账户、会话、上传路径，返回实际媒体。网页与 API 通过同源部署或 Vite 代理配合。
 - 回答与历史接口中的 `evidence` 提供视频 ID 和毫秒范围，`visualizations` 提供可视化数据。
 - `GET /health` 检查 API 和 PostgreSQL 连接。RabbitMQ 与外部模型不包含在该检查中。
@@ -154,3 +154,11 @@ uv run --locked python -m scripts.benchmark_web
 ~~~
 
 模型并发值取 1 至 32。应根据实际服务容量设置，和每分钟 Token 配额分别核算。队列快照中的 ready_messages 只含待领取的 RabbitMQ 消息，awaiting_dispatch 来自数据库，包含正在发布和等待公平调度的任务。两个计数可能重叠。
+
+## 学习产物接口
+
+- `POST /api/conversations/{id}/messages`：可选字段 `visualization_context`（`visualization_id`、`revision`、`step`），用于“问这一步/控制演示”的冻结引用；其他额外字段仍被拒绝。响应新增 `learning_artifacts`（type、id、revision、title、source_label）与可选 `visualization_command`（locate 指令）。未携带 `visualization_context` 时请求签名与旧版逐字节一致。
+- `GET /api/visualizations/{id}?revision=N`：返回指定版本完整有界轨迹、`latest_revision` 与轻量版本目录；越权与不存在统一 404，非法版本 422。
+- `POST /api/visualizations/{id}/revisions`：`{base_revision, input, request_id}`，事务外运行同一变体；同请求同输入返回原版本，同编号异参或旧基线 409，输入不合法 422；纯改例不调用模型。
+- `GET /api/notes/{id}`：返回笔记正文、引用（视频时间与演示版本）与版本。
+- 历史消息接口的每条消息新增 `learning_artifacts`；SSE `message.completed` 等同字段。数据库变更需显式执行 `database/migrations/20270101_learning_artifacts.sql` 或 `uv run --locked python -m scripts.manage --init-db`（幂等）。

@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, StringConstraints
 from videomind.generation.visualization import Visualization
 
 from .chat import UsageResponse
+from .learning import LearningArtifactRef
 
 
 class Title(BaseModel):
@@ -25,11 +26,13 @@ class Conversation(BaseModel):
 
 class Message(BaseModel):
     upload: Literal["LOCAL", "ONLINE"] | None = None
+    video_id: UUID | None = None
     upload_status: str | None = None
     trace_id: str | None = None
     usage: UsageResponse | None = None
     evidence: list
     visualizations: list[Visualization]
+    learning_artifacts: list[LearningArtifactRef] = []
     tools: list[dict]
     steps: list[dict]
     task_ids: list[UUID]
@@ -54,4 +57,5 @@ class Video(BaseModel):
     completed_parts: int
     parse_ms: int | None = None
     bili_page: int | None = None
+    source: str | None = None
     error_message: str | None = None

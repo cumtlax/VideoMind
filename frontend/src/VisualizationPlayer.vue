@@ -47,7 +47,7 @@ function toggle() {
 }
 watch(speed, schedule)
 // 窄屏下移动到当前操作的元素，宽窗口优先跟随正在移动的一端。
-watch(index, (now, before) => {
+watch(index, (_now, before) => {
   const box = diagram.value
   if (!box || box.scrollWidth <= box.clientWidth) return
   const current = frame.value

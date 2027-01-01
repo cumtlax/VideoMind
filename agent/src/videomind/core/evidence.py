@@ -193,8 +193,6 @@ def _review_input(question, claims, chat, previous, transcript, analysis, timeli
     )
     if subset_allowed:
         rules += prompts.CHECK_SUBSET
-    if limits.toolbar:
-        rules += "菜单文字可引用画面标签，点击动作可由单独引用的口述支持，不能用单帧断言点击瞬间。回看时间由程序从证据附加。"
     frame = not analysis and any(s.get("type") == "FRAME" for c in claims for s in c.get("sources", []))
     can_complete = not (analysis or chat or transcript) and not any("interval" in c for c in claims)
     if can_complete:
@@ -205,9 +203,7 @@ def _review_input(question, claims, chat, previous, transcript, analysis, timeli
                   '{"verdict":"supported","incomplete":true}。答非所问不能通过。')
     if frame:
         rules += prompts.CHECK_FRAME
-        if limits.spatial:
-            rules += prompts.SPATIAL
-        rules += "\nFRAME 为本轮指定时刻的视觉模型观察，允许据此描述直接可见的物体和动作。核对视频与时刻。不得凭外观推断菜名、做法、身份或动机；OCR 只证明画面文字。"
+        rules += "\nFRAME 为本轮指定时刻的视觉模型观察，允许据此描述直接可见的物体和动作。核对视频与时刻。不得从外观推断不可见事实；OCR 只证明画面文字。"
     if chat:
         if mode == "feedback":
             rules = prompts.CHECK_FEEDBACK
@@ -647,9 +643,7 @@ def _with_times(answer, evidence, checks, ctx, seen, limits, analysis, question)
         times = sorted({(r["start_ms"], r["end_ms"]) for r in refs})
         labels = dict.fromkeys(replay_mark(a / 1000, b / 1000) for a, b in times)
         return " (" + ", ".join(labels) + ")"
-    if limits.toolbar and not analysis and any(r["type"] == "FRAME" for r in evidence):
-        answer += marks([r for r in evidence if r["type"] == "FRAME"])
-    elif limits.playback and limits.duration and not analysis:
+    if limits.playback and limits.duration and not analysis:
         spans = sorted((r["start_ms"], r["end_ms"]) for r in evidence)
         if len({r["video_id"] for r in evidence}) == 1 and max(b for _, b in spans) - spans[0][0] <= 30000:
             end = max(b for _, b in spans)

@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
+from videomind.storage import learning
 from videomind.storage.conversation import MemoryStore
 from videomind.storage.database import connection
 
@@ -35,6 +36,10 @@ def enqueue(store, version, question, row, spec, *, steps=()) -> tuple[UUID, str
         spec["vision"],
         spec.get("current"),
     ]
+    if spec.get("learning_goals"):
+        identity.append(spec["learning_goals"])
+    if spec.get("visualization_context"):
+        identity.append(spec["visualization_context"])
     key = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     mid = store.client_turn or uuid4()
     if store.client_turn:
@@ -157,7 +162,7 @@ def progress(req, steps):
     req.claimed_at = row[0]
 
 
-def finish(req, answer=None, evidence=(), artifacts=(), *, error=None):
+def finish(req, answer=None, evidence=(), artifacts=(), *, drafts=(), error=None):
     store = MemoryStore(req.session)
     with store.locked(None) as db:
         # 与 register 共用会话锁，避免生成后到提交前来源被替换。
@@ -189,6 +194,10 @@ def finish(req, answer=None, evidence=(), artifacts=(), *, error=None):
         if not row:
             return False
         if not error:
+            refs = learning.persist(db, req.session, req.id, drafts) if drafts else []
+            files = list(artifacts or [])
+            if refs:
+                files.append({"learning_artifacts": refs})
             db.execute(
                 """INSERT INTO messages(id,turn_id,conversation_id,video_id,task_id,scope,role,
                content,evidence,artifacts,created_at) VALUES(%s,%s,%s,%s,%s,%s,'ASSISTANT',%s,%s,%s,clock_timestamp())""",
@@ -201,7 +210,7 @@ def finish(req, answer=None, evidence=(), artifacts=(), *, error=None):
                     row[0],
                     answer,
                     Jsonb(evidence),
-                    Jsonb(artifacts),
+                    Jsonb(files),
                 ),
             )
         store.touch(db)

@@ -59,7 +59,7 @@ class WorkerTests(unittest.TestCase):
         with connection() as db:
             self.assertIsNone(db.execute("SELECT to_regclass('video_vectors_segment_model')").fetchone()[0])
             tables = db.execute("SELECT count(*) FROM pg_tables WHERE schemaname=current_schema()")
-            self.assertEqual(tables.fetchone()[0], 9)
+            self.assertEqual(tables.fetchone()[0], 12)
             unique = db.execute("""SELECT count(*) FROM pg_index
                 WHERE indrelid='video_vectors'::regclass AND indisunique AND NOT indisprimary""")
             self.assertEqual(unique.fetchone()[0], 1)
@@ -178,6 +178,18 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(self.send())
         self.assertEqual(self.tasks.details(self.task).status, "FAILED")
         self.assertFalse(self.tasks.pending_delivery())
+
+    def test_legacy_online_source_fails_without_network(self):
+        video, task, _ = self.tasks.register(
+            self.session, "https://www.youtube.com/watch?v=oBt53YbR9Kk", "ONLINE", "旧来源", "legacy"
+        )
+        with patch.object(self.worker.workflow, "run") as run:
+            self.assertFalse(self.worker.process(TaskMessage(task, 1).body()))
+        run.assert_not_called()
+        self.assertEqual(self.tasks.details(task).status, "FAILED")
+        self.assertNotIn(task, [t for t, _ in self.tasks.pending_delivery()])
+        legacy = next(r for r in self.tasks.videos_for_conversation(self.session) if r.id == video)
+        self.assertIn("仅保留历史记录", legacy.error_message)
 
     def test_uncommitted_failure_propagates_for_redelivery(self):
         with (

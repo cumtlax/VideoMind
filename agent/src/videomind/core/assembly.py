@@ -75,7 +75,6 @@ def review_items(model, prefix, items, answers, cache=None):
 
 
 _OBJECT = re.compile(r"《([^》\n]+)》")
-_ADVICE = re.compile(r"建议|推荐|选择|优先|更适合|取决于|怎么选|首选|取舍")
 
 
 def _attributed(answer, excerpts):
@@ -160,13 +159,9 @@ def evidence_conclusion(question, facts, dimensions):
                 n, line = matches[0]
                 return (f"数值线索：视频 {n} 出现了相同数值。视频 {targets[0]} 尚未核实该说法，"
                         f"仅凭数值不能认定对象相同。\n视频 {n} · {line}")
-    if rows and _ADVICE.search(question) and dimensions:
-        priority = dimensions[0]
-        supporting = [f"视频 {n} · {line}" for n,line in rows if priority in line]
-        return (f"建议（推断）：先核对同等条件下的{priority}表现，"
-                + (f"满足要求后再比较{dimensions[1]}。" if len(dimensions)>1 else "先不做绝对排名。")
-                + ("\n首要依据：" + supporting[0] if supporting else "现有信息不足以据此选出最优项。"))
-    if dimensions and len({n for n,_ in rows}) >= 2 and not re.search("都说|都提|是否都|是不是都", question):
+    if rows and re.search("都说|都提|是否都|是不是都", question):
+        return "根据上述逐片结果，暂不能确认所有视频都支持这一说法。"
+    if len({n for n, _ in rows}) >= 2:
         for label in dimensions:
             matched = {}
             for n,line in rows:
@@ -175,7 +170,6 @@ def evidence_conclusion(question, facts, dimensions):
             if len(matched) >= 2:
                 return f"按{label}对照（仅列已核实内容）：" + "\n".join(
                     f"视频 {n} · {line}" for n,line in matched.items())
-    if len({n for n, _ in rows}) >= 2 and not re.search("都说|都提|是否都|是不是都", question):
         # 只复用同一指标、同一单位的原句，不从数值相等推出产品相同。
         for unit in sorted(requested_units(question)):
             by_video = {}
@@ -185,8 +179,6 @@ def evidence_conclusion(question, facts, dimensions):
             if len(by_video) >= 2:
                 return "可核实的数值对照（各片条件见原句）：\n" + "\n".join(
                     f"视频 {n} · {line}" for n,line in by_video.items())
-    if rows and re.search("都说|都提|是否都|是不是都", question):
-        return "根据上述逐片结果，暂不能确认所有视频都支持这一说法。"
     return ""
 
 
@@ -210,8 +202,6 @@ def synthesize(model, question, facts, *, draft=None, excluded=(), dimensions=()
             return None
         text = raw["analysis"].strip()
         basis = raw.get("basis")
-        if basis is None and _ADVICE.search(text) and not re.search(r"\d", text):
-            basis = {str(n):list(rows) for n,rows in indexed.items()}
         if text and _grounded_comparison(text, basis, facts, indexed):
             return {"analysis":text,"basis":basis}
         return None
@@ -252,11 +242,6 @@ def synthesize(model, question, facts, *, draft=None, excluded=(), dimensions=()
 
 
 def render_outputs(ctx, question):
-    extras = []
-    for item in ctx.visualizations:
-        label = "Illustrative example" if english(question) else "动态示例"
-        title = " ".join(item["title"].split())
-        extras.append(f"{label} · {title}")
     if ctx.summary_slots:
         lines = []
         en = english(question)
@@ -269,9 +254,9 @@ def render_outputs(ctx, question):
             heading = f"{label} · {title[:36]}{'…' if len(title) > 36 else ''}"
             lines.append(f"## {heading}\n\n{body}" if "\n\n" in body else f"{heading}\n{body}")
         if lines:
-            return "\n\n".join([*lines, *extras])
+            return "\n\n".join(lines)
     return (
-        "\n".join([*ctx.summaries, *extras])
+        "\n".join(ctx.summaries)
         or ctx.notice
         or (
             "Unable to verify this item."
@@ -520,7 +505,6 @@ def combine_items(model, question, prefix, items, first, results, evidence):
     answers = [(first + i, text) for i, (_, text) in enumerate(results)]
     cache = {}
     uncertain = review_items(model, prefix, items, answers, cache)
-    revised = set()
     for partial in (False, True):
         changed = set()
         for number in sorted(uncertain):
@@ -541,12 +525,9 @@ def combine_items(model, question, prefix, items, first, results, evidence):
                 answers[idx] = (number, repaired)
                 changed.add(number)
         if changed:
-            revised.update(changed)
             uncertain -= changed
             uncertain.update(review_items(model, prefix, items, answers, cache))
     for i, (agent, _) in enumerate(results, first):
-        if i in uncertain or i in revised:
-            agent.context.visualizations.clear()
         if i not in uncertain:
             evidence.extend(dict(ref, item=i) for ref in agent.evidence)
     return integrate_answers(answers, first, len(items), english(question), uncertain)

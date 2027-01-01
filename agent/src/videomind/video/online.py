@@ -19,50 +19,102 @@ from videomind.video.segments import Segments, duration_of
 from videomind.video.transcription import ASR_VERSION
 
 
-def canonical_url(url):
-    parts = urlsplit(url)
-    if parts.scheme not in ("https", "http") or not parts.hostname or parts.username is not None:
-        raise ValueError("需要有效的 HTTP(S) 单视频链接")
-    host = parts.hostname.removeprefix("www.")
+ONLY_BILIBILI = "仅支持 B 站单视频链接或本地视频上传"
+BILIBILI_HOSTS = frozenset({"bilibili.com", "www.bilibili.com", "m.bilibili.com"})
+SHORT_HOST = "b23.tv"
+VIDEO_ID = re.compile(r"(?:BV[A-Za-z0-9]{10}|av[0-9]+)")
+PAGE_NUMBER = re.compile(r"[0-9]{1,6}")
+SHORT_TOKEN = re.compile(r"[a-zA-Z0-9_-]{1,64}")
+
+
+class UnsupportedSource(ValueError):
+    """历史在线来源不在当前支持的 B 站入口范围内，按不可重试处理。"""
+
+
+def _bilibili_page(parts):
+    """只接受 B 站单视频页面，规范化为 https 地址并保留所选分 P。"""
+    if parts.scheme not in ("http", "https"):
+        raise ValueError(ONLY_BILIBILI)
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("视频地址不能包含用户信息")
+    default_port = 443 if parts.scheme == "https" else 80
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError("视频地址端口无效") from None
+    if port is not None and port != default_port:
+        raise ValueError("B 站视频地址只能使用默认端口")
+    if parts.hostname not in BILIBILI_HOSTS:
+        raise ValueError(ONLY_BILIBILI)
     path = parts.path.strip("/").split("/")
-    query = parse_qs(parts.query)
-    if host == "b23.tv":
-        # 固定访问官方短域名，不跟随 Location，不向目标地址转发凭据。
+    if len(path) != 2 or path[0] != "video" or not VIDEO_ID.fullmatch(path[1]):
+        raise ValueError("请提供 B 站 /video/ 下的标准单视频地址，例如 https://www.bilibili.com/video/BV1xx411c7mD")
+    pages = parse_qs(parts.query, keep_blank_values=True).get("p", ["1"])
+    if len(pages) != 1 or not PAGE_NUMBER.fullmatch(pages[0]) or int(pages[0]) < 1:
+        raise ValueError("分 P 编号必须是一个正整数，如 ?p=2")
+    return f"https://www.bilibili.com/video/{path[1]}?p={int(pages[0])}"
+
+
+def _short_target(token):
+    """短链只访问官方短域一次，不自动跟随跳转，只接受指向 B 站单视频的 Location。"""
+    try:
+        with httpx.stream("GET", "https://" + SHORT_HOST + "/" + token, timeout=6, follow_redirects=False) as result:
+            destination = result.headers.get("location", "") if result.is_redirect else ""
+    except httpx.HTTPError:
+        raise ValueError("短链接解析失败，请粘贴 B 站视频完整地址") from None
+    if not destination:
+        raise ValueError("短链接未返回视频地址，请粘贴 B 站视频完整地址")
+    target = urlsplit(destination)
+    if target.hostname == SHORT_HOST:
+        raise ValueError("短链接不能指向另一个短链接，请粘贴 B 站视频完整地址")
+    if target.hostname not in BILIBILI_HOSTS:
+        raise ValueError("请粘贴 B 站单视频完整地址")
+    return _bilibili_page(target)
+
+
+def canonical_url(url):
+    """B 站单视频与 b23.tv 短链唯一入口。其他站点、媒体直链一律拒绝。"""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError(ONLY_BILIBILI)
+    parts = urlsplit(url.strip())
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError(ONLY_BILIBILI)
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("视频地址不能包含用户信息")
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError("视频地址端口无效") from None
+    default_port = 443 if parts.scheme == "https" else 80
+    if port is not None and port != default_port:
+        raise ValueError("视频地址只能使用默认端口")
+    hostname = parts.hostname.lower()
+    if hostname == SHORT_HOST:
         token = parts.path.strip("/")
-        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", token):
+        if not SHORT_TOKEN.fullmatch(token) or parts.query or parts.fragment:
             raise ValueError("无效的 B 站短链接")
-        try:
-            with httpx.stream("GET", "https://b23.tv/" + token, timeout=6, follow_redirects=False) as result:
-                destination = result.headers.get("location", "") if result.is_redirect else ""
-        except httpx.HTTPError:
-            raise ValueError("短链接解析失败，请粘贴 B 站视频完整地址") from None
-        if urlsplit(destination).hostname not in {"www.bilibili.com", "bilibili.com", "m.bilibili.com"}:
-            raise ValueError("请粘贴 B 站单视频完整地址")
-        return canonical_url(destination)
-    if host == "douyin.com":
-        key = path[1] if len(path) == 2 and path[0] == "video" else query.get("modal_id", [""])[0]
-        if re.fullmatch(r"\d+", key):
-            return f"https://www.douyin.com/video/{key}"
-        raise ValueError("请提供抖音单条视频链接，或包含 modal_id 的视频页面")
-    if host in ("youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be",
-                "youtube-nocookie.com"):
-        if host == "youtu.be":
-            key = path[0]
-        elif path[0] in ("shorts", "embed", "live") and len(path) > 1:
-            key = path[1]
-        else:
-            key = query.get("v", [""])[0]
-        if not re.fullmatch(r"[a-zA-Z0-9_-]{11}", key):
-            raise ValueError("请提供 YouTube 单条视频链接，暂不处理频道或播放列表")
-        return "https://www.youtube.com/watch?v=" + key
-    if host in ("bilibili.com", "m.bilibili.com"):
-        if len(path) != 2 or path[0] != "video" or not re.fullmatch(r"BV[A-Za-z0-9]{10}|av[0-9]+", path[1]):
-            raise ValueError("请提供有效的 B 站 BV 或 av 单视频地址")
-        pages = parse_qs(parts.query, keep_blank_values=True).get("p", ["1"])
-        if len(pages) != 1 or not re.fullmatch(r"[0-9]{1,6}", pages[0]) or int(pages[0]) < 1:
-            raise ValueError("分 P 编号必须是一个正整数，如 ?p=2")
-        return f"https://www.bilibili.com/video/{path[1]}?p={int(pages[0])}"
-    return url
+        return _short_target(token)
+    return _bilibili_page(parts)
+
+
+def is_bilibili_source(source):
+    """不访问网络的本地判断：已保存来源是否为 B 站单视频地址。"""
+    if not isinstance(source, str):
+        return False
+    try:
+        return _bilibili_page(urlsplit(source.strip())) is not None
+    except ValueError:
+        return False
+
+
+def display_source(source):
+    """历史记录渲染用：仅本地规范化已保存地址，不发起短链解析请求。"""
+    if not isinstance(source, str):
+        return None
+    try:
+        return _bilibili_page(urlsplit(source.strip()))
+    except ValueError:
+        return None
 
 
 def download_error(detail):
@@ -108,6 +160,10 @@ class OnlineVideo:
             raise ValueError(download_error(result.stderr))
         return result
 
+    def requested_page(self):
+        pages = parse_qs(urlsplit(self.url).query, keep_blank_values=True).get("p", ["1"])
+        return int(pages[0])
+
     def metadata(self):
         if self.info is None:
             with cache.temporary() as tmp:
@@ -116,7 +172,13 @@ class OnlineVideo:
             info = json.loads(result.stdout)
             if not isinstance(info, dict) or "entries" in info or info.get("is_live"):
                 raise ValueError("仅支持单条非直播视频")
+            page = self.requested_page()
+            # 所选分集越界时不能回落到 P1：yt-dlp 会返回空格式或缺失分集编号。
+            if page > 1 and not str(info.get("id", "")).endswith(f"_p{page}"):
+                raise ValueError("所选分集不存在，请核对链接中的 p 参数")
             if not info.get("formats") and not choose_track(info, "auto"):
+                if page > 1:
+                    raise ValueError("所选分集不存在或不可用，请核对链接中的 p 参数")
                 raise ValueError(download_error(result.stderr))
             self.info = info
         return self.info

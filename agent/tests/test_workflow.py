@@ -159,7 +159,7 @@ class WorkflowTests(unittest.TestCase):
                             "-t", "30", str(clip)], check=True, timeout=20)
             local = visual_samples([], 0, 30000, clip)
             self.assertEqual([int(t / 7.5) for t in local], [0, 1, 2, 3])
-            remote = OnlineVideo("https://example.org/video")
+            remote = OnlineVideo("https://www.bilibili.com/video/BV1xG4y1F7nC")
             with patch.object(remote, "_section", return_value=clip) as download:
                 times = visual_samples([], 90000, 120000, remote)
                 self.assertEqual(times, [t + 90 for t in local])

@@ -197,7 +197,8 @@ class TaskRepository:
                        v.source_type,c.current_video_id=v.id,
                        """ + PARSE_MS_SQL + """,
                        CASE WHEN v.source_type='ONLINE' AND v.source LIKE 'https://www.bilibili.com/video/%%'
-                            THEN substring(v.source from '[?]p=([0-9]{1,6})$')::int END
+                            THEN substring(v.source from '[?]p=([0-9]{1,6})$')::int END,
+                       CASE WHEN v.source_type='ONLINE' THEN v.source END
                 FROM latest t JOIN videos v ON v.id=t.video_id
                 JOIN conversations c ON c.id=t.conversation_id
                 JOIN users u ON u.id=c.user_id

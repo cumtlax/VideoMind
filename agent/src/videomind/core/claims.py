@@ -1,6 +1,5 @@
 import re
 from decimal import ROUND_HALF_UP, Decimal
-from itertools import pairwise
 from unicodedata import normalize
 
 from videomind.core.facts import ALIASES as _UNITS
@@ -117,29 +116,6 @@ def duration_object(text):
 
 _STAGE_TIME = re.compile(r"(?:^|[，,；;。])([^，,；;。]{2,20})[,，](?:耗时|用时|需要|历时)"
                          r"(\d+(?:小时(?:\d+分钟?)?|分钟|秒))")
-
-
-def stage_candidates(question, seen):
-    """仅提取相邻口述间被切开的阶段与时长，交给与模型草稿相同的核验流程。"""
-    if not re.search(r"多久|用时|耗时|时长|多少分钟", question):
-        return []
-    cues = sorted((c for c in seen.values() if c.id.startswith("S")), key=lambda c:c.start)
-    candidates = []
-    for a,b in pairwise(cues):
-        if not 0 <= b.start - a.end <= 0.5 or not a.text.endswith(("，",",")):
-            continue
-        if not re.match(r"(?:耗时|用时|需要|历时)\d", b.text):
-            continue
-        matches = _STAGE_TIME.findall(a.text+b.text)
-        if not matches or len(matches)>4:
-            continue
-        label = matches[0][0]
-        if label not in question and not (re.search(r"\d+%$",label) and label[0] in question):
-            continue
-        candidates.extend({"answer":f"{stage}用时{duration}", "subject":stage.removeprefix("最终"),
-                 "sources":[{"id":a.id},{"id":b.id}]}
-                for stage,duration in matches if not values(stage))
-    return candidates
 
 
 def _stage_matches(claim):
@@ -339,7 +315,7 @@ def clean_answer(text):
     text = re.sub(r"\[(?:S|F)\d+(?:-\d+)*\]", "", text)
     text = re.sub(r"[（(]\s*S\d{4,}(?:\s*[,，、]\s*S\d{4,})*\s*[）)]", "", text)
     text = re.sub(
-        r"https?://(?:www\.)?(?:bilibili\.com/video/|youtube\.com/watch\?|youtu\.be/)\S+",
+        r"https?://(?:www\.|m\.)?(?:bilibili\.com/video/|b23\.tv/)\S+",
         "",
         text,
     )

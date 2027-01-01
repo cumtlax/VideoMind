@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { submission } from '../src/composer.ts'
 
 const link = 'https://www.bilibili.com/video/BV178w1z7EHQ?p=57&from=test'
+const short = 'https://b23.tv/Ab123'
 const file = new File(['test'], 'demo.mp4')
 test('中文问题紧跟链接，保留分集参数', () => {
   assert.deepEqual(submission(link + '，老师用的什么工具？'), {
@@ -11,13 +12,13 @@ test('中文问题紧跟链接，保留分集参数', () => {
   })
   assert.equal(submission('帮我分析这个视频 ' + link).question, '帮我分析这个视频')
 })
-test('英文句末标点和抖音链接', () => {
-  for (const url of ['https://youtu.be/oBt53YbR9Kk', 'https://www.douyin.com/jingxuan?modal_id=123']) {
+test('英文句末标点和 b23 短链', () => {
+  for (const url of [short, 'https://m.bilibili.com/video/BV178w1z7EHQ']) {
     assert.equal(submission('Summarize ' + url + '.').source, url)
   }
 })
 test('只发链接或文件时不生成默认问题', () => {
-  for (const url of [link, 'https://youtu.be/oBt53YbR9Kk']) {
+  for (const url of [link, short]) {
     assert.deepEqual(submission(url), { source: url, question: '' })
   }
   assert.deepEqual(submission(link + '。'), { source: link, question: '' })
@@ -39,7 +40,16 @@ test('多个视频提示分开发送', () => {
 })
 
 test('短链和不支持的直链不能吞掉用户问题', () => {
-  assert.equal(submission('https://b23.tv/Ab123 讲了什么').source, 'https://b23.tv/Ab123')
-  assert.throws(() => submission('https://example.org/movie.mp4 讲了什么'), /本地文件/)
-  assert.throws(() => submission('https://example.org/movie.mp4', file), /本地文件/)
+  assert.equal(submission(short + ' 讲了什么').source, short)
+  assert.throws(() => submission('https://example.org/movie.mp4 讲了什么'), /本地视频上传/)
+  assert.throws(() => submission('https://example.org/movie.mp4', file), /本地视频上传/)
+})
+test('非 B 站视频链接提示仅支持 B 站或本地上传', () => {
+  for (const url of ['https://www.youtube.com/watch?v=oBt53YbR9Kk', 'https://youtu.be/oBt53YbR9Kk', 'https://www.douyin.com/video/123']) {
+    assert.throws(() => submission(url), /B 站单视频链接或本地视频上传/)
+  }
+  assert.deepEqual(submission('对照 https://www.youtube.com/watch?v=oBt53YbR9Kk 的讲解'), {
+    source: undefined,
+    question: '对照 https://www.youtube.com/watch?v=oBt53YbR9Kk 的讲解',
+  })
 })

@@ -31,9 +31,7 @@ class ConstraintTests(unittest.TestCase):
     def test_mixed_question(self):
         limits = OutputLimits.read("哪个时间段？泡多久？")
         self.assertTrue(limits.playback and limits.duration)
-        self.assertTrue(OutputLimits.read("点击菜单上的哪个按钮").toolbar)
-        self.assertTrue(OutputLimits.read("原神测试的温度是多少？红米和 iQOO 呢？").multiple)
-        self.assertFalse(OutputLimits.read("右键点击菜单").toolbar)
+        self.assertTrue(OutputLimits.read("当前 mid 是多少？left 和 right 呢？").multiple)
 
     def test_summary_count_uses_distinct_real_anchors(self):
         cues = {f"S{i}": Cue(f"S{i}", i*20, i*20+2, "片段") for i in range(1,5)}

@@ -64,6 +64,8 @@ def answer(req, factory=model_from_env):
     ctx.limits = requirements(spec)
     ctx.plan_on_resume = bool(spec.get("plan_on_resume")) and len(ctx.pinned) == 1
     ctx.touched.update(UUID(video) for video in spec["tasks"])
+    ctx.visualization_context = spec.get("visualization_context")
+    ctx.learning_goals = tuple(spec.get("learning_goals", ()))
     ctx.resume_hint = f"\n后台续答。按视频 UUID 分别核实以下原请求范围，时间单位毫秒：{ctx.limits}"
     agent = VideoAgent(model, ctx)
     try:
@@ -157,7 +159,12 @@ def _finish_claim(req,responder,error,meta):
         LOG.warning("续答 %s 未完成（%s）", req.id, type(exc).__name__)
         pending.finish(req, error="本次自动回答未完成，可重新提问，无需重新上传视频。")
     else:
-        written = pending.finish(req, *result)
+        if len(result) == 4:
+            answer, evidence, artifacts, drafts = result
+        else:
+            answer, evidence, artifacts = result
+            drafts = ()
+        written = pending.finish(req, answer, evidence, artifacts, drafts=drafts)
         meta["outcome"] = "COMPLETED" if written else "STALE"
 
 

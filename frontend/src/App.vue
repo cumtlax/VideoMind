@@ -3,10 +3,11 @@ import { onMounted, ref, computed } from 'vue'
 import {
   Trash2,
   Pencil,
-  PanelLeft,
   LogOut,
   MessageSquare,
   Plus,
+  PanelLeftClose,
+  PanelLeftOpen,
   Eye,
   EyeOff,
   Search,
@@ -22,7 +23,8 @@ const user = ref<User | null>(null),
 const register = ref(false),
   busy = ref(false),
   show = ref(false),
-  drawer = ref(false)
+  drawer = ref(false),
+  collapsed = ref(false)
 // 有登录令牌时先保持空白启动态，避免刷新瞬间先闪一下登录页再跳工作台。
 const restoring = ref(Boolean(localStorage.getItem('videomind.access_token')))
 // 首个会话的历史消息和视频列表都就绪前，用白色遮罩盖住工作台中间帧。
@@ -109,6 +111,10 @@ function toggleMode() {
   show.value = false
   error.value = ''
 }
+function toggleHistory() {
+  if (window.matchMedia('(max-width: 1050px)').matches) drawer.value = !drawer.value
+  else collapsed.value = !collapsed.value
+}
 function logout(expired = false) {
   epoch++
   target.value = undefined
@@ -117,7 +123,7 @@ function logout(expired = false) {
   user.value = null
   chats.value = []
   editing.value = current.value = query.value = title.value = password.value = ''
-  show.value = drawer.value = register.value = false
+  show.value = drawer.value = register.value = collapsed.value = false
   restoring.value = false
   booted.value = false
   error.value = expired ? '登录已过期，请重新登录。' : ''
@@ -147,6 +153,7 @@ async function create() {
     query.value = title.value = ''
     current.value = c.id
     if (window.matchMedia('(max-width: 1050px)').matches) drawer.value = true
+    collapsed.value = false
     edit(c)
   } catch (e) {
     if (key === epoch) fail(e)
@@ -249,12 +256,19 @@ onMounted(() => {
       </section>
     </section>
   </main>
-  <main v-else class="workspace">
+  <main v-else class="workspace" :class="{ 'aside-collapsed': collapsed }">
     <div v-if="active && !booted" class="boot-mask" aria-busy="true"></div>
     <button v-if="drawer" class="shade" aria-label="收起侧栏" @click="drawer = false"></button>
-    <aside :class="{ drawer }">
+    <aside v-if="!collapsed || drawer" :class="{ drawer }">
       <strong class="wordmark"
         ><span class="logo"></span>VideoMind<button
+          class="collapse"
+          aria-label="收起会话列表"
+          title="收起会话列表"
+          @click="toggleHistory()"
+        >
+          <PanelLeftClose /></button
+        ><button
           class="mobile"
           aria-label="收起侧栏"
           @click="drawer = false"
@@ -262,9 +276,20 @@ onMounted(() => {
           <X /></button
       ></strong>
       <button class="primary new" :disabled="creating" @click="create"><Plus />新建会话</button>
-      <label class="filter"
-        ><Search /><input v-model="query" placeholder="搜索会话" aria-label="搜索会话"
-      /></label>
+      <label class="filter">
+        <Search aria-hidden="true" />
+        <input
+          v-model="query"
+          type="text"
+          placeholder="搜索会话"
+          aria-label="搜索会话"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <button v-if="query" type="button" class="clear" aria-label="清空搜索" @click.prevent="query = ''">
+          <X />
+        </button>
+      </label>
       <small>会话记录</small>
       <nav>
         <div v-for="c in matches" :key="c.id" class="conversation" :class="{ current: c.id === current }">
@@ -330,17 +355,31 @@ onMounted(() => {
       </footer>
     </dialog>
     <div class="desk">
-      <header>
-        <button class="mobile" aria-label="打开会话" @click="drawer = true"><PanelLeft /></button
-        ><strong>{{ active?.title || 'VideoMind' }}</strong
-        ><button class="mobile" aria-label="新建会话" @click="create"><Plus /></button>
-      </header>
+      <button
+        v-if="collapsed"
+        type="button"
+        class="expand-history"
+        aria-label="展开会话列表"
+        title="展开会话列表"
+        @click="collapsed = false"
+      >
+        <PanelLeftOpen />
+      </button>
       <p v-if="error" role="alert">{{ error }}</p>
-      <Studio v-if="active" :key="active.id" :cid="active.id" @expired="logout(true)" @ready="booted = true" />
+      <Studio
+        v-if="active"
+        :key="active.id"
+        :cid="active.id"
+        :title="active.title || undefined"
+        @expired="logout(true)"
+        @ready="booted = true"
+        @toggle-history="toggleHistory"
+        @logout="logout()"
+      />
       <div v-else class="welcome">
         <span class="logo"></span>
         <h2>开始你的第一次对话</h2>
-        <p>新建会话后，把视频拖入输入框，或发送视频链接和问题。</p>
+        <p>新建会话后，把视频拖入输入框，或发送 B 站单视频链接和问题。</p>
         <button class="primary" :disabled="creating" @click="create"><Plus />新建会话</button>
       </div>
     </div>

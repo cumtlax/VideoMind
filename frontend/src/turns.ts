@@ -71,6 +71,7 @@ export type ReplyEvent = {
   steps: Step[]
   evidence: Evidence[]
   visualizations: StoredMessage['visualizations']
+  learning_artifacts?: StoredMessage['learning_artifacts']
   usage: StoredMessage['usage']
 }
 
@@ -84,7 +85,8 @@ export function updatePending(messages: StoredMessage[], event: ReplyEvent): boo
   q.steps = event.steps
   if (event.answer !== null && event.status === 'COMPLETED') {
     messages.push({ ...q, id: event.message_id, role: 'ASSISTANT', content: event.answer,
-      evidence: event.evidence, visualizations: event.visualizations, usage: event.usage,
+      evidence: event.evidence, visualizations: event.visualizations,
+      learning_artifacts: event.learning_artifacts, usage: event.usage,
       created_at: new Date().toISOString() })
   }
   return true
@@ -104,7 +106,8 @@ export function applyReply(
   list.push({ ...base, id: 'q-' + id, role: 'USER', content: question })
   if (reply.status === 'COMPLETED')
     list.push({ ...base, id: 'a-' + id, role: 'ASSISTANT', content: reply.answer,
-      usage: reply.usage, evidence: reply.evidence, visualizations: reply.visualizations })
+      usage: reply.usage, evidence: reply.evidence, visualizations: reply.visualizations,
+      learning_artifacts: reply.learning_artifacts })
   return list
 }
 

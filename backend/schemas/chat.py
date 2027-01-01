@@ -4,6 +4,8 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, StringConstraints
 from videomind.generation.visualization import Visualization
 
+from .learning import AskVisualizationContext, LearningArtifactRef
+
 
 class AskRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -12,6 +14,7 @@ class AskRequest(BaseModel):
     request_id: UUID | None = None
     video_id: UUID | None = None
     submitted_task_id: UUID | None = None
+    visualization_context: AskVisualizationContext | None = None
 
 
 class UsageResponse(BaseModel):
@@ -30,4 +33,6 @@ class AskResponse(BaseModel):
     wait_status: str | None = None
     evidence: list
     visualizations: list[Visualization]
+    learning_artifacts: list[LearningArtifactRef] = []
+    visualization_command: dict | None = None
     usage: UsageResponse

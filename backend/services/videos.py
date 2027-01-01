@@ -1,14 +1,13 @@
 from contextlib import suppress
 from pathlib import PureWindowsPath
 from typing import BinaryIO
-from urllib.parse import urlsplit
 from uuid import UUID
 
 import pika
 from videomind.storage import cache
 from videomind.storage.accounts import Workspace
 from videomind.storage.database import DatabaseError
-from videomind.video.online import canonical_url
+from videomind.video.online import canonical_url, is_bilibili_source
 from videomind.workflow.queue import TaskPublisher
 from videomind.workflow.tasks import TaskSubmission, submit_task
 
@@ -63,18 +62,6 @@ def submit_url(space: Workspace, body: URLSource):
         url = canonical_url(str(body.url))
     except ValueError as exc:
         raise ServiceError(400, str(exc)) from None
-    if urlsplit(url).hostname not in (
-        "www.bilibili.com",
-        "www.youtube.com",
-        "www.douyin.com",
-    ) or not url.startswith(
-        (
-            "https://www.bilibili.com/video/",
-            "https://www.youtube.com/watch?v=",
-            "https://www.douyin.com/video/",
-        )
-    ):
-        raise ServiceError(400, "请输入哔哩哔哩、YouTube 或抖音的单条视频链接")
     return submit_source(space, body.conversation_id, url)
 
 
@@ -118,6 +105,9 @@ def resume(space: Workspace, video_id: UUID, task_id: UUID | None):
         raise ServiceError(404, "视频不存在")
     if row["status"] != "PAUSED":
         raise ServiceError(409, "当前任务不在暂停状态")
+    origin = space.video_origin(video_id)
+    if origin and origin["source_type"] == "ONLINE" and not is_bilibili_source(origin["source"]):
+        raise ServiceError(400, "该在线来源不在当前支持范围，仅保留历史记录，不能恢复解析")
     if not space.resume_video(video_id, row["task_id"]):
         raise ServiceError(409, "任务状态已变化，请刷新后重试")
     publisher = None

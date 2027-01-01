@@ -24,7 +24,8 @@ class VisualizationTests(unittest.TestCase):
         self.ctx = ToolContext(uuid4(), self.row.id, model=self.model)
         self.ctx.videos = lambda: [self.row]
         self.agent = VideoAgent(self.model, self.ctx)
-        self.tool = self.agent.by_name["create_visualization"]
+        self.ctx.learning = True
+        self.tool = VideoAgent(self.model, self.ctx).by_name["extract_example"]
 
     def test_invalid_parameters_never_reach_model(self):
         for changes in (
@@ -34,9 +35,9 @@ class VisualizationTests(unittest.TestCase):
             {"html": "<script>bad()</script>"}, {"title": " "},
         ):
             with self.subTest(changes=changes), self.assertRaises(ValidationError):
-                self.tool.invoke({"spec": {**SPEC, **changes}})
+                Visualization.model_validate({**SPEC, **changes})
         self.model.invoke.assert_not_called()
-        self.assertFalse(self.ctx.visualizations)
+        self.assertFalse(self.ctx.learning_drafts)
 
     def test_flow_and_array_specs(self):
         flow = {"title": "流程", "kind": "flow", "steps": [
@@ -45,39 +46,34 @@ class VisualizationTests(unittest.TestCase):
         for spec in (SPEC, flow, dict(SPEC, kind="binary_search", values=[1, 2]),
                      dict(SPEC, kind="bubble_sort", target=None)):
             self.assertEqual(Visualization.model_validate(spec).kind, spec["kind"])
-        self.tool.invoke({"spec": flow})
-        self.assertEqual(self.ctx.visualizations[0]["steps"], flow["steps"])
+        self.assertNotIn("create_visualization", self.agent.by_name)
 
-    def test_requires_visible_current_sources_and_supported_review(self):
+    def test_requires_visible_current_sources_and_supported_variant(self):
         self.ctx.record(self.row, "S0001", "SUBTITLE", 0, 4000)
-        self.ctx.seen["S0001"] = Cue("S0001", 0, 4, "滑动窗口")
-        args = {"spec": SPEC, "source_ids": ["S0001"]}
+        self.ctx.seen["S0001"] = Cue("S0001", 0, 4, "交换法全排列 [1,2]")
+        args = dict(algorithm="permutations", variant="used_array", nums=[1,2], source_ids=["S0001"])
         self.ctx.visible = set()
         with self.assertRaises(ValueError):
             self.tool.invoke(args)
         self.ctx.visible = {"S0001"}
-        with self.assertRaises(ValueError):
-            self.tool.invoke(dict(args, video_id="2"))
-        self.model.invoke.assert_not_called()
-        self.model.invoke.return_value = AIMessage(content='{"supported":false}')
-        with self.assertRaises(ValueError):
-            self.tool.invoke(args)
-        self.assertFalse(self.ctx.visualizations)
+        self.assertIn("unsupported", self.tool.invoke(args))
+        self.assertFalse(self.ctx.learning_candidates)
         self.assertFalse(self.ctx.output_keys)
 
     def test_wait_for_video(self):
         self.row = replace(self.row, status="PENDING", coverage=[])
         with self.assertRaises(AwaitVideo):
-            self.tool.invoke({"spec": SPEC, "video_id": "1"})
-        self.assertFalse(self.ctx.visualizations)
+            self.agent.by_name["get_video_content"].invoke({})
+        self.assertFalse(self.ctx.learning_drafts)
 
     def test_agent_can_correct_invalid_arguments(self):
         self.model.bind_tools.return_value.invoke.side_effect = [
-            AIMessage(content="", tool_calls=[{"name": "create_visualization", "id": str(i),
-                                               "args": {"spec": spec}}])
-            for i, spec in enumerate((dict(SPEC, values=[0]), SPEC))
+            AIMessage(content="", tool_calls=[{"name":"create_visualization","args":{"candidate_id":"C99"},"id":"a"}]),
+            AIMessage(content="", tool_calls=[{"name":"extract_example","id":"b","args":{
+                "algorithm":"permutations","variant":"used_array","nums":[1,2],"user_input":True}}]),
+            AIMessage(content="", tool_calls=[{"name":"create_visualization","args":{"candidate_id":"C1"},"id":"c"}]),
+            AIMessage(content="全排列已生成。"),
         ]
-        result = self.agent.ask("演示最短子数组")
-        self.assertIn("最短子数组", result)
-        self.assertEqual(len(self.ctx.visualizations), 1)
-        self.assertEqual(self.model.invoke.call_count, 1)
+        self.assertIn("全排列", self.agent.ask("演示 [1,2] 的全排列"))
+        self.assertEqual(len(self.ctx.learning_drafts), 1)
+        self.assertEqual(self.model.bind_tools.return_value.invoke.call_count, 4)

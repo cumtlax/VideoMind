@@ -9,7 +9,7 @@ from langchain_core.messages import AIMessage
 from videomind.context.session import ToolContext
 from videomind.core.agent import VideoAgent
 from videomind.core.assembly import combine_videos, evidence_conclusion
-from videomind.core.claims import approved_indices, stage_candidates, validate_claim
+from videomind.core.claims import approved_indices, validate_claim
 from videomind.core.comparison import _claims, record_coverage
 from videomind.core.constraints import OutputLimits, question_parts
 from videomind.core.evidence import VerifiedPartial, check_answer
@@ -32,14 +32,13 @@ class TurnPolicyTests(unittest.TestCase):
         )
         self.assertNotIn("能确认的是视频 2", answer)
 
-    def test_all_sequential_events(self):
-        cues = {
-            f"S{i}": Cue(f"S{i}", i, i + 1, t)
-            for i, t in enumerate(
-                ("充至100%，", "耗时20分钟。", "充至100%，", "耗时32分钟。")
-            )
-        }
-        self.assertEqual(len(stage_candidates("两款充满多久？", cues)), 2)
+    def test_sequential_events_require_their_own_sources(self):
+        cues = {"S1": Cue("S1", 0, 1, "初始化耗时20秒"), "S2": Cue("S2", 1, 2, "排序耗时32秒")}
+        for key, cue in cues.items():
+            claim = {"answer": cue.text, "sources": [{"id": key, "quote": cue.text}]}
+            validate_claim(claim, cues, "")
+            with self.assertRaises(ValueError):
+                validate_claim(dict(claim, answer=cues["S2" if key == "S1" else "S1"].text), cues, "")
 
     def test_field_cannot_invent_number(self):
         rows = [{"field": "峰值99瓦", "text": "实测稳定", "ids": [1]}]

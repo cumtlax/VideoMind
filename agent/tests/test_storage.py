@@ -24,9 +24,12 @@ class StorageTests(unittest.TestCase):
         for table in (
             "users", "conversations", "videos", "video_tasks", "video_parts",
             "video_segments", "video_vectors", "messages", "file_cleanup",
+            "algorithm_examples", "visualizations", "learning_notes",
         ):
             self.assertIn(f"CREATE TABLE IF NOT EXISTS {table} (", text)
-        self.assertEqual(text.count("CREATE TABLE"), 9)
+        self.assertEqual(text.count("CREATE TABLE"), 12)
+        self.assertIn("visualizations_first_slot", text)
+        self.assertIn("visualizations_request", text)
         self.assertIn("public.vector NOT NULL", text)
         self.assertIn("WAITING_FOR_VIDEO", text)
         self.assertIn("UNIQUE(task_id, part_number)", text)

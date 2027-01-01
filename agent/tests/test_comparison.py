@@ -194,16 +194,13 @@ class ComparisonTests(unittest.TestCase):
         self.assertIn("画质接近",result)
         self.assertIn("| 视频 | 续航 | 画质 |",result)
 
-    def test_numeric_frame_uses_local_transcript_and_not_history(self):
+    def test_decimal_transcript_alone_does_not_trigger_frame_request(self):
         self.ctx.touched.add(self.rows[1].id)
-        self.ctx.seen["S1"] = Cue("S1", 160, 166, "5.27瓦")
-        self.ctx.seen["S2"] = Cue("S2", 166, 170, "5.27瓦，45.3度")
-        self.ctx.refs = {"S1":self.refs[1],"S2":self.refs[1]}
+        self.ctx.seen["S1"] = Cue("S1", 160, 166, "运行时间为 5.27 秒")
+        self.ctx.refs = {"S1": self.refs[1]}
         executor = Mock()
-        self.agent._prefetch_numeric_frame("5.27瓦和45.3度来自什么场景？", executor, [])
-        self.assertEqual(executor.prefetch.call_args.args[0]["args"]["timestamps"],[168.0])
-        executor.reset_mock()
-        self.agent._prefetch_numeric_frame("另一个数值为9.21瓦", executor, [])
+        self.agent.plan = TurnPlan("fact", video="2")
+        self.agent._prefetch_visual_evidence(executor, [], [])
         executor.prefetch.assert_not_called()
 
     def test_asr_version_glued_to_duration_needs_independent_support(self):
@@ -330,17 +327,16 @@ class ComparisonTests(unittest.TestCase):
         for wrong in ({"1":"功耗"}, {"1":basis["3"],"3":basis["1"]}, {"1":"", "3":"功耗"}):
             self.assertFalse(_grounded_comparison("功耗有差异", wrong, facts))
 
-    def test_qualitative_advice_gets_auto_basis_without_numbers(self):
+    def test_qualitative_advice_requires_explicit_sources(self):
         from videomind.core.assembly import synthesize
 
         self.model.invoke.side_effect = [
-            message(analysis="如果最看重夜间拍照，建议优先考虑影像表现更稳定的一方，续航作为第二考虑。"),
+            message(analysis="建议优先选择递归版本。"),
             message(supported=True),
         ]
-        answer = synthesize(self.agent.model, "我最看重夜间拍照，其次续航，你建议怎么选？",
-                            {1:"夜间偏绿且噪点明显", 2:"未测夜间拍照"})
-        self.assertIn("建议", answer)
-        self.assertEqual(self.model.invoke.call_count, 2)
+        answer = synthesize(self.model, "两种解法怎么选？", {1:"递归实现", 2:"迭代实现"})
+        self.assertNotIn("建议优先选择递归版本", answer)
+        self.model.invoke.assert_called_once()
 
     def test_missing_or_unverifiable_basis_never_reaches_final_review(self):
         from videomind.core.assembly import synthesize
@@ -375,18 +371,16 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(len(refs),2)
         self.assertEqual(self.model.invoke.call_count,2)
 
-    def test_charge_completion_repairs_and_rechecks_split_phrase(self):
-        ctx = self._short_clip("各片充电功率多少，充满需要多久？","设备支持80瓦有线充电，充至100%，",
-                               "耗时52分钟，最终涓流保护结束，用时1小时12分钟。")
+    def test_no_extra_claims_from_adjacent_durations(self):
+        ctx = self._short_clip("各片讲解时长和运行时间是多少？", "演示用时30秒，", "耗时52分钟。")
         self.model.invoke.side_effect = [
-            message(facts=[{"field":"charging_power","text":"支持80瓦","ids":[1]}]),
-            message(keep=[1,2,3]),
+            message(facts=[{"field":"演示时长","text":"演示用时30秒","ids":[1]}]),
+            message(keep=[1]),
         ]
-        answer, refs = extract_facts(self.model,ctx,"")
-        self.assertIn("充电功率：支持80瓦",answer)
-        self.assertIn("52分钟",answer)
-        self.assertIn("1小时12分钟",answer)
-        self.assertEqual(len(refs),2)
+        answer, refs = extract_facts(self.model, ctx, "")
+        self.assertIn("30秒", answer)
+        self.assertNotIn("52分钟", answer)
+        self.assertEqual(len(refs), 1)
 
     def test_only_reviewed_values_reach_answer(self):
         ctx = self._short_clip("充满大约多久？","充到显示百分百耗时是48分钟。","标称90瓦。")
@@ -419,14 +413,12 @@ class ComparisonTests(unittest.TestCase):
         self.assertNotIn("画质最佳",answer)
         self.assertEqual([r["start_ms"] for r in refs],[0,2000])
 
-    def test_charge_nodes_keep_power_and_join_wireless(self):
-        ctx = self._short_clip("各多少瓦，充满多久？","配备66瓦有线充电，","充到显示百分百耗时是49分钟。",
-                               "另一个区别是无线。","充电甲给到了25瓦，乙没有。")
-        self.model.invoke.side_effect = [message(facts=[]),message(keep=[1,2,3])]
-        answer,refs = extract_facts(self.model,ctx,"")
-        for fact in ("66瓦","49分钟","无线充电甲给到了25瓦"):
-            self.assertIn(fact,answer)
-        self.assertEqual(len(refs),4)
+    def test_empty_extraction_never_splices_measurements_across_sentences(self):
+        ctx = self._short_clip("各多少瓦，充满多久？", "配备66瓦有线充电，", "充到显示百分百耗时是49分钟。",
+                               "另一个区别是无线。", "充电甲给到了25瓦，乙没有。")
+        self.model.invoke.return_value = message(facts=[])
+        self.assertEqual(extract_facts(self.model, ctx, ""), ("", []))
+        self.model.invoke.assert_called_once()
 
     def test_absent_table_column_never_fills_from_other_source(self):
         ctx = self._short_clip("用表格列出续航和速度","续航较好","其他方面")

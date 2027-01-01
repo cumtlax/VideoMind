@@ -1,0 +1,11 @@
+start: 0 / 142
+after ArrowRight: 1 / 142
+after ArrowRight 2: 2 / 142
+after ArrowLeft: 1 / 142
+input focused ArrowRight keeps step: true (1 / 142)
+after play click button=暂停
+after 1.7s playing step=2 / 142
+paused stays: true (2 / 142)
+slider to 20 -> 20 / 142 button=播放
+active code line: 15            dfs()
+changed vars: 

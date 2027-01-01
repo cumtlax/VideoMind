@@ -42,7 +42,7 @@ class BatchRunner:
         self.shared = turn_cache(self._lookup)
         self.compact = bool(comparison and not self.parent.compare_sources and not english(self.parent.question)
                             and not re.search(r"画面|截图|图中|屏幕上|可见|表格里|逐帧|字幕原文|\d+:\d+",self.parent.question))
-        self.frames = FrameMemo(spatial=agent.limits.spatial)
+        self.frames = FrameMemo()
         self.focus = self.parent.current_video_id
         self.wait = None
         self.results = []
@@ -230,6 +230,4 @@ class BatchRunner:
             self.results,
             self.evidence,
         )
-        for agent, _ in self.results:
-            self.parent.visualizations.extend(agent.context.visualizations)
         return text

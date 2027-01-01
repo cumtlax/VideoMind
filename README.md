@@ -1,8 +1,8 @@
 # VideoMind
 
-VideoMind 是一个支持简体中文和英文的长视频分析助手。上传本地视频或粘贴 B 站、YouTube、抖音的单视频链接，就能在同一会话里提问、总结全片、比较多段视频。
+VideoMind 是一个支持简体中文和英文的长视频分析助手。上传本地视频或粘贴 B 站单视频链接，就能在同一会话里提问、总结全片、比较多段视频。
 
-将文件拖入对话框，或直接发送链接。B 站支持完整视频链接及可直接跳转到视频页的 `b23.tv` 短链。多 P 视频只解析所选分集，省略 `p` 时默认 P1。要分析其他分集，请另发带 `?p=2` 等分集编号的链接。可以附上问题，也可以等解析后再问。右侧显示每个视频的进度，点击视频即可切换。已解析的片段可以立即查询，需要等待的问题会在资料就绪后自动续答。
+将文件拖入对话框，或直接发送链接。网页仅支持 B 站单视频链接（完整地址及可直接跳转到视频页的 `b23.tv` 短链）或本地视频上传，其他站点链接不会抓取。多 P 视频只解析所选分集，省略 `p` 时默认 P1。要分析其他分集，请另发带 `?p=2` 等分集编号的链接。可以附上问题，也可以等解析后再问。右侧显示每个视频的进度，点击视频即可切换。已解析的片段可以立即查询，需要等待的问题会在资料就绪后自动续答。历史记录中的非 B 站来源只保留原消息和已有资料，不能重新解析、播放或抽帧。
 
 | 想做什么 | 可以这样问 |
 | --- | --- |
@@ -44,7 +44,7 @@ VideoMind 是一个支持简体中文和英文的长视频分析助手。上传�
 
 可以指定“15 字以内”“给两个回看时间点”或同时询问“在哪一段、实际持续多久”。回看坐标取自已核验的原片资料，实际持续时间由字幕或画面中的内容支持。可核实的回看点不足时不补造时间。
 
-询问菜单或工具栏时，画面理解仍使用整帧，OCR 优先读取顶部区域。要核对工作表或右键菜单，请明确说明目标。OCR 默认输出上限为 4096 Token，可用 `VIDEOMIND_OCR_MAX_TOKENS` 调低。调低后仅在输出达到长度上限时允许一次扩大至 4096 的补读，可能产生额外费用。截断的文字不会写入成功缓存。
+视觉理解与 OCR 均读取完整画面，优先保留代码、输入输出与算法图示。OCR 默认输出上限为 4096 Token，可用 `VIDEOMIND_OCR_MAX_TOKENS` 调低。调低后仅在输出达到长度上限时允许一次扩大至 4096 的补读，可能产生额外费用。截断的文字不会写入成功缓存。
 
 ## 可观测性
 
@@ -109,3 +109,13 @@ uv run --locked python -m scripts.serve
 Vue 3 + TypeScript 提供工作台，FastAPI 通过 SSE 推送进度和回答。LangChain 与百炼 DeepSeek V4.1 Flash 负责问答和工具调用，Qwen3-VL-Plus 负责画面理解，Qwen-VL-OCR 提取画面文字，RabbitMQ 分发视频任务，Worker 使用 yt-dlp、FFmpeg、Fun-ASR 和 Qwen 处理视频。PostgreSQL 与 pgvector 保存资料和记忆，检索使用 BM25、Qwen3.7 Text Embedding（2560 维）、RRF 和 Qwen3.7 Text Rerank。重排暂不可用时保留特征排序。
 
 [架构](docs/architecture.md) · [前端](frontend/README.md) · [后端 API](backend/README.md) · [使用与维护](docs/usage.md) · [自动评测](evaluation/README.md) · [并发与恢复测试](docs/reports/web-load.md) · [开发复盘](docs/问题复盘/README.md)
+
+## 算法学习工作台（V1）
+
+除原有视频问答外，工作台新增左学习区 / 右 AI 对话的自适应双栏：左侧「视频 / 动态演示 / 学习笔记」三标签，顶部保留当前视频选择器、解析进度与账户入口，窄屏（<900px）切换「学习 / 对话」。新会话居中输入，提供“概括视频 / 生成笔记 / 动态演示”快捷意图，不创建空任务。
+
+- **确定性演示引擎**：`agent/src/videomind/algorithms/` 以服务端轨迹为唯一事实源。首版三个变体：704 二分查找 `binary_search.closed`（闭区间）与 `binary_search.half_open`（左闭右开）、46 全排列 `permutations.used_array`（used 数组，按原数组顺序扫描）。引擎校验严格整数输入（二分 0–64 个非降序整数 + target；全排列 1–5 个互异整数），单次最多 5000 帧、编码后 4 MiB、计算 2 秒，可用 `VIDEOMIND_DEMO_MAX_FRAMES/BYTES/SECONDS` 调整。每帧包含事件、代码行、变量、调用栈、树节点与结果计数，历史帧不泄漏未来分支。
+- **学习循环**：学习请求走统一工具循环（`extract_example`、`create_visualization`、`get_execution_state`、`control_visualization`、`create_notes` 等），先取证再核验候选，缺数值时向用户提出一个关键问题，不猜数组；视频原代码与模板代码分开说明，标注“原片案例 · 模板演示 / 自定义案例 · 模板演示 / 等价示例 · 未逐行还原原片”。
+- **播放器**：上一步/播放/下一步/重置/调速/进度拖动/键盘（←/→/空格/Home/End），可编辑输入并“重新运行”（纯改例，不调用模型），支持“问这一步”冻结步骤引用、回看原片、版本目录切换、减少动效；变量区按逻辑前驱显示执行前/执行后差异。
+- **持久化与接口**：`database/init.sql` 新增 `algorithm_examples`、`visualizations`、`learning_notes` 三表（增量迁移见 `database/migrations/20270101_learning_artifacts.sql`）。接口：`POST /api/conversations/{id}/messages` 可选 `visualization_context`；`GET /api/visualizations/{id}?revision=N`；`POST /api/visualizations/{id}/revisions`；`GET /api/notes/{id}`。改例按 `request_id` 幂等，旧基线或同编号异参返回 409，越权/不存在 404，参数或步骤越界 422。
+- **测试**：`python -m unittest discover -s agent/tests -t agent`（需 `VIDEOMIND_TEST_DSN` 运行数据库用例）、`python -m unittest discover -s backend/tests -t .`、`node --experimental-strip-types --test frontend/tests/{composer,turns,visualization,markdown,trace,command}.test.mjs`、`npm --prefix frontend run build`。共享演示夹具位于 `agent/tests/fixtures/visualization/`。

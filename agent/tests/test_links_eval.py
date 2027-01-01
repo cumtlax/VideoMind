@@ -3,7 +3,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
-from videomind.video.online import canonical_url
+from videomind.video.online import canonical_url, display_source, is_bilibili_source
 
 from evaluation.e2e import grade, run_cases, summary
 
@@ -13,9 +13,41 @@ class LinkTests(unittest.TestCase):
         url = "https://www.bilibili.com/video/BV1xG4y1F7nC"
         self.assertEqual(canonical_url(url + "/?spm=foo&p=02"), url + "?p=2")
         self.assertEqual(canonical_url(url), url + "?p=1")
-        for part in ("0", "-1", "", "2&p=1", "1.2", "abc"):
+        self.assertEqual(canonical_url(url.replace("www.", "m.")), url + "?p=1")
+        self.assertEqual(canonical_url(url.replace("https://www.", "http://")), url + "?p=1")
+        self.assertEqual(
+            canonical_url("https://bilibili.com/video/av12345?p=3&vd_source=x"),
+            "https://www.bilibili.com/video/av12345?p=3",
+        )
+        for part in ("0", "-1", "", "2&p=1", "1.2", "abc", "1234567"):
             with self.assertRaises(ValueError):
                 canonical_url(url + "?p=" + part)
+
+    def test_only_bilibili_single_video_accepted(self):
+        rejected = [
+            "https://www.youtube.com/watch?v=oBt53YbR9Kk",
+            "https://youtu.be/oBt53YbR9Kk",
+            "https://www.youtube-nocookie.com/embed/oBt53YbR9Kk",
+            "https://www.douyin.com/video/123",
+            "https://example.org/video/BV1xG4y1F7nC",
+            "https://cdn.example.com/demo.mp4",
+            "https://www.bilibili.com.evil.org/video/BV1xG4y1F7nC",
+            "https://evil.bilibili.com/video/BV1xG4y1F7nC",
+            "https://user@www.bilibili.com/video/BV1xG4y1F7nC",
+            "https://www.bilibili.com:8443/video/BV1xG4y1F7nC",
+            "https://www.bilibili.com/bangumi/play/1",
+            "https://www.bilibili.com/list/1",
+            "https://live.bilibili.com/1",
+            "https://www.bilibili.com/video/BV1xG4y1F7nC/extra",
+            "https://www.bilibili.com/video/BV123",
+            "ftp://www.bilibili.com/video/BV1xG4y1F7nC",
+        ]
+        for url in rejected:
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError):
+                    canonical_url(url)
+        self.assertFalse(is_bilibili_source("https://www.youtube.com/watch?v=oBt53YbR9Kk"))
+        self.assertTrue(is_bilibili_source("https://www.bilibili.com/video/BV1xG4y1F7nC?p=1"))
 
     def test_short_destination_checked(self):
         dest = "https://www.bilibili.com/video/BV1xG4y1F7nC?p=4"
@@ -25,11 +57,30 @@ class LinkTests(unittest.TestCase):
             )
             self.assertEqual(canonical_url("https://b23.tv/abc"), dest)
             self.assertFalse(stream.call_args.kwargs["follow_redirects"])
-            stream.return_value.__enter__.return_value = httpx.Response(
-                302, headers={"Location": "https://example.org"}
+            for location in (
+                "https://example.org",
+                "https://b23.tv/other",
+                "https://www.youtube.com/watch?v=oBt53YbR9Kk",
+                "",
+            ):
+                with self.subTest(location=location):
+                    stream.return_value.__enter__.return_value = httpx.Response(
+                        302, headers={"Location": location} if location else {}
+                    )
+                    with self.assertRaises(ValueError):
+                        canonical_url("https://b23.tv/abc")
+            for url in ("https://b23.tv/abc?x=1", "https://b23.tv/", "https://b23.tv/" + "a" * 65):
+                with self.assertRaises(ValueError):
+                    canonical_url(url)
+
+    def test_display_normalization_never_calls_network(self):
+        with patch("httpx.stream", side_effect=AssertionError("history must not resolve short links")):
+            self.assertEqual(display_source("https://www.youtube.com/watch?v=oBt53YbR9Kk"), None)
+            self.assertEqual(
+                display_source("https://m.bilibili.com/video/BV1xG4y1F7nC?p=2&spm=x"),
+                "https://www.bilibili.com/video/BV1xG4y1F7nC?p=2",
             )
-            with self.assertRaises(ValueError):
-                canonical_url("https://b23.tv/abc")
+            self.assertEqual(display_source("https://b23.tv/abc"), None)
 
 
 class ProtocolTests(unittest.TestCase):

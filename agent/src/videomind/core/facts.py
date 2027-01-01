@@ -237,48 +237,7 @@ def table_facts(cue):
             if not metric:
                 continue
             n, unit = metric
-            yield (
-                Fact(
-                    cells[0],
-                    label,
-                    n,
-                    unit,
-                    condition,
-                    cue.id,
-                    cue.start,
-                ),
-                head,
-                cell,
-            )
-
-
-def table_candidates(question, seen):
-    """只提供明确点名的单个指标，多个表格或字段歧义时交给模型核对。"""
-    matches = []
-    for key, cue in seen.items():
-        if not key.startswith("F"):
-            continue
-        for fact, head, cell in table_facts(cue):
-            label = re.split(r"[(（]", fact.attribute)[0].strip()
-            if fact.condition and fact.condition not in question:
-                continue
-            if label in question or len(label) >= 2 and label[-2:] in question:
-                matches.append((fact, head, cell))
-    if (
-        not 2 <= len(matches) <= 12
-        or len({(f.source_id, h, f.attribute) for f, h, _ in matches}) != 1
-    ):
-        return []
-    names = [f.subject for f, _, _ in matches]
-    if not all(names) or len(set(names)) != len(names):
-        return []
-    return [
-        {
-            "answer": f"{f.subject} {f.attribute}：{cell}",
-            "sources": [{"id": f.source_id}],
-        }
-        for f, _, cell in matches
-    ]
+            yield Fact(cells[0], label, n, unit, condition, cue.id, cue.start)
 
 
 def bind_fact(row, cues):
@@ -326,7 +285,7 @@ def bind_fact(row, cues):
         if "|" in cue.text or "\t" in cue.text:
             matches_in_table = [
                 fact
-                for fact, _, _ in table_facts(cue)
+                for fact in table_facts(cue)
                 if compact(fact.subject) == compact(subject)
                 and attribute
                 and compact(attribute) in compact(fact.attribute)

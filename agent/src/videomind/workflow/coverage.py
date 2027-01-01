@@ -40,7 +40,9 @@ def require(row, mode, start=None, end=None):
     else:
         raise ValueError("未知覆盖方式")
     if row.status in ("FAILED", "CANCELLED", "READY"):
-        raise ValueError("任务已结束且未覆盖所需资料，请重新提交视频或调整区间。")
+        detail = getattr(row, "error_message", None)
+        reason = f"：{detail[:120]}" if detail else ""
+        raise ValueError(f"任务已结束且未覆盖所需资料{reason}。请重新提交视频或调整区间。")
     raise AwaitVideo(row, mode, start, end)
 
 

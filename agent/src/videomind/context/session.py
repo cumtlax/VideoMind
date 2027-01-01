@@ -186,7 +186,6 @@ class ToolContext:
     output_keys: set = field(default_factory=set)
     visible: set | None = None
     refs: dict = field(default_factory=dict)
-    visualizations: list[dict] = field(default_factory=list)
     steps: list = field(default_factory=list)
     summaries: list = field(default_factory=list)
     visible_turns: tuple = ()
@@ -201,7 +200,6 @@ class ToolContext:
     notice: str = ""
     touched: set = field(default_factory=set)
     expand_context: bool = False
-    sample_hint: tuple[UUID, float] | None = None
     discussion: bool = False
     topic: str = ""
     topic_scoped: bool = False
@@ -224,6 +222,14 @@ class ToolContext:
     parent_request: TurnInput | None = None
     field_status: dict[str, str] = field(default_factory=dict)
     verified_cells: dict[str, str] = field(default_factory=dict)
+    visualization_context: dict | None = None
+    # 仅在本轮复用已验证轨迹，不写入待答或模型上下文。
+    validated_trace: dict | None = field(default=None, repr=False)
+    learning_drafts: list[dict] = field(default_factory=list)
+    learning: bool = False
+    learning_goals: tuple[str, ...] = ()
+    learning_candidates: dict = field(default_factory=dict)
+    visualization_commands: list = field(default_factory=list)
 
     def need(self, row, mode, start=None, end=None):
         video = str(row.id)
@@ -437,22 +443,6 @@ class ToolContext:
             "segment_id": str(segment_id) if segment_id else None,
         }
 
-    def visualization_sources(self, row):
-        return {
-            key: {
-                "type": ref["type"],
-                "start_ms": ref["start_ms"],
-                "excerpt": self.summary_quotes.get(key) or self.seen[key].text,
-            }
-            for key, ref in self.refs.items()
-            if ref["task_id"] == str(row.task_id)
-            and ref["type"] != "FRAME_DESCRIPTION"
-            and (
-                key in self.summary_quotes
-                or (key in self.seen and (self.visible is None or key in self.visible))
-            )
-        }
-
     def record_summary(self, row, summary, records, *, compact=False):
         body = summary.brief.splitlines()[0] if compact else summary.markdown or summary.brief
         claims = summary.claims
@@ -557,10 +547,6 @@ class ToolContext:
             hits = list(result.hits)
             lines.append(result.status)
             speech = [r for r in candidates if r[1] in ("ASR", "SUBTITLE")]
-            if hits and not self.seen and not locate:
-                anchor = next((r for r in hits if r[1] != "VIDEO_METADATA"), None)
-                if anchor:
-                    self.sample_hint = row.id, (anchor[2] + anchor[3]) / 2000
             window = None if locate else topic_span(self.question, [(r[2],r[4]) for r in speech])
             if window:
                 # 优先明确主题内的命中，保留转场后的检索结果供核对，不截掉较晚的证据。

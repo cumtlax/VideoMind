@@ -1,5 +1,5 @@
 import type { ReplyEvent } from './turns'
-import { api, ApiError, type Step, type Video, type AskTarget, type AskResponse } from './api'
+import { api, ApiError, type Step, type Video, type AskTarget, type AskContext, type AskResponse } from './api'
 
 type VideoUpdate = Pick<
   Video,
@@ -38,8 +38,9 @@ export async function ask(
   traceId: string,
   target: AskTarget,
   step: (value: Step) => void,
+  context?: AskContext,
 ): Promise<AskResponse> {
-  const response = await api.ask(cid, content, signal, traceId, target)
+  const response = await api.ask(cid, content, signal, traceId, target, context)
   if (!response.ok) {
     const body = await response.json().catch(() => ({}))
     throw new ApiError(

@@ -63,14 +63,16 @@ def generate_answer(agent: VideoAgent, question: str, history: History):
     artifacts = [
         *([{"comparison": ctx.comparison_notes}] if ctx.comparison_notes else []),
         *agent.tool_log,
-        *({"visualization": spec} for spec in ctx.visualizations),
+        *({"visualization_command": command} for command in getattr(ctx, "visualization_commands", [])),
         {"steps": ctx.steps, "trace_id": trace_id()},
         {"usage": asdict(agent.model.usage)},
     ]
+    drafts = list(getattr(ctx, "learning_drafts", []) or [])
     return (
         text,
         agent.evidence,
         artifacts,
+        drafts,
     )
 
 
@@ -136,10 +138,10 @@ class ChatService:
             lazy=True,
         )
 
-    def ask(self, question: str) -> ChatReply:
+    def ask(self, question: str, visualization_context: dict | None = None, *, validated_trace=None) -> ChatReply:
         started = perf_counter()
         with span("chat", conversation_id=self.conversation_id) as meta:
-            reply = self._ask(question)
+            reply = self._ask(question, visualization_context, validated_trace)
             # 已生成回答的耗时与写入历史的快照一致。待答回执只计本次请求。
             if reply.wait_status:
                 reply.usage.duration_ms = round((perf_counter() - started) * 1000)
@@ -149,10 +151,12 @@ class ChatService:
                         output_tokens=u.outputs,evidence_count=len(reply.evidence))
             return reply
 
-    def _ask(self, question):
+    def _ask(self, question, visualization_context=None, validated_trace=None):
         model = self.metered()
         history = History(self.store, self.policy, model)
         ctx = self.context()
+        ctx.visualization_context = visualization_context
+        ctx.validated_trace = validated_trace
         agent = VideoAgent(model, ctx, trace=self.trace)
         started = perf_counter()
         try:
@@ -163,7 +167,7 @@ class ChatService:
                 if not row.coverage and row.status not in ("READY", "FAILED", "CANCELLED"):
                     ctx.plan_on_resume = True
                     ctx.need(row, "full")
-            text, evidence, artifacts = generate_answer(agent, question, history)
+            text, evidence, artifacts, drafts = generate_answer(agent, question, history)
             if (ctx.operation and not ctx.seen and not evidence
                     and agent.plan.mode not in ("operation", "chat", "feedback", "knowledge")
                     and ctx.current_video_id):
@@ -190,6 +194,7 @@ class ChatService:
             version=history.version,
             correction=agent.correction,
             artifacts=artifacts,
+            drafts=drafts,
         )
         if focus is not None and focus != ctx.current_video_id:
             self.current_video_id = next(
@@ -215,9 +220,13 @@ class ChatService:
             parent_span_id=span_id(),
             current=current if current in tasks else str(wait.row.id),
             needs=ctx.needs,
-            plan_on_resume=ctx.plan_on_resume,
+            plan_on_resume=bool(ctx.plan_on_resume or ctx.learning),
             prior_usage=asdict(usage),
         )
+        if ctx.learning_goals:
+            spec["learning_goals"] = list(ctx.learning_goals)
+        if ctx.visualization_context:
+            spec["visualization_context"] = ctx.visualization_context
         turn_id, status, created = pending.enqueue(
             self.store, version, question, wait.row, spec, steps=ctx.steps
         )

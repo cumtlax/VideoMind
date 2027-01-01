@@ -83,7 +83,8 @@ class Workspace:
             rows = cur.execute(
                 """SELECT m.id,m.turn_id,m.role,m.content,m.status,m.created_at,m.evidence,m.artifacts,
                           m.task_id, m.required_coverage->'tasks' AS targets,
-                          m.required_coverage->>'trace_id' AS trace_id, t.status AS upload_status
+                          m.required_coverage->>'trace_id' AS trace_id, t.status AS upload_status,
+                          m.video_id
                    FROM messages m JOIN conversations c ON c.id=m.conversation_id
                    LEFT JOIN video_tasks t ON t.id=m.task_id AND t.conversation_id=c.id
                    WHERE c.user_id=%(owner)s AND c.id=%(cid)s AND m.role IN ('USER','ASSISTANT')
@@ -91,7 +92,7 @@ class Workspace:
                    -- 旧版网页只登记任务。用原任务时间补显一次，避免回写历史和暴露本地路径。
                    SELECT t.id,t.id,'USER',CASE WHEN v.source_type='ONLINE' THEN v.source ELSE v.title END,
                           'COMPLETED',t.created_at,'[]'::jsonb,jsonb_build_array(jsonb_build_object('upload',v.source_type)),
-                          t.id,NULL,replace(t.trace_id::text,'-',''),t.status
+                          t.id,NULL,replace(t.trace_id::text,'-',''),t.status,t.video_id
                    FROM video_tasks t JOIN conversations c ON c.id=t.conversation_id
                    JOIN videos v ON v.id=t.video_id AND v.owner_id=c.user_id
                    WHERE c.user_id=%(owner)s AND c.id=%(cid)s AND t.trace_id IS NOT NULL
@@ -115,6 +116,14 @@ class Workspace:
                    JOIN video_tasks t ON t.video_id=v.id JOIN conversations c ON c.id=t.conversation_id
                    WHERE v.owner_id=%s AND c.user_id=%s AND c.id=%s AND v.id=%s LIMIT 1""",
                 (self.owner, self.owner, conversation_id, video_id),
+            ).fetchone()
+
+    def video_origin(self, video_id: UUID):
+        """只读取当前账户视频的来源类型与地址，用于来源能力判断。"""
+        with connection() as db, db.cursor(row_factory=dict_row) as cur:
+            return cur.execute(
+                "SELECT source_type,source FROM videos WHERE id=%s AND owner_id=%s",
+                (video_id, self.owner),
             ).fetchone()
 
     def owns_conversation(self, conversation_id: UUID) -> bool:

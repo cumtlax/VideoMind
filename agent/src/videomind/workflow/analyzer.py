@@ -231,11 +231,11 @@ class ScreenText(str):
     """纯 OCR 观察。保留字符串接口，但不能升级为视觉描述。"""
 
 
-def frame_evidence(row, times, *, toolbar=False, spatial=False):
+def frame_evidence(row, times):
     """按需采集画面，将描述和 OCR 分开存储、建索引。"""
     video = VideoRepository().get(row.id)
     segments = SegmentRepository()
-    for t, path, description, ocr in analyze_frames(video, times, interactive=True, toolbar=toolbar, spatial=spatial):
+    for t, path, description, ocr in analyze_frames(video, times, interactive=True):
         ms = round(t * 1000)
         part = segments.part_for_time(row.task_id, ms)
         if part:

@@ -80,14 +80,14 @@ class PendingTests(unittest.TestCase):
                 WHERE q.conversation_id=%s AND q.role='USER' AND q.request_key IS NOT NULL
                 AND q.status IN ('COMPLETED','FAILED') ORDER BY q.created_at""", (self.session,)).fetchall()
 
-    def part(self, n):
+    def part(self, n, text="空值缓存 60 秒。"):
         part = PartRepository().create(self.task, self.video, n, n * 90000, (n + 1) * 90000, status="READY")
         SegmentRepository().create(
             self.video,
             "SUBTITLE",
             n * 90000,
             n * 90000 + 9000,
-            "空值缓存 60 秒。",
+            text,
             part_id=part,
         )
         self.repo.update(self.task, status="PARTIAL", total_parts=3, completed_parts=n + 1)
@@ -133,26 +133,30 @@ class PendingTests(unittest.TestCase):
         from videomind.storage.database import connection
 
         self.invoke.side_effect = [self.end]
-        reply = self.chat.ask("根据90秒之后的讲解，演示缓存流程")
+        reply = self.chat.ask("根据90秒之后的讲解，演示全排列")
         self.assertEqual(reply.wait_status, "WAITING_FOR_VIDEO")
-        self.part(1)
+        self.part(1, "全排列使用 used 数组，输入 [1,2,3]。")
         self.repo.register(self.session, str(uuid4()), "LOCAL", "另一个视频", "test")
-        spec = {"kind": "flow", "title": "空值缓存", "steps": [
-            {"label": "写入", "detail": "缓存空值"}, {"label": "到期", "detail": "60 秒后失效"},
-        ]}
-        self.invoke.side_effect = [self.end, call("create_visualization", spec=spec, source_ids=["S0001"])]
-        self.chat.model.invoke.return_value = AIMessage(content='{"supported":true}')
+        self.invoke.side_effect = [
+            self.end,
+            call("extract_example", algorithm="permutations", variant="used_array", nums=[1,2,3], source_ids=["S0001"]),
+            call("create_visualization", candidate_id="C1"),
+            AIMessage(content="全排列已生成。"),
+        ]
         resume.scan(lambda req: resume.answer(req, lambda: self.chat.model))
         turn, = self.chat.history()
         self.assertEqual(turn.id, reply.turn_id)
         self.assertEqual(turn.evidence[0]["video_id"], str(self.video))
-        self.assertIn("空值缓存", turn.answer)
+        self.assertIn("全排列", turn.answer)
         with connection() as db:
             artifacts, = db.execute(
                 "SELECT artifacts FROM messages WHERE turn_id=%s AND role='ASSISTANT'", (turn.id,)
             ).fetchone()
-        demo, = [item["visualization"] for item in artifacts if "visualization" in item]
-        self.assertEqual(demo["steps"], spec["steps"])
+        from videomind.storage.learning import drafts_from_artifacts, visualization_detail
+        demo, = drafts_from_artifacts(artifacts)
+        detail = visualization_detail(demo["id"], 1)
+        self.assertEqual(detail["spec"]["input"]["nums"], [1,2,3])
+        self.assertEqual(len(detail["result"]), 6)
 
     def test_usage_includes_tools_review_and_resets(self):
         self.chat.trace = lambda *parts: print(*parts, file=sys.stderr)
@@ -319,7 +323,7 @@ class PendingTests(unittest.TestCase):
             SegmentRepository().create(video, "SUBTITLE", n*90000, n*90000+9000, text, part_id=part)
         self.repo.update(task, status="READY", total_parts=2, completed_parts=2)
         self.chat.model.invoke.side_effect = [
-            AIMessage(content='{"mode":"structure","basis":"video"}'),
+            AIMessage(content='{"mode":"summary","timeline":true,"basis":"video"}'),
             AIMessage(content='{"claims":[{"answer":"随后去钟楼。","sources":[{"id":"S0002"}]},'
                               '{"answer":"未发生的计划。","sources":[{"id":"S9999"}]},'
                               '{"answer":"先到开元寺。","sources":[{"id":"S0001"}]}]}'),

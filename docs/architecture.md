@@ -61,7 +61,7 @@ Web 视频接口把账户会话 ID 和来源一起提交给应用服务。上传
 | --- | --- |
 | [planner.py](../agent/src/videomind/core/planner.py) | 校验拆题结果和视频编号，保留公共题干及原始题号，分配抽帧额度，决定首次预取 |
 | [batch.py](../agent/src/videomind/core/batch.py) | 同一个 Agent 按计划执行各题。独立只读题最多并发三项，依赖前文的题目串行处理。按原顺序合并焦点、工具记录和待答需求 |
-| [executor.py](../agent/src/videomind/core/executor.py) | 按允许的工具范围执行预取和模型请求，去重、限制读取次数、记录来源，处理等待与异常。[tools.py](../agent/src/videomind/core/tools.py) 定义六个工具 |
+| [executor.py](../agent/src/videomind/core/executor.py) | 按允许的工具范围执行预取和模型请求，去重、限制读取次数、记录来源，处理等待与异常。[tools.py](../agent/src/videomind/core/tools.py) 按普通问答和学习任务分别提供五个和九个工具 |
 | [evidence.py](../agent/src/videomind/core/evidence.py) | 核验本轮实际送达的证据、视频与任务归属，必要时用已见证据补答。[claims.py](../agent/src/videomind/core/claims.py) 校验数字、时长与对象 |
 | [assembly.py](../agent/src/videomind/core/assembly.py) | 按题号整合答案，检查矛盾，按视频分别展示已核实内容。缺项时通过批次执行器补查，归纳结果单独复核 |
 
@@ -89,11 +89,11 @@ Web 视频接口把账户会话 ID 和来源一起提交给应用服务。上传
 1. 网页提交上传的文件或视频链接，由后端登记来源。模型不能提供文件路径。视频、会话选择、任务与待投递标记先在同一事务中保存。[tasks.py](../agent/src/videomind/workflow/tasks.py) 在提交后通知 RabbitMQ，队列不可用时保留待投递状态。
 2. [Worker](../agent/src/videomind/workflow/worker.py) 支持同机多进程，每个进程由主线程维护 RabbitMQ 心跳与逐条确认，默认并行处理两个任务。只有获得 PostgreSQL 会话锁的协调进程执行补发、续答和缓存清理。续答领取和恢复通过同一持锁连接执行，回写需匹配该次领取的数据库时间戳，避免旧进程覆盖新结果。其他进程每次扫描时尝试接管。任务锁和来源锁在同一主机的共享缓存目录内生效。当前一条消息对应整个任务，按 90 秒逐段提交，尚未拆为多条批次消息。长任务仍可能触及 RabbitMQ 消费确认超时。
 3. [Workflow](../agent/src/videomind/workflow/pipeline.py) 处理本地媒体或在线链接，优先字幕，缺少字幕时分段转写。每条原文保留毫秒时间戳。临时故障按 30、120、600 秒退避，最多执行四次。字幕格式、鉴权、文件缺失和数据库硬限制等确定性错误直接失败。只有失败状态或下一代任务落库后才确认或拒收原消息。终态失败交由 RabbitMQ 死信路由。无法写入数据库时保持消息未确认，重连后重新投递。
-4. [单 Agent](../agent/src/videomind/core/agent.py) 使用[六个工具](../agent/src/videomind/core/tools.py)。除登记来源外，问答直接查库。视频列表按首次加入排序，每个视频只读取当前会话最新任务已就绪的分段。模型只能引用本轮工具成功返回、上下文裁剪后仍可见的字幕和视觉结果。程序逐条校验引文、数字、比例、时长及多视频来源，默认隐藏证据明细。
+4. [单 Agent](../agent/src/videomind/core/agent.py) 按任务绑定[可用工具](../agent/src/videomind/core/tools.py)。除登记来源外，问答直接查库。视频列表按首次加入排序，每个视频只读取当前会话最新任务已就绪的分段。模型只能引用本轮工具成功返回、上下文裁剪后仍可见的字幕和视觉结果。程序逐条校验引文、数字、比例、时长及多视频来源，默认隐藏证据明细。
 
 ### 如何处理连续追问
 
-普通会话在工具执行前调用[本轮规划](../agent/src/videomind/core/planner.py)。模型读取当前问题、视频清单和同范围内最近至多四轮对话，输出意图、消歧所需的对象、检索主题和目标编号。本次调用计入模型预算。
+普通会话在工具执行前调用[本轮规划](../agent/src/videomind/core/planner.py)。模型读取当前问题、视频清单和同范围内最近至多四轮对话，输出意图、产物清单、消歧所需的对象、检索主题和目标编号。普通视频取证时，模型可留空 query，在工具循环中选择读取全文、检索或查看画面。明确指定的时刻、区间与视频范围仍由程序校验。本次调用计入模型预算。
 
 规划器还会标明问题依据。独立介绍只带对象名和类别，明确脱离视频时丢弃旧题设。用户自拟练习只使用本轮题设和同范围近期用户输入，不以字幕核验计算结果。明确按序号复述的问题由当前会话直接查库，跳过上传回执。演示只接受经过参数校验和独立审核的结构化数据，需要片中依据时先检索。涉及当前案例的追问沿用同一视频的主题和约束，重新检索并核实，不把历史答案当证据。明确换片时清除旧片推断出的主题和题设。编号任务和已限定范围的子题沿用原有流程。单视频上传时若尚无可读资料，首次规划推迟至后台就绪后，绑定原视频，不允许改选后续上传的任务。预算不足、规划格式异常时回到常规工具决策。
 
@@ -131,8 +131,8 @@ Web 视频接口把账户会话 ID 和来源一起提交给应用服务。上传
 使用百炼 DeepSeek V4.1 Flash 或千问时，普通事实先用 `fact_check` 快速核验。无法明确判断或响应格式异常时转入 `evidence_review`。推断、定位和全文摘要保留独立核验。所有请求共享原有预算。审计核验开销时应合并快速和升级两类请求，按实际响应时间评估并行批次。
 
 [证据校验](../agent/src/videomind/core/evidence.py) 使用同一主模型独立复核。普通视频事实核验只附带实际送达的上一问来理解指代。用户反馈和推理题还可使用限定范围内的近期对话或题设，历史回答不能证明视频事实。视频事实和最终摘要须有原始资料支持。复核请求共用本轮调用预算，重试也计费。该机制无法保证模型判断或原始 ASR、OCR 一定正确。
-5. `load_video` 管理视频，`search_video` 按短关键词分视频检索，`get_video_content` 读取区间，`get_frames` 需视觉授权且每轮最多四帧，`create_output` 负责分批摘要，`create_visualization` 生成动态示意图，结果直接显示在对话中。
-6. `create_visualization` 在用户需要动态讲解时生成结构化演示数据。视频相关请求先检查当前任务和可见引文，独立示例允许自拟数据。模型核对主题及流程，Pydantic 校验输入，演示随助手消息存入 `artifacts`。网页用本地算法计算数组状态，Vue 只渲染预设 SVG 图元和文本。
+5. 普通问答使用 load_video、search_video、get_video_content、get_frames、create_output。学习任务复用前四个工具，增加案例提取、演示、状态、定位和笔记工具。
+6. 新演示只接受已核实的 candidate_id。服务端计算轨迹并按版本保存，前端按帧回放。旧版 spec 仅用于历史消息。
 
 ## 全片总结
 
@@ -237,3 +237,13 @@ ASR 请求每次最多发送 30 秒音频。词表和文本完整对齐时按句
 模型名称由 [config.py](../agent/src/videomind/config.py) 统一读取。先加载项目环境，再按调用时的配置选择模型。显式传入的转写模型优先，出题和阅卷可分别覆盖默认视觉模型。Agent 指令位于 `core/prompts.py`，生成指令位于 `generation/prompts.py`，压缩指令随 `context/compressor.py` 维护。
 
 视频详情、用户视频列表和会话视频列表共用 `storage/database.py` 中的 `PARSE_MS_SQL`。耗时从开始处理算到结束，暂停时取最近更新时间，未开始或仍在处理时为空。
+
+## 算法学习工作台（V1）
+
+学习场景在原有视频问答之上增加确定性演示与学习笔记，不改动普通问答的回答核验链路。
+
+- `algorithms/`：`models.py` 定义协议 v2（Frame/TreeNode/CodeBlock/DemoTrace/RunLimits）；`trace.py` 生成操作后快照并执行帧数/时间/编码体积限额；`registry.py` 登记 `binary_search.closed`、`binary_search.half_open`、`permutations.used_array` 三个变体（输入约束、模板与 line_id 映射、事件、组件、独立 verify）；`engine.py` 负责输入校验→runner→独立验证→编码复验；`runners/` 实现两个二分与 used 数组全排列的真实轨迹。
+- `learning/`：`examples.py` 校验模型提交的案例候选（来源可见性、数值确实出现在引文、区间写法与变体一致性、找最左位置等不兼容变体、用户自补与概念示例来源）并生成后端演示草稿；`state.py` 提供只读执行状态 diff、定位指令（仅响应明确控制请求）与笔记结构化引用。草稿只在内存中，由消息事务统一写入。
+- `core/agent.py::_learn` 依据模型的 artifacts 清单生成演示、笔记或两者。已有冻结步骤的追问先读取状态，等待视频后续答沿用已保存的产物目标。规划不可用时才根据请求中的产物名称兜底。学习任务与普通问答共用 _run_loop，连续两批无新证据时关闭读工具，仍可生成产物。模型提前结束时最多提醒一次，缺数值、冲突或不支持变体时说明原因。
+- 持久化：`storage/learning.py` 在 `MemoryStore.save` 与 `pending.finish` 同一事务内写产物，首版按 (会话, 轮次, 插槽) 去重，改例按 `(conversation_id, visualization_id, request_id)` 幂等并在首版行锁下递增修订；清空消息同事务清理产物，会话删除级联清理。表为 `algorithm_examples`、`visualizations`、`learning_notes`。
+- 前端：`frontend/src/visualization/` 包含类型契约、纯函数（步进、变量差异、数组/指针/树布局、输入校验、事件定位、指令守卫）、`VisualizationPlayerV2` 与 Array/Pointer/RecursionTree/Stack/Variable/Code/Results 组件、`LearningPane`（三标签）、`VideoPanel` 与 `VisualizationCard`；`Studio.vue` 负责顶栏、双栏布局、版本切换、命令自动执行守卫（重试/切换/手动跳转/版本不一致时只显示可定位按钮）与组合产物卡片。

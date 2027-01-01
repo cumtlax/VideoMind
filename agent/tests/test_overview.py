@@ -333,7 +333,7 @@ class OverviewTests(unittest.TestCase):
             self.assertIn("缓存。", agent.ask("概括"))
         self.assertEqual(
             {t.name for t in model.bind_tools.call_args.args[0]},
-            {"load_video", "get_frames", "create_output", "create_visualization"},
+            {"load_video", "get_frames", "create_output"},
         )
         self.assertEqual(len(agent.evidence), 1)
 

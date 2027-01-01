@@ -45,7 +45,6 @@ class OutputLimits:
     duration: bool = False
     table: bool = False
     table_rows: int = 0
-    toolbar: bool = False
     spatial: bool = False
     multiple: bool = False
     periods: tuple[str,...] = ()
@@ -71,12 +70,8 @@ class OutputLimits:
                 r"哪[两三四五几2-5][个条种项]|哪些.+[？?].+|分别|各自|哪些.{0,20}(?:不同|区别|差异)|逐项|逐一", text))
                 or bool(re.search(r"(?:和|与|、|以及)[^，。！？\n]{1,24}呢[？?]?", text))),
             spatial=bool(re.search(
-                r"相对位置|相对摆放|摆放|落点|哪一?侧|位置关系|(?:放在|倒入|落在).{0,14}(?:哪|位置|何处|什么地方)|"
-                r"在.{1,12}(?:左边|右边|上方|下方|旁边|什么位置)|"
-                r"\b(?:relative to|next to|left of|right of|where.{0,25}(?:place|put|land))\b",
-                question, re.IGNORECASE)) and not re.search(r"回看位置|播放位置|默认放置位置|地理位置|交叉口|城市|省份|行政区|字段|代码", text),
-            toolbar=bool(re.search(r"工具栏|功能区|选项卡|菜单栏|点击菜单|菜单上|ribbon|toolbar", text, re.IGNORECASE))
-                    and not re.search(r"右键|上下文菜单|整[个张]屏幕|所有文字|全文|完整界面", text),
+                r"相对位置|相对摆放|位置关系|哪一?侧|在.{0,12}(?:左边|右边|上方|下方|旁边|什么位置)|"
+                r"\b(?:relative to|next to|left of|right of)\b", question, re.IGNORECASE)),
             table=bool(re.search(
             r"用(?:[一二三四五六七八九十0-9]+行)?表格|整理成(?:[一二三四五六七八九十0-9]+行)?表格|"
             r"以(?:[一二三四五六七八九十0-9]+行)?表格|表格形式|[一二三四五六七八九十0-9]+行表格", text)),
@@ -103,9 +98,7 @@ class OutputLimits:
             else:
                 rules.append("正文用带分隔行的 Markdown 表格")
         if self.spatial:
-            rules.append("明确目标、参照物及画面方向。区分接近、接触和放置完成；只说明可见关系，遮挡处不猜")
-        if self.toolbar:
-            rules.append("局部截图只证明可见区域。文字和动作分别引用，回看坐标由程序附加")
+            rules.append("只说明画面中可核实的相对位置。")
         if self.multiple:
             rules.append("先按原题列出每个对象、要求的数量和后续追问，逐项核对再回答。每项独立引用，保留有依据的部分。优先使用直接依据，区分现象、原因和后续内容。无法核实的项明确标注")
         if self.playback and self.duration:

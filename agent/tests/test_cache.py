@@ -30,7 +30,7 @@ class CacheTests(unittest.TestCase):
         old = cache.ROOT / self.key
         stream = Segments(self.video, old, 90, "fun-asr-realtime")
         (stream.folder / "0.json").write_text('{"range":[0,90],"cues":[]}')
-        online = OnlineVideo("https://example.com/movie")
+        online = OnlineVideo("https://www.bilibili.com/video/BV1xG4y1F7nC")
         (online.folder / "frame-1000.jpg").write_bytes(self.jpg)
         self.assertEqual(cache.migrate(), 2)
         self.assertEqual(cache.migrate(), 0)

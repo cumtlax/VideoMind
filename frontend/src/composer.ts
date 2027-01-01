@@ -5,14 +5,12 @@ export function submission(text: string, file?: File) {
     (m) => m[0].replace(/[.,!?;:)\]']+$/, ''),
   )
   const videos = links.filter((link) =>
-    /^https?:\/\/(?:[\w-]+\.)*(?:bilibili\.com|b23\.tv|youtube\.com|youtube-nocookie\.com|youtu\.be|douyin\.com)(?:[/?#]|$)/i.test(
-      link,
-    ),
+    /^https?:\/\/(?:[\w-]+\.)*(?:bilibili\.com|b23\.tv)(?:[/?#]|$)/i.test(link),
   )
   if (videos.length + Number(!!file) > 1) throw new Error('请每次发送一个视频，发送后可继续添加。')
   const link = videos[0]
   if (!link && (links.length === 1 && text === links[0] || links.some(url => /\.(mp4|mkv|mov|webm|avi|m4v|mts|ts)(?:[?#]|$)/i.test(url))))
-    throw new Error('网页仅支持 B 站、YouTube 和抖音单视频链接，其他来源请上传本地文件。')
+    throw new Error('网页仅支持 B 站单视频链接或本地视频上传，其他链接请作为普通文字发送。')
   if (!link && !file) return { source: undefined, question: text }
   const rest = link ? text.replace(link, '').trim() : text.trim()
   if (!rest || /^[\s，。！？,.!?：:]+$/.test(rest)) return { source: file || link, question: '' }

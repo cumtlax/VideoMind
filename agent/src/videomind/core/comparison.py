@@ -10,11 +10,10 @@ from videomind.core import prompts
 from videomind.core.claims import (
     approved_indices,
     check_numbers,
-    stage_candidates,
     validate_claim,
 )
 from videomind.core.constraints import OutputLimits
-from videomind.core.facts import bind_fact, measurements, requested_units
+from videomind.core.facts import bind_fact, measurements
 from videomind.rag.tokenization import keywords
 from videomind.runtime.model import invoke_at
 from videomind.runtime.telemetry import report
@@ -63,51 +62,6 @@ def _claims(rows, cues, question):
         except ValueError:
             continue
         yield " ".join(field.split()), " ".join(answer.split()), sources, fact
-
-
-def _literal_candidates(question, cues, rows):
-    """只补原句能直接定位的阶段用时或用户明确点名的单位，不推断缺失量。"""
-    positions = {cue.id: i for i, cue in cues.items()}
-    for claim in stage_candidates(question, {c.id: c for c in cues.values()}):
-        yield {
-            "field": "阶段用时",
-            "text": claim["answer"],
-            "ids": [positions[r["id"]] for r in claim["sources"]],
-        }
-    requested = requested_units(question)
-    if not requested:
-        return
-    for i, cue in cues.items():
-        for clause in re.split("[，。；;]", cue.text):
-            units = measurements(clause)
-            timed = re.search(
-                r"(?:耗时|用时|历时|需要).{0,4}\d+(?:分钟|秒|小时)", clause
-            )
-            if not (
-                any(u in requested for _, u in units) or timed and "多久" in question
-            ):
-                continue
-            if any(
-                isinstance(r, dict)
-                and isinstance(r.get("ids"), list)
-                and i in r["ids"]
-                and isinstance(r.get("text"), str)
-                and units
-                and units <= measurements(r["text"])
-                for r in rows
-            ):
-                continue
-            text, ids = clause, [i]
-            if (
-                i > 1
-                and cue.text.startswith(clause)
-                and 0 <= cue.start - cues[i - 1].end <= 0.5
-            ):
-                tail = re.split("[，。；;]", cues[i - 1].text.rstrip("，。；;"))[-1]
-                if tail and len(tail) <= 18 and not measurements(tail):
-                    text = tail + clause
-                    ids.insert(0, i - 1)
-            yield {"field": "原文数据", "text": text, "ids": ids}
 
 
 def record_coverage(ctx, verified, rejected):
@@ -196,8 +150,6 @@ def extract_facts(model, ctx, focus):
         rows, table = _extract_rows(model, ctx, question, payload)
         if not isinstance(rows, list) or len(rows) > 32:
             return None
-        if not table:
-            rows = [*rows, *_literal_candidates(question, cues, rows)]
         if not rows:
             # 没有口述命中且有画面线索时继续走工具流程。
             record_coverage(ctx, set(), set())

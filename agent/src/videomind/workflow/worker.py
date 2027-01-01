@@ -22,7 +22,7 @@ from videomind.storage.database import (
 )
 from videomind.storage.repositories import TaskRepository
 from videomind.video.media import InvalidMedia
-from videomind.video.online import OnlineVideo
+from videomind.video.online import OnlineVideo, UnsupportedSource, is_bilibili_source
 from videomind.video.transcription import BlockError
 from videomind.workflow import queue as mq
 from videomind.workflow.pipeline import VideoWorkflow
@@ -36,7 +36,8 @@ DELAYS = (30, 120, 600)
 def retry_delay(exc, generation):
     if isinstance(exc, OpenAIError) and getattr(exc, "status_code", None) in (401, 403, 404):
         return None
-    if generation > len(DELAYS) or isinstance(exc, (FileNotFoundError, PermissionError, InvalidMedia, BlockError, asr.SubmissionStopped)):
+    if generation > len(DELAYS) or isinstance(exc, (FileNotFoundError, PermissionError, InvalidMedia,
+                                                     BlockError, UnsupportedSource, asr.SubmissionStopped)):
         return None
     # 数据格式、约束、SQL 和数据库硬限制等错误重放同一输入无法恢复。
     state = exc.sqlstate if isinstance(exc, (DatabaseError, psycopg.Error)) else None
@@ -83,11 +84,15 @@ class VideoWorker:
             meta["outcome"]="SKIPPED"
             return True
         try:
-            source = (
-                OnlineVideo(details.source)
-                if details.source_type == "ONLINE"
-                else Path(details.media_path or details.source)
-            )
+            if details.source_type == "ONLINE":
+                # 已排队的旧来源在发起任何网络请求前按不可重试终态结算。
+                if not is_bilibili_source(details.source):
+                    raise UnsupportedSource(
+                        "该在线来源不在当前支持范围，仅保留历史记录，不能重新解析。"
+                    )
+                source = OnlineVideo(details.source)
+            else:
+                source = Path(details.media_path or details.source)
             kind, key = (
                 ("sources", source.stem)
                 if isinstance(source, OnlineVideo)

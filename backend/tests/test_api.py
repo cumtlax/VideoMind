@@ -221,7 +221,7 @@ class ApiTests(unittest.TestCase):
             url = f"/api/conversations/{key}"
             (video,) = self.client.get(url + "/videos", headers=headers).json()
             self.assertEqual(video["title"], label)
-            self.assertNotIn("source", video)
+            self.assertEqual(video["source"], origin)
             self.assertNotIn("media_path", video)
             messages = self.client.get(url + "/messages", headers=headers).json()
             self.assertEqual([m["content"] for m in messages], ["私有问题", "私有回答"] if key == a else [])
@@ -632,14 +632,63 @@ class ApiTests(unittest.TestCase):
 
         cid = UUID(self.create(self.a))
         repo = TaskRepository()
-        url = "https://www.youtube.com/watch?v=oBt53YbR9Kk"
+        legacy = "https://www.youtube.com/watch?v=oBt53YbR9Kk"
+        bili = "https://www.bilibili.com/video/BV1xG4y1F7nC?p=2"
         with trace():
             repo.register(cid, "private/path/file.mp4", "LOCAL", "讲座", "old")
-            repo.register(cid, url, "ONLINE", "视频", "old")
+            repo.register(cid, legacy, "ONLINE", "视频", "old")
+            repo.register(cid, bili, "ONLINE", "视频", "old")
         history = self.client.get(f"/api/conversations/{cid}/messages", headers=self.a).json()
-        self.assertEqual([row["content"] for row in history], ["讲座", url])
+        self.assertEqual([row["content"] for row in history], ["讲座", "在线视频", bili])
         self.assertNotIn("private/path", str(history))
         self.assertEqual(ChatService(cid).history(), [])
+
+    def test_only_bilibili_links_accepted(self):
+        cid = self.create(self.a)
+        for url in (
+            "https://www.youtube.com/watch?v=oBt53YbR9Kk",
+            "https://youtu.be/oBt53YbR9Kk",
+            "https://www.douyin.com/video/123",
+            "https://example.org/video/BV1xG4y1F7nC",
+            "https://www.bilibili.com.evil.org/video/BV1xG4y1F7nC",
+            "https://www.bilibili.com:8443/video/BV1xG4y1F7nC",
+            "https://www.bilibili.com/video/BV1xG4y1F7nC?p=0",
+            "https://www.bilibili.com/bangumi/play/1",
+        ):
+            with self.subTest(url=url):
+                response = self.client.post(
+                    "/api/videos/url",
+                    headers=self.a,
+                    json={"conversation_id": cid, "url": url},
+                )
+                self.assertEqual(response.status_code, 400)
+        created = self.client.post(
+            "/api/videos/url",
+            headers=self.a,
+            json={"conversation_id": cid, "url": "https://m.bilibili.com/video/BV1xG4y1F7nC?p=2&spm=x"},
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        with connection() as db:
+            source = db.execute(
+                "SELECT source FROM videos WHERE id=%s", (created.json()["video_id"],)
+            ).fetchone()[0]
+        self.assertEqual(source, "https://www.bilibili.com/video/BV1xG4y1F7nC?p=2")
+
+    def test_legacy_online_video_is_read_only(self):
+        cid = UUID(self.create(self.a))
+        legacy = "https://www.youtube.com/watch?v=oBt53YbR9Kk"
+        video_id, task_id, _ = TaskRepository().register(cid, legacy, "ONLINE", "视频", "old")
+        self.assertEqual(
+            self.client.post(f"/api/media/{cid}/{video_id}/play", headers=self.a).status_code, 400
+        )
+        with connection() as db:
+            db.execute("UPDATE video_tasks SET status='PAUSED' WHERE id=%s", (task_id,))
+        self.assertEqual(
+            self.client.post(f"/api/videos/{video_id}/resume", headers=self.a).status_code, 400
+        )
+        # 历史来源的说明仍可按会话读取，不因来源不在支持范围而隐藏
+        history = self.client.get(f"/api/conversations/{cid}/messages", headers=self.a).json()
+        self.assertTrue(all(row.get("upload") in (None, "ONLINE") for row in history))
 
     def test_link_reuse_and_cancellation_are_bound_to_the_requested_task(self):
         first, second = self.create(self.a), self.create(self.a)
@@ -648,7 +697,7 @@ class ApiTests(unittest.TestCase):
             response = self.client.post(
                 "/api/videos/url",
                 headers=self.a,
-                json={"conversation_id": cid, "url": "https://youtu.be/oBt53YbR9Kk"},
+                json={"conversation_id": cid, "url": "https://www.bilibili.com/video/BV1xG4y1F7nC"},
             )
             self.assertEqual(response.status_code, 201, response.text)
             return response.json()
@@ -882,14 +931,16 @@ class ApiTests(unittest.TestCase):
         repo = TaskRepository()
         vid, task, _ = repo.register(cid, "window.mp4", "LOCAL", "滑动窗口", "fixture")
         part = PartRepository().create(task, vid, 0, 0, 9000, status="READY")
-        SegmentRepository().create(vid, "SUBTITLE", 0, 9000, "用滑动窗口找最短子数组。", part_id=part)
+        SegmentRepository().create(vid, "SUBTITLE", 0, 9000, "全排列，used 数组，输入 [1,2,3]。", part_id=part)
         repo.update(task, status="READY", total_parts=1, completed_parts=1)
         spec = {"kind": "sliding_window", "title": "滑动窗口", "values": [2, 3, 1, 2, 4, 3], "target": 7}
         model = Mock()
         model.bind_tools.return_value.invoke.side_effect = [
             AIMessage(content="", tool_calls=[{"name": "get_video_content", "args": {}, "id": "a"}]),
-            AIMessage(content="", tool_calls=[{"name": "create_visualization", "id": "b",
-                                               "args": {"spec": spec, "source_ids": ["S0001"]}}]),
+            AIMessage(content="", tool_calls=[{"name": "extract_example", "id": "b", "args": {
+                "algorithm":"permutations","variant":"used_array","nums":[1,2,3],"source_ids":["S0001"]}}]),
+            AIMessage(content="", tool_calls=[{"name":"create_visualization","id":"c","args":{"candidate_id":"C1"}}]),
+            AIMessage(content="全排列动画已生成"),
         ]
         model.invoke.return_value = AIMessage(content='{"supported":true}')
         route = f"/api/conversations/{key}/messages"
@@ -898,16 +949,16 @@ class ApiTests(unittest.TestCase):
                                         json={"content": "生成演示图，这样方便我理解算法的流程"})
         events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
         self.assertTrue(any(e.get("tool") == "create_visualization" for e in events))
-        self.assertEqual(events[-1]["visualizations"], [dict(spec, steps=[])])
+        self.assertEqual(events[-1]["learning_artifacts"][0]["type"], "visualization")
         self.assertEqual(events[-1]["evidence"][0]["video_id"], str(vid))
         question, reply = self.client.get(route, headers=self.a).json()
         self.assertEqual(question["visualizations"], [])
-        self.assertEqual(reply["visualizations"], events[-1]["visualizations"])
+        self.assertEqual(reply["learning_artifacts"], events[-1]["learning_artifacts"])
         self.assertEqual(self.client.get(route, headers=self.b).status_code, 404)
         event = message_data({**reply, "reply_error": None, "artifacts": [
             {"visualization": {"kind": "unknown"}}, {"visualization": spec},
         ]})
-        self.assertEqual(event["visualizations"], reply["visualizations"])
+        self.assertEqual(event["visualizations"], [dict(spec, steps=[])])
 
     def test_http_trace_id_and_cors(self):
         identifier = uuid4().hex

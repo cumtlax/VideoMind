@@ -4,12 +4,10 @@ import unittest
 from videomind.core.assembly import _grounded_comparison, evidence_conclusion
 from videomind.core.claims import (
     check_numbers,
-    stage_candidates,
     validate,
     values,
 )
 from videomind.core.constraints import OutputLimits, question_parts
-from videomind.core.facts import table_candidates
 from videomind.video.boundaries import topic_span
 from videomind.video.media import Cue
 
@@ -32,11 +30,9 @@ class AttributionTests(unittest.TestCase):
         self.assertFalse(_grounded_comparison("视频1实测65 W", basis, facts))
         self.assertFalse(_grounded_comparison("视频3实测55 W", basis, facts))
 
-    def test_choice_keeps_verified_priority(self):
-        result = evidence_conclusion("怎么选？", {1:"噪点偏多", 2:"噪点尚未核实"}, ("噪点","续航"))
-        self.assertIn("视频 1", result)
-        self.assertIn("推断", result)
-        self.assertNotIn("视频 2", result)
+    def test_single_verified_source_does_not_invent_recommendation(self):
+        result = evidence_conclusion("怎么选？", {1:"空间占用低", 2:"空间占用尚未核实"}, ("空间占用","耗时"))
+        self.assertEqual(result, "")
 
     def test_benchmark_does_not_mix_or_invent(self):
         question = "第二段里飞车测试的温度是多少？甲和乙呢？"
@@ -98,13 +94,14 @@ class AttributionTests(unittest.TestCase):
         table = ("《赛车》\n条件：标准\n\n|机型|低帧|机身温度|\n|---|---|---|\n"
                  "|星河 X (普通模式)|42.5|43.5°C|\n|银河 Plus (加速模式)|41.6|44.3°C|")
         seen = {"S1": Cue("S1",1,5,"赛车中出现异常的443摄氏度"),"F2":Cue("F2",3,3,table)}
-        claims = table_candidates(question, seen)
+        claims = [{"answer": name + "机身温度" + value, "sources": [{"id":"F2"}]}
+                  for name, value in (("星河X","43.5°C"),("银河Plus","44.3°C"))]
         answer,_ = validate({"claims":claims},seen,question=question)
         self.assertIn("43.5°C",answer)
         self.assertIn("44.3°C",answer)
         self.assertNotIn("41.6",answer)
-        self.assertFalse(table_candidates("飞车测试温度",seen))
-        self.assertFalse(table_candidates(question,dict(seen,F3=seen["F2"])))
+        with self.assertRaises(ValueError):
+            validate({"claims":[dict(claims[0], answer="星河X机身温度44.3°C")]}, seen, question=question)
 
     def test_stage_time_split_across_consecutive_captions(self):
         a, b = "完成校准，", "耗时35分钟，最终检查结束，用时1小时12分钟。"
@@ -113,13 +110,6 @@ class AttributionTests(unittest.TestCase):
         data = {"claims":[{"answer":"完成校准耗时35分钟","sources":refs},
                           {"answer":"检查结束用时1小时12分钟","sources":refs[1:]}]}
         validate(data,seen)
-        extracted = stage_candidates("完成校准用时多久？", seen)
-        for claim in extracted:
-            for ref in claim["sources"]:
-                ref["quote"] = seen[ref["id"]].text
-        self.assertEqual(len(extracted), 2)
-        validate({"claims":extracted},seen)
-        self.assertFalse(stage_candidates("其他任务用时多久？",seen))
         with self.assertRaises(ValueError):
             validate(data,dict(seen,S2=Cue("S2",9,11,b)))
 

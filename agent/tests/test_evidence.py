@@ -317,14 +317,66 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(plan.route, "video")
         self.assertTrue(plan.query)
 
-    def test_interactive_route_only_publishes_validated_spec(self):
-        spec = {"kind":"binary_search", "values":[2,4,8], "target":4, "title":"二分"}
-        result = self.followup("演示如何在 [2,4,8] 中查找 4",
-                               {"mode":"visualization","basis":"independent"},
-                               AIMessage(content="<html>invalid</html>"), {"spec":spec}, {"supported":True})
-        self.assertNotIn("<html>", result)
-        self.assertEqual(self.ctx.visualizations[0]["target"], 4)
-        self.assertEqual(self.agent.tool_log[0]["tool"], "create_visualization")
+    def test_model_requests_both_artifacts_without_literal_keywords(self):
+        self.calls.side_effect = [
+            AIMessage(content="", tool_calls=[{"id":"a","name":"extract_example","args":{
+                "algorithm":"permutations", "variant":"used_array", "nums":[3,1], "user_input":True}}]),
+            AIMessage(content="", tool_calls=[{"id":"b","name":"create_visualization","args":{"candidate_id":"C1"}}]),
+            AIMessage(content="排列已完成"),
+            AIMessage(content="", tool_calls=[{"id":"c","name":"create_notes","args":{"content":"# 排列"}}]),
+            AIMessage(content="两项已完成"),
+        ]
+        self.followup("用 [3,1] 跑一遍全排列让我能逐步播放，再留份复习材料",
+                      {"mode":"standard","artifacts":["note","visualization"]})
+        self.assertEqual([d["type"] for d in self.ctx.learning_drafts], ["visualization","note"])
+        self.assertEqual(self.calls.call_count, 5)
+        self.assertEqual(self.model.invoke.call_count, 1)
+
+    def test_model_can_choose_full_read_instead_of_keyword_search(self):
+        self.calls.side_effect = [read(""), reply("最多20个连接", "S0001")]
+        with patch("videomind.context.session.search") as search:
+            self.followup("连接池上限是多少？", {"mode": "fact", "basis": "video",
+                          "subject": "连接池", "query": ""}, verdict("supported"))
+        search.assert_not_called()
+        self.assertEqual([item["tool"] for item in self.agent.tool_log], ["get_video_content"])
+
+    def test_question_about_features_does_not_create_them(self):
+        answer = self.followup("你能生成动画和学习笔记吗？", {"mode":"chat","artifacts":[]},
+                               AIMessage(content="可以。"))
+        self.assertEqual(answer, "可以。")
+        self.assertFalse(self.ctx.learning_drafts)
+        self.calls.assert_not_called()
+
+    def test_visualization_route_uses_learning_loop(self):
+        from videomind.storage import cache  # noqa: F401 - 保持测试隔离钩子
+        memory = Mock(previous_question="演示", visible=set(), visible_turns=())
+        memory.build.return_value = ([], "")
+        self.model.invoke.side_effect = [
+            AIMessage(content=json.dumps({"mode": "standard", "artifacts": ["visualization"], "basis": "independent"}))
+        ]
+        self.calls.side_effect = [
+            AIMessage(content="", tool_calls=[{
+                "id": "x", "name": "extract_example",
+                "args": {"algorithm": "binary_search", "variant": "closed",
+                         "nums": [2, 4, 8], "target": 4, "source_ids": [], "user_input": True},
+            }]),
+            AIMessage(content="", tool_calls=[{
+                "id": "y", "name": "create_visualization", "args": {"candidate_id": "C1"},
+            }]),
+            AIMessage(content="已生成 [2, 4, 8] 查找 4 的演示。"),
+        ]
+        agent = VideoAgent(MeteredModel(self.model, Usage()), self.ctx)
+        result = agent.ask("演示如何在 [2, 4, 8] 中查找 4", memory=memory)
+        self.assertEqual(result, "已生成 [2, 4, 8] 查找 4 的演示。")
+        self.assertEqual(
+            [item["tool"] for item in agent.tool_log],
+            ["extract_example", "create_visualization"],
+        )
+        draft = self.ctx.learning_drafts[0]
+        self.assertEqual(draft["trace"]["spec"]["input"], {"nums": [2, 4, 8], "target": 4})
+        self.assertEqual(draft["trace"]["result"], 1)
+        self.assertEqual(draft["source_label"], "自定义案例 · 模板演示")
+        self.assertNotIn("visualization", draft)
         self.records.assert_not_called()
 
     def test_knowledge_skips_tools_and_video_history_even_with_stray_query(self):

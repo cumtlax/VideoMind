@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
+from videomind.storage import learning
 from videomind.storage.database import connection
 
 
@@ -84,6 +85,7 @@ class MemoryStore:
                 != updated_at
             ):
                 raise ValueError("确认期间会话已变化，请重新确认清空。")
+            learning.clear_for_conversation(db, self.session)
             db.execute("DELETE FROM messages WHERE conversation_id=%s", (self.session,))
             self.touch(db, invalidate=True)
 
@@ -99,6 +101,7 @@ class MemoryStore:
         correction=None,
         artifacts=None,
         follow_video=None,
+        drafts=(),
     ):
         scope = sorted(
             set(
@@ -129,9 +132,13 @@ class MemoryStore:
                     "DELETE FROM messages WHERE conversation_id=%s AND %s=ANY(summary_sources)",
                     (self.session, correction),
                 )
-            for role, body, refs, files in (
+            refs = learning.persist(db, self.session, turn, drafts) if drafts else []
+            assistant_files = list(artifacts or [])
+            if refs:
+                assistant_files.append({"learning_artifacts": refs})
+            for role, body, sources, files in (
                 ("USER", question, [], []),
-                ("ASSISTANT", answer, evidence, artifacts or []),
+                ("ASSISTANT", answer, evidence, assistant_files),
             ):
                 db.execute(
                     """INSERT INTO messages(id,conversation_id,video_id,turn_id,scope,role,content,evidence,artifacts,created_at,required_coverage)
@@ -144,12 +151,15 @@ class MemoryStore:
                         scope,
                         role,
                         body,
-                        Jsonb(refs),
+                        Jsonb(sources),
                         Jsonb(files),
                         Jsonb({"signature": self.signature} if self.signature and role == "USER" else {}),
                     ),
                 )
             self.touch(db, invalidate=bool(correction))
+        # 提交成功后才把与历史消息相同的产物引用交给即时回复和 SSE。
+        if refs and artifacts is not None:
+            artifacts.append({"learning_artifacts": refs})
         return turn
 
     def turns(self, scope=None, model="", limit=None, offset=0, before=None):

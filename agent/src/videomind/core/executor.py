@@ -59,6 +59,7 @@ class ToolExecutor:
         self.trace = trace
         self.executed = set()
         self.read_rounds = 0
+        self.frozen_result = None
         self.evidence_rounds = 0
         self.reads_closed = False
         self.frame_failures = 0
@@ -81,7 +82,7 @@ class ToolExecutor:
         return None
 
     def exhausted(self, calls):
-        return self.no_progress >= 2 or len(calls) > 12 or len(self.executed) >= 20
+        return (self.no_progress >= 2 and not self.context.learning) or len(calls) > 12 or len(self.executed) >= 20
 
     def _skip_reason(self, name, args):
         if name not in self.by_name:
@@ -91,7 +92,7 @@ class ToolExecutor:
         signature = self._signature(name, args)
         if signature in self.executed:
             return "相同请求已执行，请参考之前的结果，不再重试。"
-        if self.reads_closed and name in READ_TOOLS:
+        if self.reads_closed and (name in READ_TOOLS or (self.context.learning and name == "get_frames")):
             return "本轮已经取得视频证据，请直接依据已有证据回答，不要继续读取或抽帧。"
         self.executed.add(signature)
         return None
@@ -117,6 +118,8 @@ class ToolExecutor:
         call = dict(request, id=uuid4().hex)
         packets = []
         self.execute([call], packets)
+        if call["name"] == "get_execution_state" and packets:
+            self.frozen_result = packets[0].content
         # 规划器预取没有助手工具调用消息，不伪造工具对话或推理历史。
         for packet in packets:
             turns.append(
@@ -238,6 +241,13 @@ class ToolExecutor:
                         messages.append(ToolMessage(content="已处理本片的概括请求。", tool_call_id=call["id"], id=result_id))
                         continue
                     summaries.add(key)
+                # 模型可能再次请求已预取的同一帧。保留 tool_call_id 配对，不重复查轨迹。
+                if name == "get_execution_state" and self.frozen_result is not None:
+                    frozen = ctx.visualization_context or {}
+                    if (args.get("visualization_id") in (None, "", frozen.get("visualization_id"))
+                            and args.get("step") in (None, frozen.get("step"))):
+                        messages.append(ToolMessage(content=self.frozen_result, tool_call_id=call["id"], id=result_id))
+                        continue
                 if reason := self._skip_reason(name, args):
                     messages.append(ToolMessage(content=reason, tool_call_id=call["id"], id=result_id))
                     continue
@@ -302,6 +312,9 @@ class ToolExecutor:
             messages.append(ToolMessage(content=result, tool_call_id=call["id"], id=result_id))
         if all(c["name"] in EVIDENCE_TOOLS for c in calls):
             self.no_progress = self.no_progress + 1 if len(ctx.seen) == initially_seen else 0
+            if ctx.learning and self.no_progress >= 2 and not self.reads_closed:
+                self.reads_closed = True
+                messages.append(HumanMessage(content="请用已有资料完成剩余产物，或说明缺少的字段。"))
         return None
 
     def _failure(self, name, exc):

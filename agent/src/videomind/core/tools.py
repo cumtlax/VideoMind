@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from concurrent.futures import Future
 from dataclasses import replace
 from threading import Lock
 from typing import Literal
 
 from langchain_core.tools import tool
+from pydantic import StrictInt
 
 from videomind.context.session import (
     ToolContext,
@@ -25,7 +27,8 @@ from videomind.generation.overview import (
     reviewed_summary,
     summary_history,
 )
-from videomind.generation.visualization import Visualization, prepare_visualization
+from videomind.learning.examples import build_draft, extract_candidate
+from videomind.learning.state import control_command, create_note_draft, read_state
 from videomind.runtime.model import MeteredModel
 from videomind.storage.repositories import (
     SegmentRepository,
@@ -40,9 +43,7 @@ from videomind.workflow.tasks import submit
 class FrameMemo:
     """同轮相同任务和时间只提取一次。并发请求只等待已有作业，失败可重试。"""
 
-    def __init__(self, *, toolbar=False, spatial=False):
-        self.spatial = spatial
-        self.toolbar = toolbar
+    def __init__(self):
         self.lock = Lock()
         self.jobs = {}
 
@@ -65,8 +66,7 @@ class FrameMemo:
                 jobs[t] = self.jobs[key]
         if fresh:
             try:
-                options = {"toolbar":True} if self.toolbar else {"spatial":True} if self.spatial else {}
-                frames = frame_evidence(row, fresh, **options)
+                frames = frame_evidence(row, fresh)
                 for t, text in frames:
                     if t in fresh and not jobs[t].done():
                         jobs[t].set_result(text)
@@ -178,17 +178,70 @@ def build_tools(ctx: ToolContext):
         """summary 自动读取全片字幕、转写及无人声区间的画面资料，按用户的范围、格式和引用要求汇总并复核。多视频分别概括时 focus 仅填当前视频的主题或格式要求，不能重复其他视频的问题。无需提前读取字幕。要求一句话、限定字数或仅正文时 compact=true，隐藏标题和时间点。partial 仅用于明确要求总结已解析部分。"""
         return _summarize(ctx, video_id, partial, compact, focus)
 
-    @tool
-    def create_visualization(
-        spec: Visualization, video_id: str = "", source_ids: list[str] | None = None
-    ) -> str:
-        """生成聊天内可播放的示意动画。spec 给出 kind、title，以及以下对应输入。
-        sliding_window 求和至少为 target 的最短正整数子数组，binary_search 查升序数组，均传 values 和 target。
-        bubble_sort 升序冒泡只传 values。数组最多10个小整数。其他流程用 flow，传 steps 数组，每步含 label 和 detail。
-        结合视频时先取证，提供 video_id 和本轮来源 source_ids，如 ["S0001"]。独立示例省略二者。不要输出代码。"""
-        return prepare_visualization(ctx, spec, video_id, source_ids or [])
+    reads = [load_video, search_video, get_video_content, get_frames]
+    if not ctx.learning:
+        return [*reads, create_output]
 
-    return [load_video, search_video, get_video_content, get_frames, create_output, create_visualization]
+    @tool
+    def extract_example(
+        algorithm: Literal["binary_search", "permutations"],
+        variant: str,
+        nums: list[StrictInt] | None = None,
+        target: StrictInt | None = None,
+        source_ids: list[str] | None = None,
+        user_input: bool = False,
+        concept_only: bool = False,
+    ) -> str:
+        """核验算法案例候选并登记本轮 candidate_id。algorithm 取 binary_search 或 permutations；
+        variant：二分取 closed（闭区间）/ half_open（左闭右开），全排列取 used_array。
+        nums 为整数数组（二分需非降序，0-64 个；全排列 1-5 个互异整数）；二分必须给整数 target。
+        source_ids 填本轮可见的 S/F 编号，工具会核对数值确实出现在引文中；用户本轮给出或修改的数值设 user_input=true；
+        视频只证明思路、不能逐行还原原实现时设 concept_only=true。缺数值时返回 needs_input，请按提示补读或向用户提问，不要猜。"""
+        return extract_candidate(
+            ctx,
+            algorithm=algorithm,
+            variant=variant,
+            nums=nums,
+            target=target,
+            source_ids=source_ids,
+            user_input=user_input,
+            concept_only=concept_only,
+        )
+
+    @tool
+    def create_visualization(candidate_id: str) -> str:
+        """只用本轮 extract_example 已核实的 candidate_id 生成可回放演示。"""
+        if any(d["type"] == "visualization" for d in ctx.learning_drafts):
+            return json.dumps({"status": "created", "duplicate": True})
+        built = build_draft(ctx, candidate_id)
+        draft = built["draft"]
+        ctx.learning_drafts.append(draft)
+        for note in ctx.learning_drafts:
+            if note["type"] == "note":
+                note["references"].append({"type": "visualization", "visualization_id": draft["id"], "revision": 1})
+        return json.dumps(built["summary"], ensure_ascii=False)
+
+    @tool
+    def get_execution_state(step: int | None = None, visualization_id: str = "") -> str:
+        """只读读取演示在指定步骤（该步执行后）的状态：事件、代码行、变量、栈、递归树活动节点与上一帧差异。
+        默认读取用户提问瞬间冻结的步骤；步骤范围 0 到 total_steps，第 0 帧为初始状态。只读状态不算抽帧，不改变播放。"""
+        return read_state(ctx, step, visualization_id)
+
+    @tool
+    def control_visualization(event: str, occurrence: int = 1, visualization_id: str = "") -> str:
+        """仅当用户明确要求定位/回到某个演示事件时调用：event 用帧事件名（如 pop_path、release_used、
+        compare、move_left、found、save_copy），occurrence 为从 1 开始的出现序号。返回定位指令，由页面决定是否自动执行；
+        没有匹配事件时如实说明，不盲目跳到首帧。"""
+        return control_command(ctx, event, occurrence, visualization_id)
+
+    @tool
+    def create_notes(title: str = "", content: str = "", video_id: str = "") -> str:
+        """创建学习笔记（Markdown）。content 为完整笔记正文，至少包含思路、案例、关键步骤与代码来源、复杂度与假设、易错点；
+        视频案例与用户自定案例要分开标注，缺失或未核实的项写明。引用与关联演示由服务端按本轮案例和演示自动附加。"""
+        return json.dumps(create_note_draft(ctx, title=title, content=content, video_id=video_id), ensure_ascii=False)
+
+    return [*reads, extract_example, create_visualization, get_execution_state,
+            control_visualization, create_notes]
 
 
 def _duration(ctx, video_id, compare_to, seconds):

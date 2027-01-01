@@ -15,7 +15,7 @@ from videomind.runtime.observability import configure
 from videomind.storage.database import DatabaseError, connection, coordinator_online
 from videomind.workflow.queue import consumer_count
 
-from .api import auth, chat, conversations, media, videos
+from .api import auth, chat, conversations, learning, media, videos
 from .core.admission import Admission
 from .core.exceptions import install_handlers
 from .core.security import AuthSettings
@@ -66,6 +66,7 @@ def create_app(env_file: Path | None = ENV_FILE) -> FastAPI:
     app.include_router(videos.router)
     app.include_router(chat.router)
     app.include_router(media.router)
+    app.include_router(learning.router)
 
     install_handlers(app)
 

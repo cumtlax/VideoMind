@@ -10,7 +10,7 @@ from videomind.core.facts import (
     bind_fact,
     measurements,
     needs_confirmation,
-    table_candidates,
+    table_facts,
 )
 from videomind.video.boundaries import topic_span
 from videomind.video.media import Cue
@@ -107,7 +107,7 @@ class GenericFactsTests(unittest.TestCase):
 
     def test_inventory_table(self):
         text = "|批次|净重(kg)|毛重(kg)|\n|---|---|---|\n|甲批|10|12|\n|乙批|22|24|"
-        rows = table_candidates("两批净重分别多少？", {"F1": Cue("F1", 1, 1, text)})
+        rows = [f for f in table_facts(Cue("F1", 1, 1, text)) if "净重" in f.attribute]
         self.assertEqual(len(rows), 2)
         self.assess("净重", "甲批净重10kg", text)
         for answer in ("甲批净重12kg", "甲批净重22kg", "甲批净重10公里"):
@@ -118,7 +118,9 @@ class GenericFactsTests(unittest.TestCase):
         text = (
             "|场地|最低气压(kPa)|最高气压(kPa)|\n|---|---|---|\n|甲|91|99|\n|乙|84|94|"
         )
-        self.assertFalse(table_candidates("气压是多少", {"F1": Cue("F1", 1, 1, text)}))
+        with self.assertRaises(ValueError):
+            bind_fact({"text": "甲气压91kPa", "subject":"甲", "attribute":"气压",
+                       "value":91, "unit":"kPa"}, [Cue("F1", 1, 1, text)])
 
     def test_long_topic_no_arbitrary_cutoff(self):
         speech = [(0, "室外方案"), (86000, "这一阶段耗时"), (96000, "切换到室内方案")]

@@ -1,10 +1,10 @@
 from pathlib import Path
-from urllib.parse import urlsplit
 from uuid import UUID
 
 from videomind.config import upload_dir
 from videomind.storage.accounts import Workspace
 from videomind.storage.repositories import TaskRepository
+from videomind.video.online import is_bilibili_source
 
 from ..core.exceptions import ServiceError
 from ..core.files import ALLOWED_EXTENSIONS
@@ -33,12 +33,8 @@ def external_url(space: Workspace, conversation_id: UUID, video_id: UUID) -> str
         raise ServiceError(404, "视频不存在")
     if row["source_type"] == "ONLINE":
         url = row["source"]
-        parts = urlsplit(url)
-        if parts.scheme != "https" or parts.netloc not in (
-            "www.bilibili.com",
-            "www.youtube.com",
-            "www.douyin.com",
-        ):
+        # 历史非 B 站来源只保留原消息与已有资料，不再提供外部播放。
+        if not is_bilibili_source(url):
             raise ServiceError(400, "该来源无法在网页中播放")
         return url
 
