@@ -16,14 +16,8 @@ from ..core.files import save_upload
 from ..schemas.videos import URLSource, VideoInfo
 
 
-def percent(total: int, completed: int) -> float:
-    if total <= 0:
-        return 0.0
-    return round(min(1.0, max(0.0, completed / total)), 4)
-
-
 def info(row, *, message=None) -> VideoInfo:
-    return VideoInfo(**row, progress=percent(row["total_parts"], row["completed_parts"]), message=message)
+    return VideoInfo(**row, progress=1.0 if row["status"] == "READY" else 0.0, message=message)
 
 
 def submit_source(space: Workspace, conversation_id: UUID, source: str, *, filename=None):
@@ -81,7 +75,7 @@ def cancel(space: Workspace, video_id: UUID, task_id: UUID | None):
     row = space.video_task(video_id, task_id)
     if not row:
         raise ServiceError(404, "视频不存在")
-    if row["status"] in {"PENDING", "RETRYING", "PARTIAL", "PAUSED"}:
+    if row["status"] in {"PENDING", "RETRYING", "PAUSED"}:
         if space.cancel_video(video_id, row["task_id"]):
             return
         raise ServiceError(409, "任务状态已变化，请刷新后重试")
@@ -92,7 +86,7 @@ def pause(space: Workspace, video_id: UUID, task_id: UUID | None):
     row = space.video_task(video_id, task_id)
     if not row:
         raise ServiceError(404, "视频不存在")
-    if row["status"] not in {"PENDING", "PROCESSING", "PARTIAL", "RETRYING"}:
+    if row["status"] not in {"PENDING", "PROCESSING", "RETRYING"}:
         raise ServiceError(409, "当前任务不能暂停")
     if not space.pause_video(video_id, row["task_id"]):
         raise ServiceError(409, "任务状态已变化，请刷新后重试")

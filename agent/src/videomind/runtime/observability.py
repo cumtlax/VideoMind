@@ -41,12 +41,8 @@ _fields = frozenset(
         "generation",
         "outcome",
         "count",
-        "parts",
-        "completed_parts",
         "indexed",
-        "reused",
         "retry_seconds",
-        "part_number",
         "source_type",
         "mode",
         "call_count",
@@ -137,7 +133,7 @@ def span(event, **fields):
     try:
         yield fields
     except BaseException as exc:
-        from videomind.workflow.coverage import AwaitVideo
+        from videomind.workflow.readiness import AwaitVideo
 
         if isinstance(exc, AwaitVideo):
             fields.update(status="waiting", task_id=getattr(exc.row, "task_id", None))

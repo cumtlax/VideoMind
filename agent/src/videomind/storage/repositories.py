@@ -16,6 +16,7 @@ from videomind.runtime.observability import trace_id
 from videomind.storage import dispatch
 from videomind.storage.database import PARSE_MS_SQL, connection
 from videomind.storage.models import (
+    SegmentDraft,
     SessionVideo,
     TaskDetails,
     TaskProgress,
@@ -83,39 +84,16 @@ class TaskRepository:
         with connection() as db:
             rows = db.execute("""SELECT DISTINCT v.id,v.source,v.source_type FROM videos v
                 JOIN video_tasks t ON v.id=t.video_id
-                WHERE t.status IN ('PENDING','PROCESSING','PARTIAL','RETRYING','PAUSED')
+                WHERE t.status IN ('PENDING','PROCESSING','RETRYING','PAUSED')
                 OR EXISTS (SELECT FROM messages m WHERE m.task_id=t.id AND
                     m.status IN ('WAITING_FOR_VIDEO','READY_TO_RUN','RUNNING'))""").fetchall()
         return set().union(*(cache.keys_for(*row) for row in rows))
-
-    def create(
-        self,
-        video_id: UUID,
-        *,
-        config_fingerprint: str,
-        conversation_id: UUID | None = None,
-        target_start_ms: int | None = None,
-        target_end_ms: int | None = None,
-        task_id: UUID | None = None,
-    ) -> UUID:
-        task_id = task_id or uuid4()
-        with connection() as db:
-            db.execute(
-                """
-                INSERT INTO video_tasks(
-                    id,video_id,conversation_id,status,current_stage,target_start_ms,target_end_ms,
-                    config_fingerprint,trace_id
-                ) VALUES(%s,%s,%s,'PENDING','PREPARING',%s,%s,%s,%s)
-                """,
-                (task_id, video_id, conversation_id, target_start_ms, target_end_ms, config_fingerprint, trace_id()),
-            )
-        return task_id
 
     def progress(self, task_id: UUID) -> TaskProgress | None:
         with connection() as db:
             row = db.execute(
                 """
-                SELECT id,video_id,status,current_stage,total_parts,completed_parts,updated_at
+                SELECT id,video_id,status,current_stage,updated_at
                 FROM video_tasks WHERE id=%s
                 """,
                 (task_id,),
@@ -127,7 +105,7 @@ class TaskRepository:
             row = db.execute(
                 """
                 SELECT t.id,t.video_id,t.conversation_id,t.status,t.generation,t.delivery_state,
-                       v.source,v.source_type,v.media_path,t.config_fingerprint,t.trace_id
+                       v.source,v.source_type,v.media_path,t.trace_id
                 FROM video_tasks t JOIN videos v ON v.id=t.video_id
                 WHERE t.id=%s
                 """,
@@ -142,7 +120,7 @@ class TaskRepository:
                 UPDATE video_tasks
                 SET status='PROCESSING',delivery_state='CONFIRMED',next_retry_at=NULL,current_stage='PREPARING',started_at=coalesce(started_at,now()),
                     updated_at=now()
-                WHERE id=%s AND generation=%s AND status IN ('PENDING','RETRYING','PARTIAL','PROCESSING')
+                WHERE id=%s AND generation=%s AND status IN ('PENDING','RETRYING','PROCESSING')
                     AND (next_retry_at IS NULL OR next_retry_at<=now())
                 RETURNING id
                 """,
@@ -161,7 +139,7 @@ class TaskRepository:
                     next_retry_at=CASE WHEN %(retry)s THEN now()+make_interval(secs=>%(seconds)s) END,
                     finished_at=CASE WHEN NOT %(retry)s THEN now() END,
                     updated_at=now(), error_message=%(error)s
-                WHERE id=%(id)s AND generation=%(generation)s AND status IN ('PROCESSING','PARTIAL')
+                WHERE id=%(id)s AND generation=%(generation)s AND status='PROCESSING'
                 RETURNING status
                 """,
                 {
@@ -191,10 +169,7 @@ class TaskRepository:
                     ORDER BY video_id,created_at DESC,id DESC
                 )
                 SELECT v.id,v.title,v.duration_ms,t.id,t.status,t.current_stage,
-                       t.total_parts,t.completed_parts,t.error_message,
-                       ARRAY(SELECT ARRAY[p.start_ms,p.end_ms] FROM video_parts p
-                             WHERE p.task_id=t.id AND p.status='READY' ORDER BY p.start_ms),
-                       v.source_type,c.current_video_id=v.id,
+                       t.error_message,v.source_type,c.current_video_id=v.id,
                        """ + PARSE_MS_SQL + """,
                        CASE WHEN v.source_type='ONLINE' AND v.source LIKE 'https://www.bilibili.com/video/%%'
                             THEN substring(v.source from '[?]p=([0-9]{1,6})$')::int END,
@@ -283,8 +258,6 @@ class TaskRepository:
         allowed = {
             "status",
             "current_stage",
-            "total_parts",
-            "completed_parts",
             "generation",
             "delivery_state",
             "next_retry_at",
@@ -308,132 +281,25 @@ class TaskRepository:
             )
 
 
-class PartRepository:
-    def create(
-        self,
-        task_id: UUID,
-        video_id: UUID,
-        part_number: int,
-        start_ms: int,
-        end_ms: int,
-        *,
-        status: str = "PENDING",
-        metadata: dict[str, Any] | None = None,
-        part_id: UUID | None = None,
-    ) -> UUID:
-        part_id = part_id or uuid4()
-        with connection() as db:
-            row = db.execute(
-                """
-                INSERT INTO video_parts(
-                    id,task_id,video_id,part_number,start_ms,end_ms,status,metadata
-                ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s)
-                ON CONFLICT(task_id,part_number) DO UPDATE SET
-                    start_ms=excluded.start_ms,end_ms=excluded.end_ms,
-                    metadata=excluded.metadata,updated_at=now()
-                RETURNING id
-                """,
-                (part_id, task_id, video_id, part_number, start_ms, end_ms, status, _json(metadata)),
-            ).fetchone()
-        return row[0]
-
-    def get(self, task_id: UUID, part_number: int):
-        with connection() as db:
-            return db.execute(
-                """
-                SELECT id,part_number,start_ms,end_ms,status,error_message
-                FROM video_parts WHERE task_id=%s AND part_number=%s
-                """,
-                (task_id, part_number),
-            ).fetchone()
-
-    def update(self, part_id: UUID, status: str, *, error_message: str | None = None) -> None:
-        with connection() as db:
-            db.execute(
-                "UPDATE video_parts SET status=%s,error_message=%s,updated_at=now() WHERE id=%s",
-                (status, error_message, part_id),
-            )
-
-
 class SegmentRepository:
-    def part_for_time(self, task_id: UUID, time_ms: int):
-        with connection() as db:
-            row = db.execute(
-                """
-                SELECT id FROM video_parts
-                WHERE task_id=%s AND status='READY' AND start_ms<=%s AND end_ms>%s
-                ORDER BY part_number LIMIT 1
-                """,
-                (task_id, time_ms, time_ms),
-            ).fetchone()
-        return row[0] if row else None
-
-    def create(
-        self,
-        video_id: UUID,
-        segment_type: str,
-        start_ms: int,
-        end_ms: int,
-        content: str,
-        *,
-        part_id: UUID | None = None,
-        frame_path: str | None = None,
-        confidence: float | None = None,
-        is_generated: bool = False,
-        parent_part_id: UUID | None = None,
-        metadata: dict[str, Any] | None = None,
-        segment_id: UUID | None = None,
-    ) -> UUID:
-        segment_id = segment_id or uuid4()
-        return self.write_batch(
-            video_id,
-            part_id,
-            [
-                (
-                    segment_type,
-                    start_ms,
-                    end_ms,
-                    content,
-                    frame_path,
-                    confidence,
-                    is_generated,
-                    parent_part_id,
-                    metadata,
-                    segment_id,
-                )
-            ],
-        )[0]
-
-    def write_batch(self, video_id, part_id, records):
-        """同一分段一笔事务，使用 psycopg 管线批量提交，按输入顺序返回去重后的 ID。"""
+    def write_batch(self, video_id, task_id, records: list[SegmentDraft]):
+        """在同一任务内去重，按输入顺序返回片段 ID。"""
         if not records:
             return []
         args = [
-            (
-                sid or uuid4(),
-                video_id,
-                part_id,
-                kind,
-                start,
-                end,
-                text,
-                path,
-                confidence,
-                generated,
-                parent,
-                _json(metadata),
-            )
-            for kind, start, end, text, path, confidence, generated, parent, metadata, sid in records
+            (uuid4(), video_id, task_id, r.segment_type, r.start_ms, r.end_ms, r.content,
+             r.frame_path, r.confidence, r.is_generated, _json(r.metadata))
+            for r in records
         ]
         with connection() as db, db.transaction(), db.cursor() as cur:
             cur.executemany(
                 """
                 INSERT INTO video_segments(
-                    id,video_id,part_id,segment_type,source_start_ms,source_end_ms,content,
-                    frame_path,confidence,is_generated,parent_part_id,metadata
-                ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                ON CONFLICT(video_id,part_id,segment_type,source_start_ms,source_end_ms,segment_digest(content))
-                DO UPDATE SET part_id=excluded.part_id,frame_path=excluded.frame_path,
+                    id,video_id,task_id,segment_type,source_start_ms,source_end_ms,content,
+                    frame_path,confidence,is_generated,metadata
+                ) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT(video_id,task_id,segment_type,source_start_ms,source_end_ms,segment_digest(content))
+                DO UPDATE SET frame_path=excluded.frame_path,
                     confidence=excluded.confidence,metadata=excluded.metadata
                 WHERE video_segments.content=excluded.content
                 RETURNING id
@@ -453,16 +319,15 @@ class SegmentRepository:
     def evidence(
         self, conversation_id, task_id, *, start_ms=0, end_ms=None, segment_type="", limit=None, summary=False
     ):
-        """只读取当前会话指定任务中已提交分段，时间区间左闭右开。"""
+        """只读取当前会话指定任务的片段，时间区间左闭右开。"""
         if start_ms < 0 or (end_ms is not None and end_ms <= start_ms):
             raise ValueError("请检查起止毫秒数")
         with connection() as db:
             return db.execute(
                 """
                 SELECT s.id,s.segment_type,s.source_start_ms,s.source_end_ms,s.content
-                FROM video_segments s JOIN video_parts p ON p.id=s.part_id AND p.video_id=s.video_id
-                JOIN video_tasks t ON t.id=p.task_id AND t.video_id=s.video_id
-                WHERE t.conversation_id=%s AND t.id=%s AND p.status='READY'
+                FROM video_segments s JOIN video_tasks t ON t.id=s.task_id AND t.video_id=s.video_id
+                WHERE t.conversation_id=%s AND t.id=%s
                   AND greatest(s.source_end_ms,s.source_start_ms+1)>%s
                   AND s.source_start_ms<coalesce(%s,9223372036854775807)
                   AND (%s='' OR s.segment_type=%s)
@@ -477,38 +342,6 @@ class SegmentRepository:
         if include_visual:
             return self.evidence(conversation_id, task_id, summary=True)
         return [r for r in self.evidence(conversation_id, task_id) if r[1] in ("ASR", "SUBTITLE")]
-
-    def count_content(self, task_id):
-        with connection() as db:
-            return db.execute(
-                """SELECT count(*) FROM video_segments s JOIN video_parts p ON p.id=s.part_id
-                   WHERE p.task_id=%s AND p.status='READY' AND s.segment_type IN
-                   ('ASR','SUBTITLE','OCR','FRAME_DESCRIPTION') AND trim(s.content)<>''""", (task_id,)
-            ).fetchone()[0]
-
-    def count_for_task(self, task_id):
-        with connection() as db:
-            return db.execute(
-                """
-                SELECT count(*) FROM video_segments s JOIN video_parts p ON p.id=s.part_id
-                WHERE p.task_id=%s AND p.status='READY'
-            """,
-                (task_id,),
-            ).fetchone()[0]
-
-    def for_video(self, video_id: UUID, *, segment_type: str | None = None):
-        query = """
-            SELECT id,part_id,segment_type,source_start_ms,source_end_ms,content,
-                   frame_path,confidence,is_generated,parent_part_id,metadata
-            FROM video_segments WHERE video_id=%s
-        """
-        args: list[Any] = [video_id]
-        if segment_type:
-            query += " AND segment_type=%s"
-            args.append(segment_type)
-        query += " ORDER BY source_start_ms,source_end_ms,id"
-        with connection() as db:
-            return db.execute(query, args).fetchall()
 
 
 class VectorRepository:
@@ -540,9 +373,8 @@ class VectorRepository:
         with connection() as db:
             return db.execute(
                 """
-                SELECT s.id,s.content FROM video_segments s JOIN video_parts p
-                    ON s.part_id=p.id AND s.video_id=p.video_id
-                WHERE p.status='READY' AND s.segment_type<>'SUMMARY'
+                SELECT s.id,s.content FROM video_segments s JOIN video_tasks t ON t.id=s.task_id
+                WHERE t.status='READY' AND s.segment_type<>'SUMMARY'
                   AND (%s::uuid IS NULL OR s.id>%s)
                 ORDER BY s.id LIMIT 256
             """,

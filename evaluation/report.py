@@ -4,7 +4,7 @@ import json
 from collections import Counter
 from statistics import mean
 
-from videomind.video.segments import atomic_write
+from videomind.utils import atomic_write
 
 from .export import digest
 

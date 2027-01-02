@@ -120,7 +120,7 @@ def export(root, videos, model, tasks, results, edits=None):
         for k, v in videos.items()
     }
     coverage = {
-        j.name: {"provided": len(j.visible()), "total": len(j.refs)}
+        j.name: {"provided": len(j.refs), "total": len(j.refs)}
         for j in tasks
         if "summary" in j.slots.values()
     }

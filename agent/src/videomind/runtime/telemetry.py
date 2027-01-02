@@ -16,17 +16,7 @@ from videomind.runtime.observability import span, span_id, trace_id
 _current = ContextVar("videomind_events", default=None)
 
 
-_item = ContextVar("item_number", default=None)
 _tool_id = ContextVar("tool_id", default=None)
-
-
-@contextmanager
-def item_scope(number):
-    token = _item.set(number)
-    try:
-        yield
-    finally:
-        _item.reset(token)
 
 
 _progress = ContextVar("videomind_progress", default=None)
@@ -45,8 +35,6 @@ def observe_progress(emit):
 def report(stage, **public_fields):
     emit = _progress.get()
     if emit is not None:
-        if _item.get() is not None:
-            public_fields["item"] = _item.get()
         emit({"stage": stage, **public_fields})
 
 
@@ -78,7 +66,7 @@ def record_steps(steps):
 @contextmanager
 def tool_progress(call_id, name, action, ctx):
     """仅在工具真正执行后计数。调用标识由服务端分配。"""
-    from videomind.workflow.coverage import AwaitVideo
+    from videomind.workflow.readiness import AwaitVideo
 
     fields = {"call_id": call_id, "tool": name, "action": action}
     report("tool", **fields)
@@ -102,7 +90,8 @@ def tool_progress(call_id, name, action, ctx):
         elif action == "summary":
             fields["reason"] = f"生成总结时出错（{type(exc).__name__}）。"
         elif name == "create_visualization":
-            fields["reason"] = "演示参数或依据未通过检查。"
+            from videomind.learning.animation import AnimationError
+            fields["reason"] = str(exc) if isinstance(exc, AnimationError) else f"演示调用失败（{type(exc).__name__}），请检查参数或模型服务。"
         elif name == "get_frames":
             if isinstance(exc, Timeout):
                 fields["reason"] = "等待画面缓存超时，请稍后重试。"
@@ -162,7 +151,7 @@ def measure(kind, **fields):
         yield None
         return
     token = _tool_id.set(fields.get("call_id")) if kind == "tool" else None
-    item = {"kind": kind, "item": _item.get(), **fields}
+    item = {"kind": kind, **fields}
     with span(kind) if traced else nullcontext(None) as log:
         if log is not None:
             item.update(trace_id=trace_id(), span_id=span_id())

@@ -1,5 +1,7 @@
 # v14 增量视频处理实测
 
+> **历史报告（非当前状态）**：本文记录当时版本的实验、压测或审计结果，模型、提示词、限额与模块结构后续均有变动，数字与结论仅作历史基线。 文中按段增量解析/分章恢复机制已随整片一次解析改造移除。
+
 ## 51 分钟讲座
 
 使用[逻辑复制讲座](https://archive.fosdem.org/2025/schedule/event/fosdem-2025-5787-logical-replication-live-session-keep-on-streaming/) 本地 WebM，媒体时长 3061.573 秒。使用已安装的 faster-whisper tiny、CPU int8、英语参数和 E5 混合检索。使用独立缓存目录和已有模型，冷启动重新转写并重算向量，热启动在同一 Python 进程中重新创建处理对象。首段可检索后立即查询 logical replication，再等待后台结束。

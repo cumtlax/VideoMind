@@ -6,7 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
-from videomind.video.segments import atomic_write
+from videomind.utils import atomic_write
 
 
 def read_run(path: Path):

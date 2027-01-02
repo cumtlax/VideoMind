@@ -32,12 +32,13 @@ def enqueue(store, version, question, row, spec, *, steps=()) -> tuple[UUID, str
     identity = [
         " ".join(question.split()),
         spec["tasks"],
-        spec.get("needs", spec),
         spec["vision"],
         spec.get("current"),
     ]
     if spec.get("learning_goals"):
         identity.append(spec["learning_goals"])
+    if spec.get("problem"):
+        identity.append(spec["problem"])
     if spec.get("visualization_context"):
         identity.append(spec["visualization_context"])
     key = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
@@ -55,8 +56,8 @@ def enqueue(store, version, question, row, spec, *, steps=()) -> tuple[UUID, str
             return existing[0], existing[1], False
         db.execute(
             """INSERT INTO messages(id,turn_id,conversation_id,video_id,task_id,role,content,
-        status,requested_start_ms,requested_end_ms,required_coverage,request_key,scope,artifacts)
-        VALUES(%s,%s,%s,%s,%s,'USER',%s,'WAITING_FOR_VIDEO',%s,%s,%s,%s,%s,%s)""",
+        status,request_spec,request_key,scope,artifacts)
+        VALUES(%s,%s,%s,%s,%s,'USER',%s,'WAITING_FOR_VIDEO',%s,%s,%s,%s)""",
             (
                 mid,
                 mid,
@@ -64,8 +65,6 @@ def enqueue(store, version, question, row, spec, *, steps=()) -> tuple[UUID, str
                 row.id,
                 row.task_id,
                 question,
-                spec.get("start"),
-                spec.get("end"),
                 Jsonb(spec),
                 key,
                 sorted(UUID(k) for k in spec["tasks"]),
@@ -88,9 +87,9 @@ def waiting():
         return [
             Request(*r)
             for r in db.execute("""SELECT id,conversation_id,video_id,task_id,content,
-            required_coverage,created_at FROM messages WHERE request_key IS NOT NULL
+            request_spec,created_at FROM messages WHERE request_key IS NOT NULL
             AND status IN ('WAITING_FOR_VIDEO','READY_TO_RUN')
-            AND COALESCE((required_coverage->>'retry_at')::timestamptz, '-infinity') <= now()
+            AND COALESCE((request_spec->>'retry_at')::timestamptz, '-infinity') <= now()
             ORDER BY created_at""")
         ]
 
@@ -102,8 +101,8 @@ def claim(request, leader=None):
             """UPDATE messages SET status='RUNNING',artifacts='[]'::jsonb,
                updated_at=GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
                WHERE id=%s AND status IN ('WAITING_FOR_VIDEO','READY_TO_RUN')
-               AND required_coverage=%s
-               AND COALESCE((required_coverage->>'retry_at')::timestamptz, '-infinity') <= now()
+               AND request_spec=%s
+               AND COALESCE((request_spec->>'retry_at')::timestamptz, '-infinity') <= now()
                RETURNING updated_at""",
             (request.id, Jsonb(request.spec)),
         ).fetchone()
@@ -113,21 +112,15 @@ def claim(request, leader=None):
     return True
 
 
-def wait_for_full(req, video):
-    """已有部分资料触发续答，但生成需要全片。仅提升原先未限定区间的依赖。"""
-    needs = dict(req.spec.get("needs", {}))
-    if video not in needs or not any(n["mode"] == "any" for n in needs[video]):
-        return False
-    needs[video] = [{"mode": "full", "start": None, "end": None}]
+def wait_again(req):
+    """后台续答期间视频仍未就绪时回到等待状态。仅当前领取者有效。"""
     with connection() as db:
         return db.execute(
             """UPDATE messages SET status='WAITING_FOR_VIDEO',
-                   required_coverage=required_coverage || %s,
                    updated_at=GREATEST(clock_timestamp(),updated_at+interval '1 microsecond')
                WHERE id=%s AND conversation_id=%s AND task_id=%s AND status='RUNNING'
                  AND updated_at=%s RETURNING id""",
-            (Jsonb({"needs": needs, "prior_usage": req.usage}), req.id, req.session,
-             req.task, req.claimed_at),
+            (req.id, req.session, req.task, req.claimed_at),
         ).fetchone() is not None
 
 
@@ -136,12 +129,12 @@ def reschedule(req, delay):
     with connection() as db:
         return db.execute(
             """UPDATE messages SET status='READY_TO_RUN',
-                   required_coverage=required_coverage || jsonb_build_object(
+                   request_spec=request_spec || jsonb_build_object(
                        'retry_at',clock_timestamp()+make_interval(secs=>%s),
                        'prior_usage',%s::jsonb),
                    updated_at=GREATEST(clock_timestamp(),updated_at+interval '1 microsecond')
                WHERE id=%s AND conversation_id=%s AND task_id=%s AND status='RUNNING'
-                 AND updated_at=%s AND NOT (required_coverage ? 'retry_at')
+                 AND updated_at=%s AND NOT (request_spec ? 'retry_at')
                RETURNING id""",
             (delay, Jsonb(req.usage), req.id, req.session, req.task, req.claimed_at),
         ).fetchone() is not None

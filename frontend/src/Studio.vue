@@ -13,8 +13,8 @@ import {
 import { ask, listen } from './events'
 import { submission } from './composer'
 import Activity from './Activity.vue'
+import MessageActions from './MessageActions.vue'
 import MarkdownText from './MarkdownText.vue'
-import VisualizationPlayer from './VisualizationPlayer.vue'
 import ChatComposer from './ChatComposer.vue'
 import LearningPane from './visualization/LearningPane.vue'
 import VisualizationCard from './visualization/VisualizationCard.vue'
@@ -44,6 +44,7 @@ const loaded = ref(false)
 const videosLoaded = ref(false)
 const ready = ref(false)
 const asking = ref('')
+const askedAt = ref('')
 const more = ref(false)
 const submittedId = ref('')
 const activeTab = ref<'video' | 'demo' | 'note'>('video')
@@ -53,21 +54,31 @@ const activeNote = ref<LearningNote | null>(null)
 const expanded = ref(false)
 const mobileView = ref<'learning' | 'chat'>('learning')
 const SIDE_KEY = 'videomind.side_width'
+const SIDE_MIN = 300
+const SIDE_CHAT_MIN = 380
+const SIDE_SAVED_MAX = 4000
 const sideWidth = ref(
   (() => {
     const saved = Number(localStorage.getItem(SIDE_KEY))
-    if (Number.isFinite(saved) && saved >= 300 && saved <= 760) return saved
+    if (Number.isFinite(saved) && saved >= SIDE_MIN && saved <= SIDE_SAVED_MAX) return saved
     return Math.min(480, Math.max(340, Math.round(window.innerWidth * 0.3)))
   })(),
 )
+const sideMax = ref(760)
 function persistSideWidth() {
   localStorage.setItem(SIDE_KEY, String(sideWidth.value))
 }
-function resizeSide(next: number) {
+function maxSideWidth() {
   const narrow = window.matchMedia('(max-width: 1050px)').matches
-  const asideWidth = narrow ? 0 : (document.querySelector('aside')?.getBoundingClientRect().width ?? 0)
-  const max = Math.max(300, Math.min(760, window.innerWidth - asideWidth - 380))
-  sideWidth.value = Math.round(Math.min(max, Math.max(300, next)))
+  // 收起时 aside 仍在 DOM 中并左移出视口，用右边界估算实际占用宽度。
+  const asideRight = document.querySelector('aside')?.getBoundingClientRect().right ?? 0
+  const asideWidth = narrow ? 0 : Math.max(0, asideRight)
+  return Math.max(SIDE_MIN, Math.floor(window.innerWidth - asideWidth - SIDE_CHAT_MIN))
+}
+function resizeSide(next: number) {
+  const max = maxSideWidth()
+  sideMax.value = max
+  sideWidth.value = Math.round(Math.min(max, Math.max(SIDE_MIN, next)))
 }
 function startResize(e: PointerEvent) {
   if (expanded.value) return
@@ -89,7 +100,7 @@ function nudgeSide(delta: number) {
   resizeSide(sideWidth.value + delta)
   persistSideWidth()
 }
-const pendingReference = ref<{ step: number; event: string; description: string; visualizationId: string; revision: number } | null>(null)
+const pendingReference = ref<{ method: number; step: number; event: string; description: string; visualizationId: string; example?: string } | null>(null)
 const pendingCommand = ref<VisualizationCommand | null>(null)
 const appliedCommands = new Set<string>()
 const artifactStore = new Map<
@@ -203,150 +214,74 @@ function refresh(video = true) {
   if (video) void refreshVideos().catch(fail)
 }
 
-const autoRequested = new Set<string>()
-const restoring = new Set<string>()
-const restoreTried = new Set<string>()
+// 上传、服务端刷新和手动切换共用同一条路径，在渲染新视频前替换旧资料。
+watch(selected, (id, previous) => {
+  stashArtifacts(previous)
+  const saved = artifactStore.get(id)
+  activeTrace.value = saved?.trace ?? null
+  traceMeta.value = saved?.meta ?? null
+  activeNote.value = saved?.note ?? null
+  activeTab.value = 'video'
+  expanded.value = false
+  retryTurn = undefined
+}, { flush: 'sync' })
 
-type ArtifactEntry = { ref: LearningArtifact; videoId: string | null }
-
-function artifactEntries(): ArtifactEntry[] {
-  const entries: ArtifactEntry[] = []
-  for (const row of messages.value) {
-    for (const item of row.learning_artifacts || []) {
-      entries.push({ ref: item, videoId: item.video_id ?? row.video_id ?? null })
-    }
-  }
-  return entries
+function artifactEntries() {
+  return messages.value.flatMap(row => (row.learning_artifacts ?? []).map(ref => ({
+    ...ref, video_id: ref.video_id ?? row.video_id ?? null,
+  })))
 }
 
+const restoring = new Set<string>()
 async function restoreArtifacts(videoId: string) {
-  if (!videoId || restoring.has(videoId) || restoreTried.has(videoId)) return
-  const stored = artifactStore.get(videoId)
-  if (stored?.trace && stored?.note) return
-  const entries = artifactEntries()
-  const visuals = entries.filter((item) => item.ref.type === 'visualization')
-  const notes = entries.filter((item) => item.ref.type === 'note')
-  if (!visuals.length && !notes.length) return
+  if (!videoId || restoring.has(videoId)) return
+  const entries = artifactEntries().reverse().filter(item => item.video_id === videoId)
+  const visual = entries.find(item => item.type === 'visualization')
+  const note = entries.find(item => item.type === 'note')
+  if ((!visual || activeTrace.value) && (!note || activeNote.value)) return
   restoring.add(videoId)
-  restoreTried.add(videoId)
   try {
-    let trace: VisualizationDetail | null = stored?.trace ?? null
-    let meta: LearningArtifact | null = stored?.meta ?? null
-    if (!trace) {
-      for (const { ref, videoId: owner } of [...visuals].reverse()) {
-        if (owner && owner !== videoId) continue
-        const detail = await api.visualization(ref.id)
-        if (owner && owner !== videoId) continue
-        if (!owner) {
-          const sourceRefs = Array.isArray(detail.source_refs)
-            ? (detail.source_refs as Record<string, unknown>[])
-            : []
-          if (!sourceRefs.some((item) => item.video_id === videoId)) continue
-        }
-        trace = detail
-        meta = { ...ref, revision: detail.revision ?? ref.revision, video_id: owner ?? ref.video_id ?? null }
-        break
-      }
-      if (!trace && visuals.length && videos.value.length === 1) {
-        const { ref } = visuals[visuals.length - 1]
-        const detail = await api.visualization(ref.id)
-        trace = detail
-        meta = { ...ref, revision: detail.revision ?? ref.revision }
+    if (visual && !activeTrace.value) {
+      const detail = await api.visualization(visual.id)
+      if (stopped() || selected.value !== videoId) return
+      if (!activeTrace.value) {
+        activeTrace.value = detail
+        traceMeta.value = visual
+        stashArtifacts()
       }
     }
-    let note: LearningNote | null = stored?.note ?? null
-    if (!note) {
-      for (const { ref, videoId: owner } of [...notes].reverse()) {
-        if (owner && owner !== videoId) continue
-        const detail = await api.note(ref.id)
-        if (owner && owner !== videoId) continue
-        if (!owner) {
-          const noteRefs = Array.isArray(detail.references)
-            ? (detail.references as Record<string, unknown>[])
-            : []
-          if (!noteRefs.some((item) => item.video_id === videoId)) continue
-        }
-        note = detail
-        break
+    if (note && !activeNote.value) {
+      const detail = await api.note(note.id)
+      if (stopped() || selected.value !== videoId) return
+      if (!activeNote.value) {
+        activeNote.value = detail
+        stashArtifacts()
       }
-      if (!note && notes.length && videos.value.length === 1) {
-        note = await api.note(notes[notes.length - 1].ref.id)
-      }
-    }
-    if (!trace && !note) return
-    artifactStore.set(videoId, { trace, meta, note })
-    if (selected.value === videoId) {
-      if (trace && !activeTrace.value) {
-        activeTrace.value = trace
-        traceMeta.value = meta
-      }
-      if (note && !activeNote.value) activeNote.value = note
     }
   } catch {
-    // 读取失败的卡片仍可在对话中点击重试
+    // 读取失败的卡片仍可在对话中点击重试。
   } finally {
     restoring.delete(videoId)
   }
 }
 
-function learnedTypes(videoId: string) {
-  const types = new Set<string>()
-  for (const { ref, videoId: owner } of artifactEntries()) {
-    if (owner === videoId) types.add(ref.type)
-  }
-  const saved = artifactStore.get(videoId)
-  if (saved?.trace) types.add('visualization')
-  if (saved?.note) types.add('note')
-  return types
-}
-
-function learningPrompt(videoId: string): string | null {
-  const video = videos.value.find((item) => item.id === videoId)
-  if (!video || !['READY', 'PARTIAL'].includes(video.status)) return null
-  const types = learnedTypes(videoId)
-  const missing: string[] = []
-  if (!types.has('visualization')) missing.push('visualization')
-  if (!types.has('note')) missing.push('note')
-  if (!missing.length || autoRequested.has(videoId)) return null
-  if (asking.value || draft.value.trim() || attachment.value) return null
-  autoRequested.add(videoId)
-  if (missing.length === 2) return '请围绕这个视频生成动态演示和学习笔记'
-  return missing[0] === 'visualization'
-    ? '请用这个视频里的例子做一个动态演示'
-    : '请整理这个视频的学习笔记'
-}
-
-async function choose(id: string) {
-  if (switching.value || selected.value === id) return
-  const previous = selected.value
-  selected.value = id
+async function choose(id: string, restore = true) {
+  if (selected.value === id) return true
+  if (switching.value || !videos.value.some(v => v.id === id)) return false
   switching.value = true
-  let auto: string | null = null
+  const previous = selected.value
   try {
     await api.select(props.cid, id)
-    if (selected.value === id) {
-      stashArtifacts(previous)
-      const saved = artifactStore.get(id)
-      activeTrace.value = saved?.trace ?? null
-      traceMeta.value = saved?.meta ?? null
-      activeNote.value = saved?.note ?? null
-      pendingReference.value = null
-      activeTab.value = 'video'
-      viewEpoch += 1
-      await restoreArtifacts(id)
-      auto = learningPrompt(id)
-    }
+    if (stopped() || selected.value !== previous) return false
+    videoVersion++
+    selected.value = id
+    if (restore) void restoreArtifacts(id)
+    return true
   } catch (e) {
-    if (!stopped() && selected.value === id) selected.value = previous
     fail(e)
+    return false
   } finally {
     switching.value = false
-  }
-  if (auto) {
-    draft.value = auto
-    await nextTick()
-    bottom()
-    void send()
   }
 }
 
@@ -355,36 +290,37 @@ function fill(text: string) {
   nextTick(() => composer.value?.focus())
 }
 
-function onRerun(input: { nums: number[]; target?: number }) {
+const running = ref(false)
+async function onRerun(example?: string) {
   const meta = traceMeta.value
-  const trace = activeTrace.value
-  if (!meta || !trace) return
+  if (!meta || running.value) return
   const load = ++loadId
-  const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('')
-  void api
-    .createRevision(meta.id, { base_revision: trace.revision ?? meta.revision ?? 1, input, request_id: requestId })
-    .then((detail) => {
-      if (load !== loadId || !detail.revision) return
-      activeTrace.value = detail
-      traceMeta.value = { ...meta, revision: detail.revision }
-      stashArtifacts()
-      error.value = ''
-    })
-    .catch(fail)
+  running.value = true
+  try {
+    const detail = await api.visualization(meta.id, example)
+    if (load !== loadId || stopped()) return
+    activeTrace.value = detail
+    stashArtifacts()
+    error.value = ''
+  } catch (e) {
+    if (load === loadId) fail(e)
+  } finally {
+    running.value = false
+  }
 }
 
-function onAskStep(payload: { step: number; event: string; description: string; trace: DemoTrace }) {
+function onAskStep(payload: { method: number; step: number; event: string; description: string; trace: DemoTrace }) {
   const meta = traceMeta.value
   if (!meta || !activeTrace.value) return
   mobileView.value = 'chat'
   expanded.value = false
   dismissed.value = undefined
   pendingReference.value = {
-    step: payload.step,
+    step: payload.step, method: payload.method,
     event: payload.event,
     description: payload.description,
     visualizationId: meta.id,
-    revision: activeTrace.value.revision ?? meta.revision ?? 1,
+    example: activeTrace.value.example ?? undefined,
   }
   nextTick(() => composer.value?.focus())
 }
@@ -414,25 +350,28 @@ function openVideo(video: Video) {
   void openOriginal(video)
 }
 
-async function openArtifact(artifact: LearningArtifact) {
+async function openArtifact(artifact: LearningArtifact, example?: string | null) {
   const load = ++loadId
   try {
-    if (artifact.type === 'note') {
-      const note = await api.note(artifact.id)
-      if (load !== loadId) return
+    const note = artifact.type === 'note' ? await api.note(artifact.id) : null
+    const trace = artifact.type === 'visualization' ? await api.visualization(artifact.id, example) : null
+    if (stopped() || load !== loadId) return
+    const refs = note?.references ?? trace?.source_refs
+    const owner = artifact.video_id || artifactEntries().find(a => a.id === artifact.id)?.video_id
+      || (Array.isArray(refs) && refs.find(r => typeof r?.video_id === 'string')?.video_id)
+    if (owner && owner !== selected.value && !(await choose(owner, false))) return
+    if (stopped() || (owner && owner !== selected.value)) return
+    if (note) {
       activeNote.value = note
-      stashArtifacts()
-      mobileView.value = 'learning'
       activeTab.value = 'note'
-      return
+    } else if (trace) {
+      activeTrace.value = trace
+      traceMeta.value = artifact
+      activeTab.value = 'demo'
     }
-    const detail = await api.visualization(artifact.id, artifact.revision)
-    if (load !== loadId) return
-    activeTrace.value = detail
-    traceMeta.value = artifact
     stashArtifacts()
-    activeTab.value = 'demo'
     mobileView.value = 'learning'
+    void restoreArtifacts(selected.value)
   } catch (e) {
     fail(e)
   }
@@ -442,7 +381,7 @@ function pausedContext(): AskContext | undefined {
   const frame = pane.value?.snapshot()
   const meta = traceMeta.value
   if (activeTab.value !== 'demo' || !meta || !frame || frame.playing) return
-  return { visualization_id: meta.id, revision: activeTrace.value?.revision ?? meta.revision ?? 1, step: frame.step }
+  return { visualization_id: meta.id, example: activeTrace.value?.example ?? undefined, step: frame.step, method: frame.method }
 }
 
 const implicitReference = computed(() => {
@@ -464,38 +403,15 @@ async function applyCommand(command: VisualizationCommand) {
     if (
       !current ||
       current.visualization_id !== command.visualization_id ||
-      (current.revision ?? 1) !== command.revision
+      (current.example ?? null) !== (command.example ?? null)
     ) {
-      const detail = await api.visualization(command.visualization_id, command.revision)
-      activeTrace.value = detail
-      traceMeta.value = {
-        type: 'visualization',
-        id: command.visualization_id,
-        revision: detail.revision ?? command.revision,
-        title: detail.title || traceMeta.value?.title,
-        source_label: detail.source_label || traceMeta.value?.source_label,
-      }
-      stashArtifacts()
+      await openArtifact({ type: 'visualization', id: command.visualization_id }, command.example)
+      if (traceMeta.value?.id !== command.visualization_id || (activeTrace.value?.example ?? null) !== (command.example ?? null)) return
     }
     expanded.value = false
     activeTab.value = 'demo'
     await nextTick()
-    pane.value?.locate(command.step)
-  } catch (e) {
-    fail(e)
-  }
-}
-
-async function onSwitchRevision(revision: number) {
-  const meta = traceMeta.value
-  if (!meta) return
-  try {
-    const load = ++loadId
-    const detail = await api.visualization(meta.id, revision)
-    if (load !== loadId) return
-    activeTrace.value = detail
-    traceMeta.value = { ...meta, revision: detail.revision ?? revision }
-    error.value = ''
+    pane.value?.locate(command.step, command.method)
   } catch (e) {
     fail(e)
   }
@@ -503,13 +419,13 @@ async function onSwitchRevision(revision: number) {
 
 function onOpenReference(reference: Record<string, unknown>) {
   if (reference.type === 'visualization' && typeof reference.visualization_id === 'string') {
-    const revision = Number(reference.revision || 1)
+    const example = typeof reference.example === 'string' ? reference.example : null
     const id = reference.visualization_id
     const step = reference.step
-    void openArtifact({ type: 'visualization', id, revision }).then(async () => {
+    void openArtifact({ type: 'visualization', id }, example).then(async () => {
       await nextTick()
-      if (typeof step === 'number' && traceMeta.value?.id === id && activeTrace.value?.revision === revision)
-        pane.value?.locate(step)
+      if (typeof step === 'number' && traceMeta.value?.id === id && (activeTrace.value?.example ?? null) === example)
+        pane.value?.locate(step, Number(reference.method || 0))
     })
     return
   }
@@ -519,50 +435,80 @@ function onOpenReference(reference: Record<string, unknown>) {
 }
 
 let retryTurn: { question: string; trace: string; target: AskTarget; context?: AskContext } | undefined
-async function send() {
-  const text = draft.value.trim()
-  const file = attachment.value
+const pendingProblem = ref<number>()
+async function selectProblem(index: number, method?: number) {
+  const trace = activeTrace.value
+  const group = trace?.spec.problems
+  if (!trace || asking.value || running.value || pendingProblem.value != null) return
+  pendingProblem.value = method == null ? index : -method - 1
+  try {
+    if (method != null) {
+      const name = trace.spec.pending_methods?.[method]
+      if (name) await send({ visualization_id: trace.visualization_id, index, method }, name)
+      return
+    }
+    if (!group || group.index === index) return
+    const id = group.ids[index]
+    if (id) {
+      await openArtifact({ type: 'visualization', id, video_id: selected.value, title: group.items[index].title })
+    } else {
+      await send({ visualization_id: trace.visualization_id, index }, group.items[index].title)
+    }
+  } finally {
+    pendingProblem.value = undefined
+  }
+}
+
+async function send(problem?: AskTarget['problem'], title = '') {
+  const text = problem?.method != null ? `请沿用原片案例，补生成「${title}」。` : problem ? `请用视频里的案例演示「${title}」，包含视频中这道题的所有解法。` : draft.value.trim()
+  const file = problem ? undefined : attachment.value
   if ((!text && !file) || asking.value || switching.value) return
   error.value = ''
   let request
   try {
-    request = submission(text, file)
+    request = problem ? { question: text, source: undefined } : submission(text, file)
   } catch (e) {
     fail(e)
     return
   }
   const { source, question } = request
-  mobileView.value = 'chat'
+  if (!problem) mobileView.value = 'chat'
   const reference = pendingReference.value
   const paused = implicitReference.value
-  const context: AskContext | undefined = source ? undefined : reference
-    ? { visualization_id: reference.visualizationId, revision: reference.revision, step: reference.step }
+  const context: AskContext | undefined = source || problem ? undefined : reference
+    ? { visualization_id: reference.visualizationId, example: reference.example, step: reference.step, method: reference.method }
     : paused
   const previous =
-    !source && retryTurn?.question === question &&
+    !problem && !source && retryTurn?.question === question &&
     retryTurn.target.video_id === (selected.value || undefined) && sameStep(retryTurn.context, context)
       ? retryTurn
       : undefined
   retryTurn = undefined
-  const target: AskTarget = previous?.target ?? { video_id: selected.value || undefined }
+  const target: AskTarget = previous?.target ?? { video_id: selected.value || undefined, problem }
   const traceId = previous?.trace ??
     Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('')
   const sequenceAtSend = pane.value?.snapshot?.().interactionSeq ?? 0
   const retried = !!previous
-  draft.value = ''
-  attachment.value = undefined
-  pendingReference.value = null
+  if (!problem) {
+    draft.value = ''
+    attachment.value = undefined
+    pendingReference.value = null
+  }
   liveUsage.value = null
   steps.value = question ? [{ stage: file ? 'uploading' : source ? 'submitting' : 'sending' }] : []
+  askedAt.value = new Date().toISOString()
   asking.value = file ? [file.name, question].filter(Boolean).join('\n') : text
   bottom()
   let submitted = false
-  const epochAtSend = viewEpoch
+  let epochAtSend = viewEpoch
   try {
     if (source) {
       const record = await api.add(props.cid, source, traceId)
       submitted = true
       if (stopped()) return
+      videoVersion++
+      selected.value = record.video_id
+      epochAtSend = viewEpoch
       if (!question) {
         historyVersion++
         messages.value.push({
@@ -618,12 +564,18 @@ async function send() {
         : typeof source === 'string'
           ? { kind: 'ONLINE', name: source }
           : undefined,
+      askedAt.value,
     )
     liveUsage.value = reply.usage
     const artifacts = reply.learning_artifacts || []
+    if (problem && !artifacts.length && epochAtSend === viewEpoch) mobileView.value = 'chat'
     if (artifacts.length && epochAtSend === viewEpoch && !retried) {
       const artifact = artifacts.find((item) => item.type === 'visualization') ?? artifacts[0]
-      await openArtifact(artifact)
+      const supplement = problem?.method != null && artifact.id === problem.visualization_id
+      await openArtifact(artifact, supplement ? activeTrace.value?.example : undefined)
+      if (supplement && activeTrace.value?.visualization_id === artifact.id) {
+        pane.value?.locate(0, activeTrace.value.alternatives?.length ?? 0)
+      }
     }
     const command = reply.visualization_command
     if (command) {
@@ -632,7 +584,7 @@ async function send() {
         epochAtSend,
         epochNow: viewEpoch,
         activeId: traceMeta.value?.id ?? null,
-        activeRevision: activeTrace.value?.revision ?? traceMeta.value?.revision ?? 1,
+        activeExample: activeTrace.value?.example,
         sequenceAtSend,
         sequenceNow: pane.value?.snapshot?.().interactionSeq ?? 0,
         applied: [...appliedCommands],
@@ -641,10 +593,10 @@ async function send() {
       else pendingCommand.value = command
     }
   } catch (e) {
-    if ((!source || submitted) && !stopped())
+    if (!problem && (!source || submitted) && !stopped())
       retryTurn = { question, trace: traceId, target, context }
-    if (!draft.value) draft.value = submitted ? question : text
-    if (!submitted) attachment.value = file
+    if (!problem && !draft.value) draft.value = submitted ? question : text
+    if (!problem && !submitted) attachment.value = file
     fail(e)
   } finally {
     if (!stopped()) {
@@ -662,6 +614,8 @@ function onComposerError(message: string) {
 
 onMounted(() => {
   refresh()
+  resizeSide(sideWidth.value)
+  window.addEventListener('resize', onWindowResize)
   void listen(
     props.cid,
     controller.signal,
@@ -675,8 +629,6 @@ onMounted(() => {
       }
       video.status = data.status
       video.current_stage = data.current_stage
-      video.completed_parts = data.completed_parts
-      video.total_parts = data.total_parts
       if (data.error !== undefined) video.error_message = data.error
     },
     (event) => {
@@ -684,6 +636,7 @@ onMounted(() => {
         !feed.value || feed.value.scrollTop + feed.value.clientHeight >= feed.value.scrollHeight - 60
       if (!updatePending(messages.value, event)) return false
       if (event.answer !== null || event.status === 'FAILED') historyVersion++
+      if (event.learning_artifacts?.length) void restoreArtifacts(selected.value)
       if (atEnd) bottom()
       return true
     },
@@ -704,7 +657,14 @@ watch(
   },
 )
 
-onBeforeUnmount(() => controller.abort())
+function onWindowResize() {
+  resizeSide(sideWidth.value)
+}
+
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', onWindowResize)
+  controller.abort()
+})
 </script>
 
 <template>
@@ -778,27 +738,28 @@ onBeforeUnmount(() => controller.abort())
             </div>
             <div v-else class="bubble">{{ m.content }}</div>
             <template v-if="m.role === 'ASSISTANT' && m.status === 'COMPLETED'">
-              <VisualizationPlayer
-                v-for="(spec, i) in m.visualizations"
-                :key="i"
-                :spec="spec"
-              />
               <VisualizationCard
                 v-for="artifact in (m.learning_artifacts || []).filter((item) => item.type === 'visualization')"
-                :key="artifact.id + ':' + artifact.revision"
+                :key="artifact.id"
                 :artifact="artifact"
                 :active="traceMeta?.id === artifact.id"
                 @open="openArtifact(artifact)"
               />
               <div
                 v-for="artifact in (m.learning_artifacts || []).filter((item) => item.type === 'note')"
-                :key="artifact.id + ':' + artifact.revision"
+                :key="artifact.id"
                 class="note-card"
               >
                 <strong>{{ artifact.title || '学习笔记' }}</strong>
                 <button type="button" @click="openArtifact(artifact)">打开笔记</button>
               </div>
             </template>
+            <MessageActions
+              v-if="m.role === 'USER' || (m.status === 'COMPLETED' && m.content)"
+              :sent-at="m.created_at"
+              :text="[m.attachment?.name, m.content].filter(Boolean).join('\n')"
+              :label="m.role === 'USER' ? '复制提问' : '复制回复'"
+            />
             <Activity
               v-if="m.role === 'ASSISTANT' && (m.steps?.length || m.tools?.length || m.usage)"
               :key="m.status"
@@ -811,6 +772,7 @@ onBeforeUnmount(() => controller.abort())
           <template v-if="asking">
             <article class="mine">
               <div class="bubble">{{ asking }}</div>
+              <MessageActions :sent-at="askedAt" :text="asking" label="复制提问" />
             </article>
             <article>
               <div class="bubble" v-if="submittedId">
@@ -832,13 +794,13 @@ onBeforeUnmount(() => controller.abort())
         </div>
         <div v-if="pendingReference" class="reference">
           <span>
-            引用：第 {{ pendingReference.step }} 步<template v-if="pendingReference.step === 0">（初始状态）</template>
+            引用：方案 {{ pendingReference.method + 1 }} · 第 {{ pendingReference.step }} 步<template v-if="pendingReference.step === 0">（初始状态）</template>
             · {{ pendingReference.description }}
           </span>
           <button type="button" aria-label="取消引用" title="取消引用" @click="clearReference"><X /></button>
         </div>
         <div v-else-if="implicitReference && !attachment" class="reference">
-          <span>引用：第 {{ implicitReference.step }} 步 · 当前暂停位置</span>
+          <span>引用：方案 {{ (implicitReference.method ?? 0) + 1 }} · 第 {{ implicitReference.step }} 步 · 当前暂停位置</span>
           <button type="button" aria-label="取消引用" @click="clearReference"><X /></button>
         </div>
         <ChatComposer
@@ -860,7 +822,7 @@ onBeforeUnmount(() => controller.abort())
         tabindex="0"
         :aria-valuenow="sideWidth"
         :aria-valuemin="300"
-        :aria-valuemax="760"
+        :aria-valuemax="sideMax"
         @pointerdown="startResize"
         @keydown.left.prevent="nudgeSide(20)"
         @keydown.right.prevent="nudgeSide(-20)"
@@ -873,6 +835,10 @@ onBeforeUnmount(() => controller.abort())
         :videos="videos"
         :video="active"
         :tab="activeTab"
+        :busy="running || pendingProblem != null"
+        :asking="!!asking"
+        :pending-problem="pendingProblem"
+        @problem-select="selectProblem"
         :trace="activeTrace"
         :trace-meta="traceMeta"
         :note="activeNote"
@@ -889,7 +855,6 @@ onBeforeUnmount(() => controller.abort())
         @seek="onSeek"
         @expand="expanded = !expanded"
         @suggest="fill"
-        @switch-revision="onSwitchRevision"
         @open-reference="onOpenReference"
       />
     </div>

@@ -7,8 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from videomind.config import asr_model
-from videomind.video.captions import track_rank
-from videomind.video.media import read_srt
+from videomind.video.media import InvalidMedia, read_srt, track_rank
 from videomind.video.online import OnlineVideo
 from videomind.video.prepare import streams, subtitles
 
@@ -22,7 +21,7 @@ class MediaInfo:
     metadata: dict[str, Any]
 
 
-def sidecar(path: Path):
+def _sidecar_candidates(path: Path):
     """同名 SRT 优先，其余按中英文标签选择，兼容 video/ 与 subtitles/ 分开放置。"""
     folders = [path.parent]
     if path.parent.name.lower() == "video":
@@ -30,7 +29,7 @@ def sidecar(path: Path):
     for folder in folders:
         candidate = folder / path.with_suffix(".srt").name
         if candidate.is_file():
-            return candidate
+            yield candidate
     choices = [
         f
         for d in folders
@@ -43,14 +42,26 @@ def sidecar(path: Path):
         rank = track_rank(item.stem[len(path.stem) + 1 :])
         if rank is not None:
             ranked.append((rank, item.suffix.lower() != ".srt", item))
-    for _, is_text, candidate in sorted(ranked):
-        if is_text:
-            try:
-                read_srt(candidate)
-            except ValueError:
+    for _, _, candidate in sorted(ranked):
+        yield candidate
+
+
+def _read_sidecar(path: Path):
+    for candidate in _sidecar_candidates(path):
+        try:
+            cues = read_srt(candidate)
+        except ValueError:
+            if candidate.suffix.lower() == ".txt":
                 continue
-        return candidate
-    return None
+            raise
+        if cues:
+            return candidate, cues
+    return None, []
+
+
+def sidecar(path: Path) -> Path | None:
+    """任务指纹与实际解析使用同一份非空字幕。"""
+    return _read_sidecar(path)[0]
 
 
 class MediaProcessor:
@@ -95,17 +106,23 @@ class MediaProcessor:
         *,
         explicit: str | Path | None = None,
         model_name: str | None = None,
-        refresh: bool = False,
+        check=None,
     ):
         if isinstance(source, OnlineVideo):
-            return source.subtitles(explicit, "auto", model_name or asr_model(), incremental=True)[0]
+            return source.subtitles(explicit, "auto", model_name or asr_model(), check=check)[0]
         path = Path(source).expanduser().resolve()
         if explicit:
-            return read_srt(Path(explicit).expanduser().resolve())
+            cues = read_srt(Path(explicit).expanduser().resolve())
+            if not cues:
+                raise InvalidMedia(f"字幕为空 {Path(explicit).name}")
+            return cues
         if path.suffix.lower() in self.subtitle_suffixes:
-            return read_srt(path)
-        track = sidecar(path)
-        if track:
-            return read_srt(track)
-        cues, _ = subtitles(path, model_name=model_name, refresh=refresh, incremental=True, allow_silent=True)
+            cues = read_srt(path)
+            if not cues:
+                raise InvalidMedia(f"字幕为空 {path.name}")
+            return cues
+        _, cues = _read_sidecar(path)
+        if cues:
+            return cues
+        cues, _ = subtitles(path, model_name=model_name, allow_silent=True, check=check)
         return cues

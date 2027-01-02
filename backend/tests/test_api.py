@@ -264,7 +264,8 @@ class ApiTests(unittest.TestCase):
 
     def test_shared_media_cleanup_and_last_reference(self):
         from videomind.storage import cache
-        from videomind.storage.repositories import PartRepository, SegmentRepository
+        from videomind.storage.models import SegmentDraft
+        from videomind.storage.repositories import SegmentRepository
 
         root = self.cleanup_paths()
         first, second = self.create(self.a), self.create(self.a)
@@ -278,8 +279,7 @@ class ApiTests(unittest.TestCase):
         cache.summary_draft(vid, "test", "data")
         MemoryStore(UUID(first)).save(vid, "question", "answer", [])
         for task in (t1, t2):
-            part = PartRepository().create(task, vid, 0, 0, 1000, status="READY")
-            sid = SegmentRepository().create(vid, "ASR", 0, 1000, "text", part_id=part)
+            sid = SegmentRepository().write_batch(vid, task, [SegmentDraft("ASR", 0, 1000, "text")])[0]
             with connection() as db:
                 db.execute(
                     """INSERT INTO video_vectors(id,segment_id,model,dimensions,content_hash,embedding)
@@ -673,6 +673,14 @@ class ApiTests(unittest.TestCase):
                 "SELECT source FROM videos WHERE id=%s", (created.json()["video_id"],)
             ).fetchone()[0]
         self.assertEqual(source, "https://www.bilibili.com/video/BV1xG4y1F7nC?p=2")
+        bare = self.client.post(
+            "/api/videos/url", headers=self.a,
+            json={"conversation_id": cid, "url": "bilibili.com/video/BV1qqHKetETN/?spm_id_from=333.337.search-card.all.click"},
+        )
+        self.assertEqual(bare.status_code, 201, bare.text)
+        with connection() as db:
+            url = db.execute("SELECT source FROM videos WHERE id=%s", (bare.json()["video_id"],)).fetchone()[0]
+        self.assertEqual(url, "https://www.bilibili.com/video/BV1qqHKetETN?p=1")
 
     def test_legacy_online_video_is_read_only(self):
         cid = UUID(self.create(self.a))
@@ -828,7 +836,7 @@ class ApiTests(unittest.TestCase):
         (message,) = result.json()
         self.assertEqual(message["task_ids"], [str(task)])
         self.assertEqual(message["status"], "WAITING_FOR_VIDEO")
-        self.assertNotIn("required_coverage", message)
+        self.assertNotIn("request_spec", message)
         self.assertEqual(self.client.get(url, headers=self.b).status_code, 404)
 
     def test_chat_wait_receipt_and_sse_reconnect_cursor(self):
@@ -922,27 +930,27 @@ class ApiTests(unittest.TestCase):
         from unittest.mock import Mock
 
         from langchain_core.messages import AIMessage
-        from videomind.storage.repositories import PartRepository, SegmentRepository
-
-        from backend.services.chat import message_data
+        from videomind.storage.models import SegmentDraft
+        from videomind.storage.repositories import SegmentRepository
 
         key = self.create(self.a)
         cid = UUID(key)
         repo = TaskRepository()
-        vid, task, _ = repo.register(cid, "window.mp4", "LOCAL", "滑动窗口", "fixture")
-        part = PartRepository().create(task, vid, 0, 0, 9000, status="READY")
-        SegmentRepository().create(vid, "SUBTITLE", 0, 9000, "全排列，used 数组，输入 [1,2,3]。", part_id=part)
-        repo.update(task, status="READY", total_parts=1, completed_parts=1)
-        spec = {"kind": "sliding_window", "title": "滑动窗口", "values": [2, 3, 1, 2, 4, 3], "target": 7}
+        vid, task, _ = repo.register(cid, "window.mp4", "LOCAL", "环形链表", "fixture")
+        sample = Path(__file__).resolve().parents[2] / "agent/tests/fixtures/visualization/cycle.json"
+        fixture = json.loads(sample.read_text(encoding="utf8"))
+        quote = fixture["spec"]["input"]["example"]
+        SegmentRepository().write_batch(vid, task, [SegmentDraft("SUBTITLE", 0, 9000, quote)])
+        repo.update(task, status="READY")
+        self.enterContext(patch("videomind.learning.animation.generate_trace", return_value=fixture))
         model = Mock()
         model.bind_tools.return_value.invoke.side_effect = [
             AIMessage(content="", tool_calls=[{"name": "get_video_content", "args": {}, "id": "a"}]),
-            AIMessage(content="", tool_calls=[{"name": "extract_example", "id": "b", "args": {
-                "algorithm":"permutations","variant":"used_array","nums":[1,2,3],"source_ids":["S0001"]}}]),
-            AIMessage(content="", tool_calls=[{"name":"create_visualization","id":"c","args":{"candidate_id":"C1"}}]),
+            AIMessage(content="", tool_calls=[{"name":"create_visualization","id":"c","args":{
+                "title": fixture["algorithm"], "approach": "快慢指针", "origin": "video", "input_quote": quote, "source_ids": ["S0001"]}}]),
             AIMessage(content="全排列动画已生成"),
         ]
-        model.invoke.return_value = AIMessage(content='{"supported":true}')
+        model.invoke.return_value = AIMessage(content='{"mode":"standard","artifacts":["visualization"]}')
         route = f"/api/conversations/{key}/messages"
         with patch.object(ChatService, "_ensure_model", return_value=model):
             response = self.client.post(route, headers={**self.a, "Accept": "text/event-stream"},
@@ -952,13 +960,8 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(events[-1]["learning_artifacts"][0]["type"], "visualization")
         self.assertEqual(events[-1]["evidence"][0]["video_id"], str(vid))
         question, reply = self.client.get(route, headers=self.a).json()
-        self.assertEqual(question["visualizations"], [])
         self.assertEqual(reply["learning_artifacts"], events[-1]["learning_artifacts"])
         self.assertEqual(self.client.get(route, headers=self.b).status_code, 404)
-        event = message_data({**reply, "reply_error": None, "artifacts": [
-            {"visualization": {"kind": "unknown"}}, {"visualization": spec},
-        ]})
-        self.assertEqual(event["visualizations"], [dict(spec, steps=[])])
 
     def test_http_trace_id_and_cors(self):
         identifier = uuid4().hex
@@ -1016,7 +1019,6 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.client.post(route, headers=self.a, json=invalid).status_code, 404)
 
     def test_attached_question_is_queued_once_and_replays_after_resume(self):
-        from videomind.storage.repositories import PartRepository
         from videomind.workflow import resume
 
         cid = UUID(self.create(self.a))
@@ -1034,9 +1036,8 @@ class ApiTests(unittest.TestCase):
             again = self.client.post(route, headers=self.a, json=payload).json()
             self.assertEqual(first["turn_id"], again["turn_id"])
             self.assertEqual(len(self.client.get(route, headers=self.a).json()), 1)
-            PartRepository().create(task, video, 0, 0, 1000, status="READY")
-            repo.update(task, status="READY", completed_parts=1, total_parts=1)
-            resume.scan(lambda req: ("完成总结", [], []))
+            repo.update(task, status="READY")
+            resume.scan(lambda req: ("完成总结", [], [], []))
             replay = self.client.post(route, headers=self.a, json=payload).json()
             self.assertEqual(replay["turn_id"], first["turn_id"])
             self.assertEqual(replay["answer"], "完成总结")
@@ -1115,12 +1116,12 @@ class ApiTests(unittest.TestCase):
         key = self.create(self.a)
         repo = TaskRepository()
         video, task, _ = repo.register(UUID(key), "v-progress", "LOCAL", "缓存", "test")
-        repo.update(task, status="PARTIAL", total_parts=8, completed_parts=3, current_stage="INDEXING")
+        repo.update(task, status="PROCESSING", current_stage="INDEXING")
         route = f"/api/conversations/{key}"
         row = self.client.get(route + "/videos", headers=self.a).json()[0]
         self.assertEqual(row["current_stage"], "INDEXING")
         self.assertEqual(row["task_id"], str(task))
         stream = self.client.get(route + "/events?timeout=1", headers=self.a)
         self.assertIn("event: video.progress", stream.text)
-        self.assertIn('"progress":0.375', stream.text)
+        self.assertIn('"progress":0.0', stream.text)
         self.assertIn(str(video), stream.text)

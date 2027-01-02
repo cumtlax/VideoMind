@@ -2,7 +2,7 @@
 import { PlayCircle } from 'lucide-vue-next'
 
 defineProps<{
-  artifact: { id: string; revision?: number; title?: string | null; source_label?: string | null }
+  artifact: { id: string; title?: string | null; source_label?: string | null }
   active?: boolean
 }>()
 const emit = defineEmits<{ (e: 'open'): void }>()
@@ -14,7 +14,7 @@ const emit = defineEmits<{ (e: 'open'): void }>()
     <div class="text">
       <strong>{{ artifact.title || '动态演示' }}</strong>
       <small>
-        演示<template v-if="artifact.revision"> · 第 {{ artifact.revision }} 版</template>
+        演示
         <template v-if="artifact.source_label"> · {{ artifact.source_label }}</template>
       </small>
     </div>

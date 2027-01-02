@@ -2,7 +2,6 @@
 import re
 
 FILLER = {"a", "an", "and", "are", "as", "at", "be", "by", "do", "does", "for", "from", "how", "i", "in", "is", "it", "of", "on", "or", "that", "the", "this", "to", "was", "what", "when", "where", "which", "why", "with", "you"}
-HESITATION = re.compile(r"(?:uh+|um+|erm+|嗯+|呃+|啊+)[.,，。!?… ]*")
 
 
 def normalize(text):

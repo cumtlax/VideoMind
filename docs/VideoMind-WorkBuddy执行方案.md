@@ -1,5 +1,7 @@
 # VideoMind 算法视频学习工作台 · WorkBuddy 执行方案
 
+> **历史方案（已过时）**：本文描述的旧版工作台方案（`algorithms/` 模板、`revision` 多版本、旧接口与表结构）已被后续实现取代，当前说明见 [架构文档](architecture.md) 与 [项目首页](../README.md)。
+
 工作目录为 D:\lax\agent\VideoMind。本文是开发任务书，未实施。执行端采用用户指定的 DeepSeek V4.1 Flash、高思考强度、1M 上下文。此配置只针对 WorkBuddy，禁止据此修改 VideoMind 的模型、密钥、推理参数或上下文上限。
 
 ## 0. 给 WorkBuddy 的启动指令

@@ -1,5 +1,7 @@
 # Web 并发与恢复验证
 
+> **历史报告（非当前状态）**：本文记录当时版本的实验、压测或审计结果，模型、提示词、限额与模块结构后续均有变动，数字与结论仅作历史基线。
+
 从项目根目录执行 `uv run --locked python -m scripts.benchmark_web`。需要本机 PostgreSQL 的建库权限、pgvector、RabbitMQ、FFprobe 和本地 E5 模型。脚本使用临时数据库、独立队列、临时上传和缓存目录。Uvicorn 在回环地址随机端口运行。
 
 ## 双进程实测

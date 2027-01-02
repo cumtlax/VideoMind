@@ -1,5 +1,6 @@
 """百炼云端检索。模型和维度共同标识向量空间。"""
 from functools import lru_cache
+from hashlib import sha256
 
 import httpx
 import numpy as np
@@ -7,6 +8,7 @@ import numpy as np
 from videomind.config import asr_settings, embedding_model, rerank_model
 from videomind.runtime.resources import slot
 from videomind.runtime.telemetry import measure
+from videomind.storage.repositories import VectorRepository
 
 DIM = 2560
 BATCH = 10
@@ -82,3 +84,33 @@ def rank_documents(query, documents):
         return order
     except (TypeError, KeyError, ValueError):
         raise ValueError("百炼重排返回的序号不完整") from None
+
+
+class IndexService:
+    def __init__(self, vectors=None):
+        self.vectors = vectors or VectorRepository()
+
+    def index(self, segment_ids, texts):
+        items = {
+            sid: (text, sha256(text.encode()).hexdigest())
+            for sid, text in zip(segment_ids, texts, strict=True)
+        }
+        if not items:
+            return 0
+        existing = self.vectors.hashes(list(items), model_id(), DIM)
+        missing = [sid for sid, (_, digest) in items.items() if existing.get(sid) != digest]
+        for start in range(0, len(missing), BATCH):
+            ids = missing[start : start + BATCH]
+            matrix = encode([items[sid][0] for sid in ids])
+            self.vectors.write_batch(
+                model_id(), [(sid, items[sid][1], v) for sid, v in zip(ids, matrix, strict=True)]
+            )
+        return len(missing)
+
+    def backfill(self):
+        after = None
+        count = 0
+        while rows := self.vectors.ready_batch(after):
+            count += self.index(*zip(*rows, strict=True))
+            after = rows[-1][0]
+        return count

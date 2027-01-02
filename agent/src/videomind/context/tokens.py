@@ -4,13 +4,16 @@ import itertools
 import json
 import logging
 import math
+import os
 import re
+from dataclasses import dataclass
 from functools import lru_cache
 
 import tiktoken
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
+from videomind.config import setting
 from videomind.runtime.telemetry import trace_sink
 
 DEFAULT_LIMIT = 128000
@@ -93,7 +96,7 @@ def fit(messages, limit, schema=0):
         total += cost - costs[i]
         rows[i], costs[i] = message, cost
 
-    # 只有 History.build 生成的消息可按历史淘汰，不能误删真实问题、审查材料或概括批次。
+    # 只有 History.build 生成的消息可按历史淘汰，不能误删真实问题、审查材料或摘要原文。
     pairs = {}
     background = []
     for i, msg in enumerate(rows):
@@ -168,3 +171,47 @@ def fit(messages, limit, schema=0):
             "请缩短问题或减小检索范围，或在模型支持范围内调整 .env 中的 VIDEOMIND_CONTEXT_TOKENS。"
         )
     return [m for m in rows if m is not None], initial, total
+
+
+@dataclass(frozen=True)
+class Policy:
+    mode: str
+    threshold: float
+    tokens: int
+    chars: int
+    limit: int
+
+    @classmethod
+    def load(cls):
+        mode = os.getenv("VIDEOMIND_COMPRESSION_MODE", "auto").strip().lower()
+        if mode not in ("auto", "manual", "off"):
+            raise ValueError("VIDEOMIND_COMPRESSION_MODE 仅支持 auto、manual、off")
+        threshold = 0.8
+        if mode == "auto":
+            try:
+                threshold = float(os.getenv("VIDEOMIND_COMPRESSION_THRESHOLD", "0.8"))
+            except ValueError:
+                threshold = 0
+            if not 0 < threshold <= 1:
+                raise ValueError("VIDEOMIND_COMPRESSION_THRESHOLD 需大于 0 且不超过 1")
+        cap = min(1000000, setting("CONTEXT_TOKENS", 1000000, 1024))
+        window = setting("MODEL_CONTEXT_TOKENS", cap, 1024)
+        limit = min(cap, window - setting("MAX_OUTPUT_TOKENS", 8192, 1))
+        if limit < 1024:
+            raise ValueError("模型窗口扣除输出预留后不足 1024 tokens，请检查 .env")
+        return cls(mode, threshold, setting("HISTORY_TOKENS", 32000), setting("HISTORY_CHARS", 30000), limit)
+
+    def budget(self):
+        return ContextBudget(self.limit)
+
+    def enabled(self):
+        return self.tokens > 0 and self.chars > 0
+
+    def triggered(self, messages, base, available):
+        used = sum(message_cost(m) for m in messages)
+        chars = sum(len(m.content) for m in messages)
+        return (
+            self.mode == "auto"
+            and self.enabled()
+            and max(used / self.tokens, chars / self.chars, (used + base) / available) >= self.threshold
+        )

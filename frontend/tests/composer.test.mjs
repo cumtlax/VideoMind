@@ -5,6 +5,18 @@ import { submission } from '../src/composer.ts'
 const link = 'https://www.bilibili.com/video/BV178w1z7EHQ?p=57&from=test'
 const short = 'https://b23.tv/Ab123'
 const file = new File(['test'], 'demo.mp4')
+test('无协议 B 站链接自动补全，保留问题并拒绝误匹配', () => {
+  for (const host of ['bilibili.com', 'www.bilibili.com', 'm.bilibili.com']) {
+    const url = host + '/video/BV1qqHKetETN/?spm_id_from=333.337.search-card.all.click&p=2'
+    assert.deepEqual(submission('分析' + url + '，怎么做？'), {
+      source: 'https://' + url, question: '分析当前视频，怎么做？',
+    })
+  }
+  assert.equal(submission('b23.tv/Ab123').source, short)
+  for (const host of ['evil.bilibili.com', 'a@bilibili.com', 'bilibili.com.invalid']) {
+    assert.equal(submission(host + '/video/BV1qqHKetETN').source, undefined)
+  }
+})
 test('中文问题紧跟链接，保留分集参数', () => {
   assert.deepEqual(submission(link + '，老师用的什么工具？'), {
     source: link,

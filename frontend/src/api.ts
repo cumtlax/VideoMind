@@ -1,10 +1,9 @@
 import { isSchemaV2 } from './visualization/types'
-import type { Visualization } from './visualization'
 import type { LearningArtifact, LearningNote, VisualizationCommand, VisualizationDetail } from './visualization/types'
 
 export type Evidence = { video_id: string; start_ms: number; end_ms: number; type: string }
 export type Tool = { tool: string; action?: string | null }
-export type Step = { item?:number; sampled_ms?:number[]; frames_left?:number; reason?:string; call_id?:string; at_ms?:number; duration_ms?:number; status?:string; count?:number; stage: string; tool?: string; action?: string | null; batch?: number; total?: number }
+export type Step = { sampled_ms?:number[]; frames_left?:number; reason?:string; call_id?:string; at_ms?:number; duration_ms?:number; status?:string; count?:number; stage: string; tool?: string; action?: string | null }
 export type Video = {
   id: string
   task_id: string
@@ -14,8 +13,6 @@ export type Video = {
   current: boolean
   status: string
   duration_ms: number | null
-  completed_parts: number
-  total_parts: number
   parse_ms?: number | null
   bili_page?: number | null
   source?: string | null
@@ -29,7 +26,6 @@ export type StoredMessage = {
   upload?: 'LOCAL' | 'ONLINE' | null
   video_id?: string | null
   upload_status?: string | null
-  visualizations?: Visualization[]
   learning_artifacts?: LearningArtifact[]
   trace_id?: string | null
   usage?: Usage | null
@@ -52,10 +48,13 @@ export type Usage = {
   total_tokens: number
   duration_ms: number
 }
-export type AskTarget = { video_id?: string; submitted_task_id?: string }
-export type AskContext = { visualization_id: string; revision: number; step: number }
+export type AskTarget = {
+  video_id?: string
+  submitted_task_id?: string
+  problem?: { visualization_id: string; index: number; method?: number }
+}
+export type AskContext = { method?: number; visualization_id: string; example?: string; step: number }
 export type AskResponse = {
-  visualizations?: Visualization[]
   learning_artifacts?: LearningArtifact[]
   visualization_command?: VisualizationCommand | null
   turn_id: string
@@ -200,15 +199,13 @@ export const api = {
     if (lastEventId) headers.set('Last-Event-ID', lastEventId)
     return fetch(`${API_BASE}/api/conversations/${conversationId}/events?timeout=120`, { headers, signal })
   },
-  visualization(id: string, revision?: number) {
-    const query = revision ? `?revision=${revision}` : ''
-    return request<VisualizationDetail>('/api/visualizations/' + id + query).then(checkedTrace)
-  },
-  createRevision(id: string, body: { base_revision: number; input: Record<string, unknown>; request_id: string }) {
-    return request<VisualizationDetail>('/api/visualizations/' + id + '/revisions', {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }).then(checkedTrace)
+  visualization(id: string, example?: string | null) {
+    const url = '/api/visualizations/' + id
+    return (example == null
+      ? request<VisualizationDetail>(url)
+      : request<VisualizationDetail>(url + '/run', {
+          method: 'POST', body: JSON.stringify({ example }),
+        })).then(checkedTrace)
   },
   note(id: string) {
     return request<LearningNote>('/api/notes/' + id)

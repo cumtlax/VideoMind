@@ -138,7 +138,6 @@ class MeteredModel:
         self.schema = schema
         self.last_input = ()
         self.fast = False
-        self.reserve = 0
 
     @property
     def model(self):
@@ -152,19 +151,18 @@ class MeteredModel:
             return self
         bound = MeteredModel(self.model.bind_tools(tools), self.usage, self.context, schema_cost(tools))
         bound.fast = self.fast
-        bound.reserve = self.reserve
         return bound
 
     @property
     def remaining(self):
-        return 0 if self.usage.time_left() <= 0 else max(0, self.usage.limit - self.usage.calls - self.reserve)
+        return 0 if self.usage.time_left() <= 0 else max(0, self.usage.limit - self.usage.calls)
 
     def invoke(self, messages, *, stage="agent", response_format=None):
         # 只重试供应商明确拒绝的请求，超时后不盲目重发。每次尝试单独计量。
         try:
             return self._invoke(messages, stage, response_format)
         except APIStatusError as exc:
-            if exc.status_code not in (429, 503) or stage == "query_rewrite" or not self.remaining:
+            if exc.status_code not in (429, 503) or not self.remaining:
                 raise
             delay = exc.response.headers.get("retry-after", "1")
             if not delay.isdecimal() or len(delay)>2 or int(delay)>3:
@@ -182,8 +180,7 @@ class MeteredModel:
         self.last_input = tuple(messages)
         model = self.model
         with u.lock:
-            reserve = self.reserve + (3 if stage == "query_rewrite" else 0)
-            if u.calls >= u.limit - reserve:
+            if u.calls >= u.limit:
                 raise ValueError("达到本次模型请求上限")
             if u.deadline is None:
                 u.deadline = perf_counter() + setting("MODEL_TURN_SECONDS", 120, 1) - u.duration_ms / 1000
@@ -193,9 +190,8 @@ class MeteredModel:
             step = u.calls
         # 仅对已验证的直连服务切换模式，生成和独立核验分别计量。
         fast = (self.fast and self.schema > 0) or (
-            stage in {"plan", "visual_plan", "intent", "conversation", "discuss", "chat_review", "analysis_review",
-                      "summary", "summary_recovery", "summary_rewrite", "summary_review", "consistency", "gaps", "reconcile",
-                      "comparison_extract", "comparison_review", "fact_check", "repair_facts", "query_rewrite", "correct", "repair", "frame_retry"}
+            stage in {"intent", "conversation", "discuss",
+                      "summary", "summary_review", "animation", "animation_input", "animation_review", "correct"}
             and supports_fast(model)
         )
         start = perf_counter()
@@ -212,10 +208,10 @@ class MeteredModel:
             options = {"extra_body": {"enable_thinking": False}} if fast else {}
             if fast and response_format:
                 options["response_format"] = response_format
-            elif fast and stage in {"discuss", "intent"}:
+            elif fast and stage in {"discuss", "intent", "animation", "animation_input", "animation_review"}:
                 options["response_format"] = {"type": "json_object"}
-            if stage == "query_rewrite":
-                options.update(max_tokens=160, timeout=6, temperature=0)
+            if stage in {"animation", "animation_input", "animation_review"}:
+                options.update(temperature=0)
             if stage == "intent":
                 options.update(timeout=15, temperature=0)
             seconds = min(setting("MODEL_CALL_SECONDS", 30, 1), options.get("timeout", float("inf")))

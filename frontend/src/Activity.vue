@@ -33,7 +33,6 @@ const labels: Record<string, string> = {
   partial_verified: '已保留核实通过的部分',
   answer_retry: '正在检查未通过的回答',
   check_reply: '正在检查回答',
-  merge: '正在合并分段摘要',
   summary: '正在概括视频',
   search_video: '正在检索视频资料',
   get_video_content: '正在读取指定片段',
@@ -43,13 +42,12 @@ const labels: Record<string, string> = {
   load_video: '正在查询或切换视频',
   create_output: '正在生成内容',
   create_visualization: '正在生成动态演示',
+  animation_repair: '正在修订演示',
+  animation_fallback: '解法生成情况',
 }
 function label(s: Step) {
   const name = s.action || s.tool || s.stage
-  if (s.stage === 'subtask' && s.item) return '正在处理第 ' + s.item + ' 项'
-  const item = s.item ? '第 ' + s.item + ' 项 · ' : ''
-  const batch = s.total && s.total > 1 ? ' · 第 ' + s.batch + ' / ' + s.total + ' 批' : ''
-  return item + (labels[name] || '正在处理') + batch
+  return labels[name] || '正在处理'
 }
 // 默认展开执行记录；三个面板互斥，点开一个会关闭其它已打开的。
 const open = ref<Panel | null>('steps')

@@ -22,6 +22,9 @@ const props = defineProps<{
   videos: Video[]
   video?: Video
   tab: 'video' | 'demo' | 'note'
+  busy?: boolean
+  pendingProblem?: number
+  asking?: boolean
   trace?: DemoTrace | null
   traceMeta?: LearningArtifact | null
   note?: LearningNote | null
@@ -35,12 +38,12 @@ const emit = defineEmits<{
   (e: 'open-video', video: Video): void
   (e: 'changed'): void
   (e: 'problem', message: string): void
-  (e: 'rerun', input: { nums: number[]; target?: number }): void
-  (e: 'ask-step', payload: { step: number; event: string; description: string; trace: DemoTrace }): void
+  (e: 'problem-select', index: number, method?: number): void
+  (e: 'rerun', example?: string): void
+  (e: 'ask-step', payload: { method: number; step: number; event: string; description: string; trace: DemoTrace }): void
   (e: 'seek', ms?: number): void
   (e: 'expand'): void
   (e: 'suggest', text: string): void
-  (e: 'switch-revision', revision: number): void
   (e: 'open-reference', reference: Record<string, unknown>): void
 }>()
 
@@ -69,11 +72,11 @@ watch(
   },
 )
 watch(
-  () => props.tab,
-  (tab) => {
+  () => [props.tab, props.trace, props.note] as const,
+  ([tab]) => {
     if (tab === 'demo' && props.trace) demoOpen.value = true
     if (tab === 'note' && props.note) noteOpen.value = true
-  },
+  }, { immediate: true },
 )
 watch(
   () => props.expanded,
@@ -139,7 +142,7 @@ function seekOriginal(ms?: number) {
 }
 
 function referenceLabel(reference: Record<string, unknown>) {
-  if (reference.type === 'visualization') return '演示 · 第 ' + Number(reference.revision || 1) + ' 版'
+  if (reference.type === 'visualization') return reference.example ? '演示 · 自定义案例' : '演示 · 原始案例'
   if (reference.type === 'video' && typeof reference.start_ms === 'number') {
     return '原片 ' + clock(reference.start_ms)
   }
@@ -161,12 +164,12 @@ function exportNote() {
 
 defineExpose({
   snapshot() {
-    return playerRef.value?.snapshot?.() ?? { step: 0, playing: true, interactionSeq: 0 }
+    return playerRef.value?.snapshot?.() ?? { method: 0, step: 0, playing: true, interactionSeq: 0 }
   },
-  locate(step: number) {
+  locate(step: number, method = 0) {
     demoOpen.value = true
     emit('update:tab', 'demo')
-    nextTick(() => playerRef.value?.locate(step))
+    nextTick(() => playerRef.value?.locate(step, method))
   },
 })
 </script>
@@ -211,7 +214,9 @@ defineExpose({
             </button>
           </div>
           <VideoProgress :video="v" @changed="emit('changed')" />
-          <div v-if="v.id === video?.id" class="video-folds">
+        </li>
+      </ul>
+      <div v-if="video || trace || note" class="video-folds">
         <section class="side-fold" :class="{ open: demoOpen }">
           <button
             type="button"
@@ -222,27 +227,41 @@ defineExpose({
           >
             <Sparkles aria-hidden="true" />
             <strong>动态演示</strong>
-            <small v-if="traceMeta" class="fold-meta">
-              · {{ traceMeta.title || '第 ' + (traceMeta.revision || 1) + ' 版' }}
+            <small v-if="!demoOpen && traceMeta" class="fold-meta">
+              · {{ traceMeta.title || trace?.algorithm }}
             </small>
-            <span v-else-if="hasTrace" class="fold-meta">· 已有</span>
+            <span v-else-if="!demoOpen && hasTrace" class="fold-meta">· 已有</span>
             <ChevronUp v-if="demoOpen" class="caret" aria-hidden="true" />
             <ChevronDown v-else class="caret" aria-hidden="true" />
           </button>
           <div v-show="demoOpen" id="side-demo-body" class="fold-body">
+            <div v-if="trace?.spec.problems && trace.spec.problems.items.length > 1" role="group" class="topics" aria-label="选择题目">
+              <button v-for="(item, i) in trace.spec.problems.items" :key="i" type="button"
+                :aria-pressed="i === trace.spec.problems.index" :disabled="busy || asking"
+                :title="item.methods.join(' · ')" @click="emit('problem-select', i)">
+                <strong>{{ item.title }}</strong>
+                <small v-if="pendingProblem === i" role="status">加载中…</small>
+                <small v-else-if="!trace.spec.problems.ids[i]">点击生成</small>
+              </button>
+            </div>
+            <div v-if="trace?.spec.pending_methods?.length" class="topics pending" role="group" aria-label="待生成解法">
+              <button v-for="(name, i) in trace.spec.pending_methods" :key="i" type="button"
+                :disabled="busy || asking" @click="emit('problem-select', trace.spec.problems?.index ?? 0, i)">
+                {{ pendingProblem === -i - 1 ? '正在补生成…' : '补生成 · ' + name }}
+              </button>
+            </div>
             <VisualizationPlayerV2
               v-if="trace"
               ref="playerRef"
               :trace="trace"
               :title="traceMeta?.title || undefined"
-              :source-label="traceMeta?.source_label"
+              :busy="busy"
               :can-seek="!!video"
               :expanded="expanded"
               @rerun="emit('rerun', $event)"
               @ask-step="emit('ask-step', $event)"
-              @seek="seekOriginal()"
+              @seek="seekOriginal"
               @expand="emit('expand')"
-              @switch-revision="emit('switch-revision', $event)"
             />
             <div v-else class="placeholder">
               <Lightbulb aria-hidden="true" />
@@ -320,15 +339,19 @@ defineExpose({
             </div>
           </div>
         </section>
-          </div>
-        </li>
-      </ul>
+      </div>
     </section>
 
   </section>
 </template>
 
 <style scoped>
+.topics { display:flex; flex-wrap:wrap; gap:8px; margin:12px 14px 0; padding-bottom:10px; border-bottom:1px solid #e3ebf4 }
+.topics button { flex:1 1 130px; min-width:0; max-width:100%; padding:8px 12px; border-radius:10px; color:#435c77; background:#f3f6fa; font-size:14px; flex-wrap:wrap; overflow-wrap:anywhere }
+.pending button { flex:0 1 auto; background:white; color:#075ab4; border:1px dashed #8ab7e8 }
+.topics button[aria-pressed=true] { background:#0b68ca; color:white }
+.topics small { color:#536987; font-size:12px }
+.topics button[aria-pressed=true] small { color:inherit }
 .learning-pane {
   width: 100%;
   height: 100%;

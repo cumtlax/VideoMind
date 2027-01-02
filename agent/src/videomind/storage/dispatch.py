@@ -11,10 +11,10 @@ def eligible(db, limit, owner=None):
         f"""
         WITH active AS (
           SELECT t.id,t.generation,t.created_at,coalesce(v.owner_id,t.id) owner,
-            (t.status IN ('PROCESSING','PARTIAL') OR t.delivery_state='CONFIRMED'
+            (t.status='PROCESSING' OR t.delivery_state='CONFIRMED'
              OR (t.delivery_state='SENDING' AND t.updated_at > now()-interval '60 seconds')) AS busy
           FROM video_tasks t JOIN videos v ON t.video_id=v.id
-          WHERE t.status IN ('PENDING','RETRYING','PROCESSING','PARTIAL')
+          WHERE t.status IN ('PENDING','RETRYING','PROCESSING')
             AND (t.next_retry_at IS NULL OR t.next_retry_at<=now()) {scope}
         ), ranked AS (
           SELECT *,count(*) FILTER (WHERE busy) OVER (PARTITION BY owner) AS used,

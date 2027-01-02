@@ -23,6 +23,23 @@ def seconds(value):
     return int(h)*3600 + int(m)*60 + float(s)
 
 
+def duration_of(value):
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return round(seconds, 3) if 0.001 <= seconds < 360000 else None
+
+
+class Cues(list):
+    """字幕或转写结果。asr 标记这批内容是否来自语音转写。"""
+
+    def __init__(self, items=(), *, asr=False, gaps=()):
+        super().__init__(items)
+        self.asr = asr
+        self.gaps = gaps
+
+
 @dataclass(frozen=True)
 class Cue:
     id: str
@@ -39,9 +56,12 @@ class InvalidMedia(ValueError):
 
 
 def read_srt(path):
+    content = Path(path).read_text(encoding="utf-8-sig").strip()
+    if not content:
+        return []
     cues = []
     time = r"(\d{2,}:[0-5]\d:[0-5]\d[,.]\d{3})"
-    for block in re.split(r"\n[ \t]*\n+", Path(path).read_text(encoding="utf-8-sig").strip()):
+    for block in re.split(r"\n[ \t]*\n+", content):
         lines = block.strip().splitlines()
         if lines and lines[0].isdigit():
             lines.pop(0)
@@ -66,3 +86,65 @@ def extract(video, t):
     if result.returncode or not result.stdout:
         raise ValueError(f"{stamp(t)} 抽帧失败，请检查视频时长和格式")
     return result.stdout
+
+
+def language_tag(label):
+    """统一平台、字幕文件名及 FFmpeg 的中英文标签。空值为未标注。"""
+    code = (label or "").strip().lower().replace("_", "-").removeprefix("ai-").removesuffix("-orig")
+    if code in ("", "und", "unknown"):
+        return ""
+    if code in ("简体", "简体中文", "中文", "chs", "sc", "chinese"):
+        return "zh-hans"
+    if code in ("英文", "英语", "english"):
+        return "en"
+    base, *tags = code.split("-")
+    if base in ("en", "eng"):
+        return "en"
+    if base in ("zh", "zho", "chi", "cmn"):
+        if not tags:
+            return "zh"
+        if "hans" in tags or set(tags) <= {"cn", "sg", "chs", "sc"}:
+            return "zh-hans"
+    return None
+
+
+def track_rank(label, original=""):
+    tag = language_tag(label)
+    if tag is None:
+        return None
+    preferred = language_tag(original)
+    match = bool(tag and preferred and tag.split("-")[0] == preferred.split("-")[0])
+    return (not match, ("zh-hans", "zh", "en", "").index(tag))
+
+
+def caption_tracks(info, language):
+    manual = info.get("subtitles") or {}
+    auto = info.get("automatic_captions") or {}
+    original = next((k for k in auto if k.endswith("-orig") and language_tag(k)), info.get("language"))
+    target = original if language == "auto" else language
+    choices = []
+    for automatic, tracks in ((False, manual), (True, auto)):
+        for key, formats in tracks.items():
+            if not formats or not re.fullmatch(r"[\w.-]+", key):
+                continue
+            rank = track_rank(key, target)
+            if rank is None or not language_tag(key):
+                continue
+            if language != "auto" and (
+                rank[0] or ("-" in language and language_tag(key) != language_tag(language))
+            ):
+                continue
+            choices.append((rank, automatic, not key.endswith("-orig"), key))
+    # 每个启用的语言仅保留一条人工轨和一条自动轨，避免大量翻译轨重试。
+    result = []
+    tried = set()
+    for _, automatic, _, key in sorted(choices):
+        group = (language_tag(key).split("-")[0], automatic)
+        if group not in tried:
+            result.append((key, automatic))
+            tried.add(group)
+    return result
+
+
+def choose_track(info, language):
+    return next(iter(caption_tracks(info, language)), None)

@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from videomind.runtime.observability import JsonLog, span, span_id, trace, trace_id
 from videomind.runtime.telemetry import measure
-from videomind.workflow.coverage import AwaitVideo
+from videomind.workflow.readiness import AwaitVideo
 
 
 class ObservationTests(unittest.TestCase):
@@ -78,7 +78,7 @@ class ObservationTests(unittest.TestCase):
             self.assertRaises(AwaitVideo),
             measure("tool", name="get_video_content"),
         ):
-            raise AwaitVideo(SimpleNamespace(task_id=uuid4()), "full")
+            raise AwaitVideo(SimpleNamespace(task_id=uuid4()))
         self.assertEqual(self.records()[0]["status"], "waiting")
 
     def test_non_success_asr_status(self):

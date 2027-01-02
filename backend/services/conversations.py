@@ -6,7 +6,7 @@ from videomind.video.online import display_source
 
 from ..core.exceptions import ServiceError
 from ..schemas.conversations import Title
-from .chat import learning_artifacts, stored_usage, visualizations
+from .chat import learning_artifacts, stored_usage
 
 
 def require_owned(result):
@@ -56,7 +56,6 @@ def messages(space: Workspace, conversation_id: UUID, limit: int, offset: int):
         else:
             row.pop("upload_status", None)
         row["usage"] = stored_usage(artifacts)
-        row["visualizations"] = visualizations(artifacts)
         row["learning_artifacts"] = learning_artifacts(artifacts)
         execution = next((item for item in artifacts if "steps" in item), {})
         row["steps"] = execution.get("steps", [])

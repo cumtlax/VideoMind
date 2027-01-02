@@ -1,10 +1,15 @@
 from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, StringConstraints
-from videomind.generation.visualization import Visualization
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from .learning import AskVisualizationContext, LearningArtifactRef
+
+
+class ProblemChoice(BaseModel):
+    visualization_id: UUID
+    index: int = Field(ge=0)
+    method: int | None = Field(default=None, ge=0)
 
 
 class AskRequest(BaseModel):
@@ -15,6 +20,7 @@ class AskRequest(BaseModel):
     video_id: UUID | None = None
     submitted_task_id: UUID | None = None
     visualization_context: AskVisualizationContext | None = None
+    problem: ProblemChoice | None = None
 
 
 class UsageResponse(BaseModel):
@@ -32,7 +38,6 @@ class AskResponse(BaseModel):
     status: str
     wait_status: str | None = None
     evidence: list
-    visualizations: list[Visualization]
     learning_artifacts: list[LearningArtifactRef] = []
     visualization_command: dict | None = None
     usage: UsageResponse

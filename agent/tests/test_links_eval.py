@@ -13,6 +13,8 @@ class LinkTests(unittest.TestCase):
         url = "https://www.bilibili.com/video/BV1xG4y1F7nC"
         self.assertEqual(canonical_url(url + "/?spm=foo&p=02"), url + "?p=2")
         self.assertEqual(canonical_url(url), url + "?p=1")
+        for host in ("www.bilibili.com", "bilibili.com", "m.bilibili.com"):
+            self.assertEqual(canonical_url(host + "/video/BV1xG4y1F7nC/?p=2&vd_source=x"), url + "?p=2")
         self.assertEqual(canonical_url(url.replace("www.", "m.")), url + "?p=1")
         self.assertEqual(canonical_url(url.replace("https://www.", "http://")), url + "?p=1")
         self.assertEqual(

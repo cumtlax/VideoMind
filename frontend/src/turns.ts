@@ -19,10 +19,7 @@ export function progressText(video: Video) {
   if (video.status === 'RETRYING') return '解析暂时中断，正在等待重试。' + (video.error_message || '')
   if (video.status === 'PAUSED') return '视频解析已暂停。'
   const stage = stages[video.current_stage || ''] || '正在解析视频'
-  return (
-    stage +
-    (video.total_parts ? '，已完成 ' + video.completed_parts + ' / ' + video.total_parts + ' 段。' : '。')
-  )
+  return stage + '。'
 }
 
 function pendingText(m: StoredMessage, videos: Video[]) {
@@ -70,7 +67,6 @@ export type ReplyEvent = {
   answer: string | null
   steps: Step[]
   evidence: Evidence[]
-  visualizations: StoredMessage['visualizations']
   learning_artifacts?: StoredMessage['learning_artifacts']
   usage: StoredMessage['usage']
 }
@@ -85,7 +81,7 @@ export function updatePending(messages: StoredMessage[], event: ReplyEvent): boo
   q.steps = event.steps
   if (event.answer !== null && event.status === 'COMPLETED') {
     messages.push({ ...q, id: event.message_id, role: 'ASSISTANT', content: event.answer,
-      evidence: event.evidence, visualizations: event.visualizations,
+      evidence: event.evidence,
       learning_artifacts: event.learning_artifacts, usage: event.usage,
       created_at: new Date().toISOString() })
   }
@@ -96,17 +92,18 @@ export function updatePending(messages: StoredMessage[], event: ReplyEvent): boo
 export function applyReply(
   messages: StoredMessage[], reply: AskResponse, question: string, trace: string,
   steps: Step[], taskId?: string, upload?: { kind: 'LOCAL' | 'ONLINE'; name: string },
+  askedAt = new Date().toISOString(),
 ): StoredMessage[] {
   const id = reply.turn_id
   const list = messages.filter(m => m.turn_id !== id)
-  const base = { turn_id: id, created_at: new Date().toISOString(), trace_id: trace,
+  const base = { turn_id: id, created_at: askedAt, trace_id: trace,
     status: reply.status, tools: [], steps, evidence: [], task_ids: taskId ? [taskId] : [] }
   if (upload && !list.some(m => m.upload && m.trace_id === trace))
     list.push({ ...base, id: 'upload-' + id, turn_id: null, role: 'USER', content: upload.name, upload: upload.kind })
   list.push({ ...base, id: 'q-' + id, role: 'USER', content: question })
   if (reply.status === 'COMPLETED')
-    list.push({ ...base, id: 'a-' + id, role: 'ASSISTANT', content: reply.answer,
-      usage: reply.usage, evidence: reply.evidence, visualizations: reply.visualizations,
+    list.push({ ...base, created_at: new Date().toISOString(), id: 'a-' + id, role: 'ASSISTANT', content: reply.answer,
+      usage: reply.usage, evidence: reply.evidence,
       learning_artifacts: reply.learning_artifacts })
   return list
 }

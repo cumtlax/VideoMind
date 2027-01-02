@@ -71,7 +71,7 @@ def prepare(videos):
             if row.status != "READY" or row.id != chat.current_video_id:
                 raise RuntimeError(f"{key} 任务未就绪")
             ready[key] = row
-            print(f"{key} 已就绪，{row.completed_parts} 段", flush=True)
+            print(f"{key} 已就绪", flush=True)
     return ready
 
 
@@ -85,23 +85,13 @@ def attach(chat, video, row):
     with connection() as db, db.transaction():
         db.execute(
             """
-            INSERT INTO video_parts(id,task_id,video_id,part_number,start_ms,end_ms,status,metadata)
-            SELECT gen_random_uuid(),%s,video_id,part_number,start_ms,end_ms,status,metadata
-            FROM video_parts WHERE task_id=%s AND status='READY'
-        """,
-            (task, row.task_id),
-        )
-        db.execute(
-            """
             WITH mapping AS MATERIALIZED (
-                SELECT s.id AS old_id,gen_random_uuid() AS new_id,p2.id AS new_part
-                FROM video_segments s JOIN video_parts p ON p.id=s.part_id
-                JOIN video_parts p2 ON p2.task_id=%s AND p2.part_number=p.part_number
-                WHERE p.task_id=%s
+                SELECT s.id AS old_id, gen_random_uuid() AS new_id
+                FROM video_segments s WHERE s.task_id=%s
             ), inserted AS (
-                INSERT INTO video_segments(id,video_id,part_id,segment_type,source_start_ms,source_end_ms,
+                INSERT INTO video_segments(id,video_id,task_id,segment_type,source_start_ms,source_end_ms,
                     content,frame_path,confidence,is_generated,metadata)
-                SELECT m.new_id,s.video_id,m.new_part,s.segment_type,s.source_start_ms,s.source_end_ms,
+                SELECT m.new_id,s.video_id,%s,s.segment_type,s.source_start_ms,s.source_end_ms,
                     s.content,s.frame_path,s.confidence,s.is_generated,s.metadata
                 FROM mapping m JOIN video_segments s ON s.id=m.old_id RETURNING id
             )
@@ -109,11 +99,11 @@ def attach(chat, video, row):
             SELECT gen_random_uuid(),i.id,v.model,v.dimensions,v.content_hash,v.embedding
             FROM inserted i JOIN mapping m ON m.new_id=i.id JOIN video_vectors v ON v.segment_id=m.old_id
         """,
-            (task, row.task_id),
+            (row.task_id, task),
         )
         db.execute(
             """UPDATE video_tasks SET status='READY',current_stage='READY',delivery_state='CONFIRMED',
-                   completed_parts=%s,total_parts=%s,finished_at=now() WHERE id=%s""",
-            (row.completed_parts, row.total_parts, task),
+                   finished_at=now() WHERE id=%s""",
+            (task,),
         )
     chat.current_video_id = vid

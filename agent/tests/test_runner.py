@@ -115,17 +115,17 @@ class RunnerTests(unittest.TestCase):
         model = MeteredModel(client, Usage())
         model.context.trace = lambda *args: traced.append(str(args))
         with capture() as events:
-            for key in ("plan", "evidence_review", "synthesis"):
+            for key in ("intent", "evidence_review", "respond"):
                 invoke_at(model, key, [HumanMessage(content="private request")])
             client.openai_api_base = "https://dashscope.aliyuncs.com.example.invalid"
-            invoke_at(model, "plan", [])
+            invoke_at(model, "intent", [])
         self.assertEqual([e["fast"] for e in events], [True, False, False, False])
-        self.assertEqual([e["stage"] for e in events], ["plan", "evidence_review", "synthesis", "plan"])
+        self.assertEqual([e["stage"] for e in events], ["intent", "evidence_review", "respond", "intent"])
         self.assertNotIn("private", str(events) + str(traced))
         self.assertEqual(
             client.invoke.call_args_list[0].kwargs["extra_body"]["enable_thinking"], False
         )
-        self.assertEqual(client.invoke.call_args_list[-1].kwargs, {})
+        self.assertEqual(client.invoke.call_args_list[-1].kwargs, {"timeout": 15, "temperature": 0})
 
     def test_concurrent_trace_isolation(self):
         def call(q):
@@ -142,7 +142,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_real_tool_call_and_rank_windows(self):
         row = SessionVideo(
-            uuid4(), "fixture", 20000, uuid4(), "READY", "READY", 1, 1, None, [[0, 20000]], "LOCAL", True
+            uuid4(), "fixture", 20000, uuid4(), "READY", "READY", None, "LOCAL", True
         )
         ctx = ToolContext(uuid4(), row.id)
         ctx.videos = lambda: [row]
@@ -173,7 +173,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result["candidate_windows"][str(sid)], [3000, 7000])
         self.assertEqual(result["hits"][0]["text"], "缓存60秒。")
         self.assertEqual(tool["refs"]["S0001"]["segment_id"], str(sid))
-        self.assertEqual(usage(events)["total_tokens"], 20)
+        self.assertEqual(usage(events)["total_tokens"], 10)
+        fake.invoke.assert_not_called()
 
     def test_multiturn_report_and_refusal(self):
         chat = Mock()

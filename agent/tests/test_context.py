@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage
-from videomind.context.budget import Policy
+from videomind.context.tokens import Policy
 from videomind.context.builder import History
 from videomind.context.tokens import message_cost
 from videomind.service import ChatService
@@ -68,63 +68,28 @@ class ContextTests(unittest.TestCase):
         self.db.save(self.b,"分析第三个","回答",[],scope=[third],follow_video=third)
         self.assertEqual(ChatService(self.chat.conversation_id).current_video_id,self.a)
 
-    def test_verified_correction_exits_recall_but_remains_in_history(self):
-        from videomind.storage.repositories import PartRepository, SegmentRepository
+    def test_recheck_preserves_prior_turn_without_automatic_invalidation(self):
+        from videomind.storage.models import SegmentDraft
+        from videomind.storage.repositories import SegmentRepository
 
         video = next(r for r in self.chat.videos() if r.id == self.a)
-        part = PartRepository().create(video.task_id,self.a,0,0,10000,status="READY")
-        sid = SegmentRepository().create(self.a,"ASR",0,1000,"实际测得耗时60秒。",part_id=part)
-        TaskRepository().update(video.task_id,status="READY",total_parts=1,completed_parts=1)
+        sid = SegmentRepository().write_batch(self.a, video.task_id, [SegmentDraft("ASR", 0, 1000, "实际测得耗时60秒。")])[0]
+        TaskRepository().update(video.task_id, status="READY")
         old = self.db.save(self.a, "耗时多少？","耗时30秒", [
             {"video_id":str(self.a),"task_id":str(video.task_id),"segment_id":str(sid),"type":"ASR"}
         ])
         self.chat.model.invoke.side_effect = [
             AIMessage(content='{"mode":"feedback","basis":"video","recheck":true,"query":"耗时"}'),
-            AIMessage(content='{"verdict":"supported"}'),
-            AIMessage(content='{"relation":"conflict","index":1,"old":"耗时30秒","new":"耗时60秒","replace":true}'),
         ]
         self.chat.model.bind_tools.return_value.invoke.return_value = AIMessage(
             content='{"answer":"耗时60秒","sources":[{"id":"S0001"}]}')
         with patch("videomind.rag.hybrid._semantic", return_value=[]):
             result = self.chat.ask("前后矛盾，请重新核对耗时。")
-        self.assertIn("更正",result.text)
+        self.chat.model.invoke.assert_called_once()
         self.assertIn("60秒",result.text)
-        self.assertNotIn(old, [t.id for t in self.db.turns([self.a])])
-        self.assertTrue(next(t for t in self.db.turns() if t.id==old).invalidated)
+        self.assertIn(old, [t.id for t in self.db.turns([self.a])])
+        self.assertFalse(next(t for t in self.db.turns() if t.id==old).invalidated)
         self.assertEqual(self.db.turns([self.b])[-1].answer,"隔离结论")
-
-    def test_comparison_history_only_inherits_current_tasks_before_cutoff(self):
-        from dataclasses import replace
-
-        videos = self.chat.videos()
-        refs = [{"video_id":str(v.id), "task_id":str(v.task_id), "item":i}
-                for i, v in enumerate(videos,1)]
-        notes = {str(v.id):{"task":str(v.task_id),"answer":"原结论"+v.title} for v in videos}
-        previous = self.db.turns()[-1].time
-        self.db.save(None, "比较耗电", "两片结果", refs, scope=[self.a,self.b],
-                     artifacts=[{"comparison":notes}])
-        h = History(self.db, self.chat.policy, self.chat.metered())
-        hint = h.comparison_hint(self.b, videos)
-        self.assertEqual(hint, {"targets":[1,2],"question":"比较耗电"})
-        self.assertNotIn("原结论", str(hint))
-        self.assertNotIn("两片结果", str(h.build([self.b], "耗电", 0)[0]))
-        self.assertEqual(h.last_comparison[1], notes)
-        self.assertEqual(h.comparison_section(videos[0]), "原结论"+videos[0].title)
-        self.assertEqual(h.comparison_section(replace(videos[0],task_id=uuid4())), "")
-        changed = [replace(videos[0],task_id=uuid4()),videos[1]]
-        self.assertIsNone(h.comparison_hint(self.b, changed))
-        self.assertIsNone(h.last_comparison)
-        h.before = previous
-        self.assertIsNone(h.comparison_hint(self.a, videos))
-
-    def test_intervening_single_turn_stops_implicit_comparison(self):
-        videos = self.chat.videos()
-        refs = [{"video_id":str(v.id), "task_id":str(v.task_id), "item":i}
-                for i, v in enumerate(videos,1)]
-        self.db.save(None, "比较", "逐片内容", refs, scope=[self.a,self.b])
-        self.assertTrue(self.db.recent_comparison(self.a))
-        self.db.save(self.a, "当前视频", "单片内容", refs[:1], scope=[self.a])
-        self.assertIsNone(self.db.recent_comparison(self.a))
 
     def test_recall_restart_and_scope(self):
         self.assertEqual(ChatService(self.chat.conversation_id).current_video_id, self.b)
@@ -155,7 +120,7 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(log.getvalue().count("合计 411 tokens"), 1)
         self.assertIn("未调用主模型", log.getvalue())
 
-    def test_manual_off_and_correction(self):
+    def test_manual_off_preserves_summary(self):
         self.assertIn("tokens", str(self.chat.compact()))
         self.assertIn("没有新的", str(self.chat.compact()))
         self.chat.model.invoke.assert_called_once()
@@ -164,10 +129,9 @@ class ContextTests(unittest.TestCase):
         self.chat.policy = Policy("off", 0.8, 32000, 30000, 990000)
         self.assertNotIn("历史摘要", str(self.history()))
         self.assertIsNone(self.chat.compact())
-        self.db.save(self.a, "更正", "已更正", [], correction=self.first)
-        self.assertIsNone(self.db.summary([self.a]))
-        self.assertNotIn("卡布奇诺", str(self.history()))
-        self.assertIn("已更正", str(self.chat.history()))
+        self.db.save(self.a, "追问", "新回答", [])
+        self.assertTrue(self.db.summary([self.a]))
+        self.assertIn("卡布奇诺", str(self.chat.history()))
 
     def test_auto_and_limits(self):
         self.chat.policy = Policy("auto", 0.5, 400, 500, 991808)
@@ -243,7 +207,7 @@ class ContextTests(unittest.TestCase):
         self.assertNotIn("卡布奇诺", str(self.chat.history()))
         self.assertIn("卡布奇诺", str(self.chat.history(offset=10)))
         self.assertEqual(len(self.db.turns()), 12)
-        self.chat.clear(self.chat.clear_snapshot())
+        self.chat.store.clear(*self.chat.store.clear_snapshot())
         self.assertFalse(self.db.turns())
 
     def test_summary_failure_keeps_raw(self):

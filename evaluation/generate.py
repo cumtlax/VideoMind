@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from videomind.config import load_environment, vlm_model
 from videomind.storage import cache
 from videomind.video.media import extract
-from videomind.video.segments import atomic_write
+from videomind.utils import atomic_write
 from videomind.video.vision import AliyunVisionClient
 
 from .export import export

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "videomind-agent"
-version = "2.1.1"
-description = "VideoMind long-video analysis agent"
+version = "2.1.2"
+description = "VideoMind algorithm video learning and interactive visualization agent"
 requires-python = ">=3.12"
 dependencies = [
     "pydantic>=2,<3",
@@ -39,6 +39,7 @@ include = ["videomind*"]
 
 [tool.setuptools.data-files]
 "share/videomind/database" = ["database/init.sql"]
+"share/videomind/database/migrations" = ["database/migrations/*.sql"]
 
 [tool.uv]
 python-preference = "only-managed"

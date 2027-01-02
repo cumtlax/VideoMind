@@ -12,12 +12,17 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 
 from videomind.storage import cache
-from videomind.video.captions import caption_tracks, choose_track, page_caption
-from videomind.video.media import extract, read_srt
+from videomind.video.media import (
+    Cues,
+    InvalidMedia,
+    caption_tracks,
+    choose_track,
+    duration_of,
+    extract,
+    read_srt,
+)
 from videomind.video.prepare import subtitles
-from videomind.video.segments import Segments, duration_of
 from videomind.video.transcription import ASR_VERSION
-
 
 ONLY_BILIBILI = "仅支持 B 站单视频链接或本地视频上传"
 BILIBILI_HOSTS = frozenset({"bilibili.com", "www.bilibili.com", "m.bilibili.com"})
@@ -72,11 +77,16 @@ def _short_target(token):
     return _bilibili_page(target)
 
 
+def complete_url(url):
+    host = url.strip().partition("/")[0].lower()
+    return "https://" + url.strip() if host in BILIBILI_HOSTS or host == SHORT_HOST else url
+
+
 def canonical_url(url):
     """B 站单视频与 b23.tv 短链唯一入口。其他站点、媒体直链一律拒绝。"""
     if not isinstance(url, str) or not url.strip():
         raise ValueError(ONLY_BILIBILI)
-    parts = urlsplit(url.strip())
+    parts = urlsplit(complete_url(url.strip()))
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ValueError(ONLY_BILIBILI)
     if parts.username is not None or parts.password is not None:
@@ -134,12 +144,10 @@ def download_error(detail):
 
 
 class OnlineVideo:
-    def __init__(self, url, cookies=None, refresh=False):
+    def __init__(self, url):
         self.url = canonical_url(url)
         self.stem = sha256(self.url.encode()).hexdigest()[:24]
         self.folder = cache.folder("sources",self.stem)
-        self.cookies = cookies
-        self.refresh = refresh
         self.info = None
 
     def run(self, work, *args, timeout=90):
@@ -148,9 +156,6 @@ class OnlineVideo:
                    "--retries", "1", "--extractor-retries", "1", "--encoding", "utf-8"]
         if shutil.which("node"):
             command.extend(["--js-runtimes", "node"])
-        if self.cookies:
-            shutil.copyfile(self.cookies, work / "auth.txt")
-            command.extend(["--cookies", "auth.txt"])
         try:
             result = subprocess.run([*command, *args], cwd=work, capture_output=True, check=False,
                                     timeout=timeout, encoding="utf-8", errors="replace")
@@ -195,22 +200,27 @@ class OnlineVideo:
             raise ValueError("平台字幕无法转换为 SRT")
         return path
 
-    def subtitles(self, explicit, language, model, *, incremental=False):
+    def subtitles(self, explicit, language, model, *, check=None):
         if explicit:
-            return read_srt(explicit), explicit
+            cues = read_srt(explicit)
+            if not cues:
+                raise InvalidMedia(f"字幕为空 {Path(explicit).name}")
+            return Cues(cues, asr=False), explicit
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", language):
             raise ValueError("字幕语言需要语言代码，如 zh、en 或 auto")
         caption = self.folder / f"captions-{language}.srt"
         speech = self.folder / f"cloud-{ASR_VERSION}-{language}-{model}.srt"
-        if not self.refresh:
-            cached = [p for p in (caption, speech) if p.is_file()]
-            for path in sorted(cached, key=lambda p: p.stat().st_mtime_ns, reverse=True):
-                try:
-                    cues=read_srt(path)
-                    cache.record(self.stem,"字幕",True)
-                    return cues,path
-                except ValueError:
-                    pass
+        cached = [p for p in (caption, speech) if p.is_file()]
+        for path in sorted(cached, key=lambda p: p.stat().st_mtime_ns, reverse=True):
+            try:
+                cues=read_srt(path)
+            except ValueError:
+                continue
+            # 空的平台字幕不阻断转写；空的转写结果是有效的静音缓存。
+            if not cues and path != speech:
+                continue
+            cache.record(self.stem,"字幕",True)
+            return Cues(cues, asr=path == speech),path
         cache.record(self.stem,"字幕")
         info = self.metadata()
         for key, automatic in caption_tracks(info, language):
@@ -220,67 +230,30 @@ class OnlineVideo:
                 try:
                     path = self.captions(Path(tmp), key, automatic)
                     cues = read_srt(path)
+                    if not cues:
+                        print(f"平台字幕 {key} 为空，尝试其他字幕或转写。", file=sys.stderr)
+                        continue
                 except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
                     print(f"字幕不可用。{exc}", file=sys.stderr)
                     continue
                 path.replace(caption)
-                return cues, caption
+                return Cues(cues, asr=False), caption
         with cache.temporary() as tmp:
             work = Path(tmp)
-            if info.get("extractor", "").lower() in ("generic", "html5") and not info.get("direct"):
-                try:
-                    path = page_caption(self.url, language, work)
-                    if path:
-                        cues = read_srt(path)
-                        path.replace(caption)
-                        print("已获取网页独立字幕，跳过音视频下载", file=sys.stderr)
-                        return cues, caption
-                except (OSError, ValueError, subprocess.TimeoutExpired):
-                    print("网页独立字幕不可用，继续检查音轨", file=sys.stderr)
             if not info.get("formats"):
                 raise ValueError("没有可用音轨或可读取的字幕，请检查该视频的访问权限")
-            if incremental:
-                duration = duration_of(info.get("duration"))
-                if not duration and info.get("direct") and not self.cookies:
-                    # 通用直链常没有 duration。仅探测原始 HTTP(S) 媒体，禁止打开本地文件。
-                    try:
-                        probe = subprocess.run([
-                            "ffprobe", "-v", "error", "-protocol_whitelist", "http,https,tcp,tls",
-                            "-show_entries", "format=duration", "-of", "csv=p=0", self.url
-                        ], capture_output=True, check=False, timeout=15)
-                        if not probe.returncode:
-                            duration = duration_of(probe.stdout)
-                    except (OSError, subprocess.TimeoutExpired):
-                        pass
-                if duration:
-                    parts = Segments(self, self.folder, duration, model,
-                                     self.refresh, track=language)
-                    return parts, parts.folder
             print("未取得可用字幕，获取音轨并调用百炼转写。无独立音轨时可能下载完整媒体。", file=sys.stderr)
             self.run(work, "-f", "bestaudio/best", "-o", "audio.%(ext)s",
                      "--", self.url, timeout=1800)
             audio = next((p for p in work.glob("audio.*") if p.suffix != ".part"), None)
             if not audio:
                 raise ValueError("未获取到音频")
-            cues, path = subtitles(audio, model_name=model, refresh=True, workspace=work, asr_folder=self.folder)
+            cues, path = subtitles(audio, model_name=model, refresh=True, workspace=work,
+                                   asr_folder=self.folder, check=check)
+            if path is None:
+                return cues, None
             path.replace(speech)
-            return cues, speech
-
-    def audio_section(self, work, start, end):
-        """按原片绝对时间请求音频，不在失败时悄悄改为下载整片。"""
-        self.run(work, "-f", "bestaudio/best", "--download-sections",
-                 f"*{start:.3f}-{end:.3f}", "--force-keyframes-at-cuts",
-                 "-o", "section.%(ext)s", "--", self.url, timeout=180)
-        path = next((p for p in work.glob("section.*") if p.suffix != ".part"), None)
-        if not path:
-            raise ValueError("未获取到音频片段")
-        # 部分站点忽略区间参数，此时不可将片头内容错误标注为请求时间。
-        probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                                "-of", "csv=p=0", str(path.resolve())], capture_output=True, check=False, timeout=20)
-        duration = duration_of(probe.stdout)
-        if duration is not None and duration > end - start + 2:
-            raise ValueError("平台未按指定范围返回音频")
-        return path
+            return Cues(cues, asr=True), speech
 
     def frames(self, timestamps):
         with cache.lock("frames-"+self.stem, timeout=120):
@@ -292,7 +265,7 @@ class OnlineVideo:
             if not 0 <= t < 360000:
                 continue
             path = cache.folder("frames",self.stem) / f"frame-{round(t*1000)}.jpg"
-            data = None if self.refresh else cache.jpeg(path)
+            data = cache.jpeg(path)
             cache.record(self.stem,"截图",bool(data))
             if data:
                 found[t]=data
@@ -323,8 +296,8 @@ class OnlineVideo:
             raise ValueError("未取得视频片段")
         return clip
 
-    def sample_section(self, start, end, pick):
-        """用同一个临时视频段完成预览和高清抽帧，后续视觉识别直接读取帧缓存。"""
+    def cache_section(self, start, end, times):
+        """用同一个临时视频段完成多次抽帧，后续视觉识别直接读取帧缓存。"""
         with cache.temporary() as tmp:
             work = Path(tmp)
             clip = self._section(work, start, end)
@@ -336,13 +309,11 @@ class OnlineVideo:
             length = duration_of(probe.stdout)
             if length is None or not end - start - 1 <= length <= end - start + 2:
                 raise ValueError("平台返回的视频片段长度异常")
-            times = pick(clip, 0)
             with cache.lock("frames-" + self.stem, timeout=120):
                 for t in times:
                     staged = work / "preview.jpg"
                     staged.write_bytes(extract(clip, t - start))
                     staged.replace(cache.folder("frames", self.stem) / f"frame-{round(t*1000)}.jpg")
-            return times
 
     def _clip(self, group):
         if not group:

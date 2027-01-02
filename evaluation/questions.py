@@ -52,21 +52,11 @@ class Job:
     image: bytes | None = None
     english_first: bool = False
 
-    def visible(self):
-        # 限制超长概括题的输入；校验时也只能使用实际发送的证据。
-        if (
-            "summary" in self.slots.values()
-            and sum(len(v["text"]) + len(k) + 4 for k, v in self.refs.items()) > 100000
-        ):
-            return dict(sample(list(self.refs.items()), 100))
-        return self.refs
-
     def prompt(self):
         goals = "\n".join(f"{slot}: {TASKS[kind]}" for slot, kind in self.slots.items())
         if self.english_first:
             goals += "\n第一槽位的提问和答案用英文，其余使用简体中文。"
-        visible = self.visible()
-        material = "\n".join(f"[{k}] {v.get('text', '当前图片')}" for k, v in visible.items())
+        material = "\n".join(f"[{k}] {v.get('text', '当前图片')}" for k, v in self.refs.items())
         if self.image:
             slot = next(iter(self.slots))
             goals += "\n严格照此格式只返回一题：" + json.dumps(
@@ -82,8 +72,6 @@ class Job:
                 },
                 ensure_ascii=False,
             )
-        if len(visible) < len(self.refs):
-            material += '\n以上为覆盖全程的抽样。只出一道全片概括题，英文问答时仍然要使用键 summary1，答案不超过180个英文词。返回 {"summary1":[{"question":"...","answer":"...","points":["...","...","..."],"ids":["...","...","..."]}]}，引用开头、中间、结尾实际给出的编号。'
         return f"槽位列表：\n{goals}\n按顺序提供的资料：\n{material}"
 
     def validate(self, raw):
@@ -91,7 +79,6 @@ class Job:
         if set(data) != set(self.slots):
             raise ValueError("题目槽位不完整")
         result = {}
-        visible = self.visible()
         for slot, kind in self.slots.items():
             items = data[slot]
             if isinstance(items, dict):
@@ -109,7 +96,7 @@ class Job:
                     word in t.question + t.answer for word in ("水印", "bilibili", "角标", "哔哩哔哩")
                 ):
                     raise ValueError("不要考查平台水印，请考查主体")
-                if not visible.keys() >= set(t.ids):
+                if not self.refs.keys() >= set(t.ids):
                     raise ValueError(f"{slot} 引用了不存在的证据")
                 if kind in ("range", "unanswerable", "visual") and len(t.ids) != 1:
                     raise ValueError(f"{slot} 只能引用一条")
@@ -141,16 +128,8 @@ def jobs(videos, plan, frame):
             for kind in ("pair", "memory", "unanswerable", "range", "fact")
             for i in range(cfg[kind])
         ]
-        groups = min(len(slots), max(1, (sum(len(v["text"]) for v in refs.values()) + 39999) // 40000))
-        keys = list(refs)
-        for i in range(groups):
-            part = keys[len(keys) * i // groups : len(keys) * (i + 1) // groups]
-            yield Job(
-                f"{key}-text-{i + 1}",
-                dict(slots[i::groups]),
-                {k: refs[k] for k in part},
-                english_first=english_first,
-            )
+        if slots:
+            yield Job(f"{key}-text-1", dict(slots), refs, english_first=english_first)
         for i, second in enumerate(cfg["frames"], 1):
             if not 0 <= second * 1000 < video.duration_ms:
                 raise ValueError(f"{key} 抽帧时间越界")

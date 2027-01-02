@@ -12,7 +12,7 @@ from openai import APIError
 from psycopg_pool import PoolTimeout
 
 from videomind.config import model_from_env
-from videomind.context.budget import Policy
+from videomind.context.tokens import Policy
 from videomind.context.builder import History
 from videomind.context.session import ToolContext
 from videomind.core.agent import VideoAgent
@@ -25,30 +25,20 @@ from videomind.storage import cache, pending
 from videomind.storage.cleanup import drain_cleanup
 from videomind.storage.conversation import MemoryStore
 from videomind.storage.repositories import TaskRepository
-from videomind.workflow.coverage import AwaitVideo, require_all
+from videomind.workflow.readiness import AwaitVideo, require_ready
 
 LOG = logging.getLogger(__name__)
 
 
-def requirements(spec):
-    if "needs" in spec:
-        return spec["needs"]
-    # 兼容升级前已经等待的请求。
-    need = {k: spec.get(k) for k in ("mode", "start", "end")}
-    return {video: [need] for video in spec["tasks"]}
-
-
 def check(req):
     tasks = req.spec["tasks"]
-    rows = {str(r.id): r for r in TaskRepository().videos_for_conversation(req.session)}
-    needs = requirements(req.spec)
-    requests = []
-    for video, task in tasks.items():
-        row = rows.get(video)
-        if not row or str(row.task_id) != task:
-            raise ValueError("来源已变更，请按新视频重新提问。")
-        requests.extend((row, spec) for spec in needs.get(video, [{"mode": "any"}]))
-    require_all(requests)
+    if len(tasks) != 1:
+        raise ValueError("一次只能分析一个视频，请选择一个视频后重新提问。")
+    video, task = next(iter(tasks.items()))
+    row = next((r for r in TaskRepository().videos_for_conversation(req.session) if str(r.id) == video), None)
+    if not row or str(row.task_id) != task:
+        raise ValueError("来源已变更，请按新视频重新提问。")
+    require_ready(row)
 
 
 def answer(req, factory=model_from_env):
@@ -61,12 +51,13 @@ def answer(req, factory=model_from_env):
     memory.before = req.created
     current = UUID(spec["current"]) if spec.get("current") else req.video
     ctx = ToolContext(req.session, current, vision=spec["vision"], pinned=spec["tasks"])
-    ctx.limits = requirements(spec)
     ctx.plan_on_resume = bool(spec.get("plan_on_resume")) and len(ctx.pinned) == 1
     ctx.touched.update(UUID(video) for video in spec["tasks"])
+    ctx.problem = spec.get("problem")
     ctx.visualization_context = spec.get("visualization_context")
     ctx.learning_goals = tuple(spec.get("learning_goals", ()))
-    ctx.resume_hint = f"\n后台续答。按视频 UUID 分别核实以下原请求范围，时间单位毫秒：{ctx.limits}"
+    ctx.original_code = spec.get("original_code") is True
+    ctx.resume_hint = "\n后台续答。原问题在资料解析完成前提交，请基于当前可用资料重新取证并回答原问题。"
     agent = VideoAgent(model, ctx)
     try:
 
@@ -131,7 +122,7 @@ def _finish_claim(req,responder,error,meta):
         pending.finish(req, error=error)
         return
     try:
-        result = responder(req)
+        answer, evidence, artifacts, drafts = responder(req)
         check(req)
     except (
         AwaitVideo,
@@ -146,7 +137,7 @@ def _finish_claim(req,responder,error,meta):
         if isinstance(exc, AwaitVideo):
             video = str(exc.row.id)
             if (req.spec["tasks"].get(video) == str(exc.row.task_id)
-                    and pending.wait_for_full(req, video)):
+                    and pending.wait_again(req)):
                 meta.update(outcome="WAITING_FOR_VIDEO")
                 return
         delay = _retry_delay(exc)
@@ -159,11 +150,6 @@ def _finish_claim(req,responder,error,meta):
         LOG.warning("续答 %s 未完成（%s）", req.id, type(exc).__name__)
         pending.finish(req, error="本次自动回答未完成，可重新提问，无需重新上传视频。")
     else:
-        if len(result) == 4:
-            answer, evidence, artifacts, drafts = result
-        else:
-            answer, evidence, artifacts = result
-            drafts = ()
         written = pending.finish(req, answer, evidence, artifacts, drafts=drafts)
         meta["outcome"] = "COMPLETED" if written else "STALE"
 

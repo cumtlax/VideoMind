@@ -20,12 +20,15 @@ class VisionTests(unittest.TestCase):
         self.key = "a" * 24
 
     def test_existing_ocr_cache_is_read_without_another_request(self):
-        from videomind.video.vision import OCR_LEGACY
+        from videomind.video.vision import OCR_LEGACY, OCR_PREVIOUS, OCR_PREVIOUS_CHAT
 
-        self.api.return_value = Mock(choices=[Mock(message=Mock(content="旧识别结果"))])
-        self.client._result(self.key, "OCR", self.client.ocr_model, OCR_LEGACY, b"image")
-        self.assertEqual(self.client.ocr(b"image", key=self.key), "旧识别结果")
-        self.api.assert_called_once()
+        for i, old in enumerate((OCR_LEGACY, OCR_PREVIOUS, OCR_PREVIOUS_CHAT)):
+            image = bytes([i])
+            self.api.return_value = Mock(choices=[Mock(message=Mock(content="旧识别结果"))])
+            self.client._result(self.key, "OCR", self.client.ocr_model, old, image)
+            for interactive in ((True,) if old == OCR_PREVIOUS_CHAT else (False, True)):
+                self.assertEqual(AliyunVisionClient(interactive=interactive).ocr(image, key=self.key), "旧识别结果")
+            self.assertEqual(self.api.call_count, i + 1)
 
     def test_interactive_ocr_limits_output_and_does_not_repeat_truncation(self):
         from videomind.video.vision import TruncatedOutput

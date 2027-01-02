@@ -13,10 +13,8 @@ const q = {
 }
 const video = {
   task_id: 'real',
-  status: 'PARTIAL',
+  status: 'PROCESSING',
   current_stage: 'TRANSCRIBING',
-  completed_parts: 2,
-  total_parts: 4,
 }
 
 const sent = {
@@ -63,14 +61,14 @@ test('同次提交的附件跟随问题，待答和最终回复都不重复回�
 test('待答记录在助手一侧，跟随原任务而非当前选中的视频', () => {
   const [user, bot] = conversationRows(
     [q],
-    [{ ...video, task_id: 'other', current: true, completed_parts: 3 }, video],
+    [{ ...video, task_id: 'other', current: true }, video],
   )
   assert.equal(user.content, q.content)
   assert.deepEqual(user.steps, [])
   assert.equal(bot.role, 'ASSISTANT')
-  assert.match(bot.content, /转写语音.*2 \/ 4/)
+  assert.match(bot.content, /转写语音/)
   assert.equal(bot.steps.length, 1)
-  assert.equal(conversationRows([q], [{ ...video, completed_parts: 3 }])[1].content.includes('3 / 4'), true)
+  assert.equal(conversationRows([q], [{ ...video, current_stage: 'TRANSCRIBING' }])[1].content.includes('正在转写语音'), true)
 })
 test('总结失败区别于视频解析失败', () => {
   const failed = { ...q, status: 'FAILED', steps: [{ ...q.steps[0], status: 'failed' }] }
@@ -97,11 +95,11 @@ test('自动回复替换进度且不会覆盖后续问题', () => {
 test('自动抽帧时展示视觉处理进度', () => {
   const frames = { ...video, current_stage: 'ANALYZING_FRAMES' }
   const [, reply] = conversationRows([q], [frames])
-  assert.match(reply.content, /正在分析画面与文字.*2 \/ 4/)
+  assert.match(reply.content, /正在分析画面与文字/)
 })
 
 test('已核验回答无需等待历史请求，重放同轮只显示一次', () => {
-  const result = { turn_id: 'id', answer: '结果', status: 'COMPLETED', evidence: [], visualizations: [] }
+  const result = { turn_id: 'id', answer: '结果', status: 'COMPLETED', evidence: [] }
   const apply = ms => applyReply(ms, result, '问题', 'trace', [], 'task', { kind: 'LOCAL', name: 'a.mp4' })
   const rows = conversationRows(apply(apply([])), [])
   assert.deepEqual(rows.map(r => r.content), ['问题', '结果'])

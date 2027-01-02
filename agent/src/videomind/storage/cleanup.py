@@ -58,15 +58,7 @@ def delete_conversation(owner: UUID, cid: UUID) -> bool:
             )
         ]
         if tasks:
-            # part_id 的外键是 SET NULL。先锁住分段并删除其片段，避免共享视频残留孤立向量。
-            db.execute(
-                "SELECT id FROM video_parts WHERE task_id=ANY(%s) FOR UPDATE", (tasks,)
-            )
-            db.execute(
-                """DELETE FROM video_segments s USING video_parts p
-                          WHERE s.part_id=p.id AND p.task_id=ANY(%s)""",
-                (tasks,),
-            )
+            # 片段随任务级联删除，向量随片段级联删除。
             db.execute("DELETE FROM video_tasks WHERE id=ANY(%s)", (tasks,))
         db.execute("DELETE FROM conversations WHERE id=%s AND user_id=%s", (cid, owner))
         orphaned = []

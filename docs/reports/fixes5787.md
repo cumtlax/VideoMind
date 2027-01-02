@@ -1,5 +1,7 @@
 # 51 分钟讲座的修复复测
 
+> **历史报告（非当前状态）**：本文记录当时版本的实验、压测或审计结果，模型、提示词、限额与模块结构后续均有变动，数字与结论仅作历史基线。
+
 基线为 v7（4e85768），同一段 [FOSDEM 逻辑复制讲座](https://archive.fosdem.org/2025/schedule/event/fosdem-2025-5787-logical-replication-live-session-keep-on-streaming/)。这些修复随 v8 发布。未引入新的 Python 依赖，新增的多语言 E5 与 BGE 共用 ONNX Runtime。E5 权重约 118 MB，分词器约 17 MB，不提交到 Git。
 
 ## 链接和语音处理

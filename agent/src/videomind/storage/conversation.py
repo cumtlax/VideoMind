@@ -36,7 +36,7 @@ class MemoryStore:
         """与问答一起提交的客户端标识，清空会话后自然失效。"""
         with connection() as db:
             return db.execute(
-                """SELECT q.required_coverage->>'signature',q.status,a.content,a.evidence,a.artifacts
+                """SELECT q.request_spec->>'signature',q.status,a.content,a.evidence,a.artifacts
                    FROM messages q LEFT JOIN messages a ON a.conversation_id=q.conversation_id
                      AND a.turn_id=q.turn_id AND a.role='ASSISTANT'
                    WHERE q.conversation_id=%s AND q.turn_id=%s AND q.role='USER'""",
@@ -98,7 +98,6 @@ class MemoryStore:
         *,
         scope=None,
         version=None,
-        correction=None,
         artifacts=None,
         follow_video=None,
         drafts=(),
@@ -120,18 +119,6 @@ class MemoryStore:
                     AND EXISTS (SELECT 1 FROM video_tasks WHERE conversation_id=%s AND video_id=%s)""",
                     (follow_video, self.session, video, self.session, follow_video),
                 )
-            if correction:
-                changed = db.execute(
-                    """UPDATE messages SET invalidated=true,corrected_by=%s,memory_vector=NULL,memory_model=NULL
-                    WHERE conversation_id=%s AND scope=%s::uuid[] AND turn_id=%s AND NOT invalidated""",
-                    (turn, self.session, scope, correction),
-                )
-                if changed.rowcount != 2:
-                    raise ValueError("无法确认需要更正的问答。")
-                db.execute(
-                    "DELETE FROM messages WHERE conversation_id=%s AND %s=ANY(summary_sources)",
-                    (self.session, correction),
-                )
             refs = learning.persist(db, self.session, turn, drafts) if drafts else []
             assistant_files = list(artifacts or [])
             if refs:
@@ -141,7 +128,7 @@ class MemoryStore:
                 ("ASSISTANT", answer, evidence, assistant_files),
             ):
                 db.execute(
-                    """INSERT INTO messages(id,conversation_id,video_id,turn_id,scope,role,content,evidence,artifacts,created_at,required_coverage)
+                    """INSERT INTO messages(id,conversation_id,video_id,turn_id,scope,role,content,evidence,artifacts,created_at,request_spec)
                     VALUES(%s,%s,%s,%s,%s::uuid[],%s,%s,%s,%s,clock_timestamp(),%s)""",
                     (
                         uuid4(),
@@ -156,7 +143,7 @@ class MemoryStore:
                         Jsonb({"signature": self.signature} if self.signature and role == "USER" else {}),
                     ),
                 )
-            self.touch(db, invalidate=bool(correction))
+            self.touch(db)
         # 提交成功后才把与历史消息相同的产物引用交给即时回复和 SSE。
         if refs and artifacts is not None:
             artifacts.append({"learning_artifacts": refs})
@@ -176,27 +163,6 @@ class MemoryStore:
                 (model, self.session, before, before, scope, scope, limit, offset),
             ).fetchall()
         return [Turn(*r) for r in reversed(rows)]
-
-    def recent_comparison(self, video, before=None):
-        """仅上一轮请求为有效比较时允许隐式继承，按用户提交顺序而非后台完成顺序。单片历史和长期向量的精确范围不变。"""
-        with connection() as db:
-            return db.execute(
-                """WITH recent AS (
-                    SELECT turn_id FROM messages
-                    WHERE conversation_id=%s AND role='USER' AND turn_id IS NOT NULL
-                      AND (%s::timestamptz IS NULL OR created_at<%s)
-                    ORDER BY created_at DESC,id DESC LIMIT 1
-                )
-                SELECT a.turn_id,q.content,a.scope,a.evidence,a.artifacts->0->'comparison'
-                FROM recent r JOIN messages q ON q.turn_id=r.turn_id
-                JOIN messages a ON a.conversation_id=q.conversation_id AND a.turn_id=q.turn_id
-                WHERE q.conversation_id=%s AND q.role='USER' AND NOT q.invalidated AND q.status='COMPLETED'
-                  AND a.role='ASSISTANT' AND a.status='COMPLETED' AND NOT a.invalidated
-                  AND (%s::timestamptz IS NULL OR a.created_at<%s)
-                  AND cardinality(a.scope)>1 AND %s=ANY(a.scope)
-                ORDER BY a.created_at DESC LIMIT 1""",
-                (self.session, before, before, self.session, before, before, video),
-            ).fetchone()
 
     def history_text(self, position, role, before=None):
         """按提问时间定位原始轮次。排除上传回执、系统摘要和当前尚未写入的问题。"""

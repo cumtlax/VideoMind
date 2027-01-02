@@ -1,9 +1,7 @@
 """本机多个 API / Worker 进程共享模型并发配额，不在等待期间占用数据库连接。"""
 
 import logging
-from concurrent.futures import Future
 from contextlib import contextmanager
-from functools import lru_cache
 from itertools import count
 from threading import Lock
 from time import monotonic, sleep
@@ -22,45 +20,6 @@ _LIMITS = {
 }
 _gates = {k: Lock() for k in _LIMITS}
 _offsets = {k: count() for k in _LIMITS}
-
-
-def turn_cache(func):
-    """同轮相同只读请求共享进行中的结果。不同请求并行，异常不进入缓存。"""
-    cached = lru_cache(maxsize=24)(func)
-    active = {}
-    lock = Lock()
-
-    def invalidate():
-        nonlocal cached
-        # 整体换代，旧的在途请求仍可交付，不能覆盖新帧入库后的查询结果。
-        with lock:
-            cached = lru_cache(maxsize=24)(func)
-
-    def lookup(*args):
-        with lock:
-            current = cached
-            key = (current, args)
-            job = active.get(key)
-            if job is None:
-                active[key] = job = Future()
-                owner = True
-            else:
-                owner = False
-        if not owner:
-            return job.result()
-        try:
-            value = current(*args)
-            job.set_result(value)
-            return value
-        except BaseException as exc:
-            job.set_exception(exc)
-            raise
-        finally:
-            with lock:
-                del active[key]
-
-    lookup.cache_clear = invalidate
-    return lookup
 
 
 class CapacityTimeout(RuntimeError):

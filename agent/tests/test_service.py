@@ -11,7 +11,7 @@ from langchain_core.messages import AIMessage
 from videomind.service import ChatService
 from videomind.storage import pending
 from videomind.storage.database import initialize, use_database
-from videomind.storage.repositories import PartRepository, TaskRepository
+from videomind.storage.repositories import TaskRepository
 from videomind.workflow import resume
 
 
@@ -63,6 +63,7 @@ class ServiceDatabaseTests(unittest.TestCase):
         other = ChatService.open("other", "demo", model_factory=self.factory)
         other.store.save(None, "其他人的原问题", "其他回答", [])
         self.model.invoke.side_effect = [
+            AIMessage(content='{"mode":"chat","history_position":1,"history_role":"USER"}'),
             AIMessage(content='{"mode":"history","history_position":-2,"history_role":"ASSISTANT"}'),
         ]
         self.assertEqual(chat.ask("请复述我第一个问题").text, "原问题 0")
@@ -80,15 +81,15 @@ class ServiceDatabaseTests(unittest.TestCase):
     def test_trace_callback_and_clear_conflict(self):
         events = []
         self.chat.trace = lambda *parts: events.append(parts)
-        snapshot = self.chat.clear_snapshot()
+        snapshot = self.chat.store.clear_snapshot()
         with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
             self.chat.ask("你好")
         self.assertEqual(out.getvalue() + err.getvalue(), "")
         self.assertEqual(events[-1][0], "[本轮]")
         with self.assertRaises(ValueError):
-            self.chat.clear(snapshot)
+            self.chat.store.clear(*snapshot)
         self.assertTrue(self.chat.history())
-        self.chat.clear(self.chat.clear_snapshot())
+        self.chat.store.clear(*self.chat.store.clear_snapshot())
         self.assertEqual(self.chat.history(), [])
 
     def test_progress_only_returns_public_receipt(self):
@@ -125,7 +126,9 @@ class ServiceDatabaseTests(unittest.TestCase):
         )
         chat = ChatService(self.chat.conversation_id, model_factory=self.factory)
         self.assertEqual(chat.current_video_id, video)
-        self.invoke.return_value = AIMessage(content='{"wait_for":{"mode":"full"}}')
+        self.invoke.side_effect = [
+            AIMessage(content="", tool_calls=[{"id": "w", "name": "get_video_content", "args": {}}])
+        ] * 2
         self.model.invoke.side_effect = [AIMessage(content='{"mode":"standard"}')] * 2
         first = chat.ask("视频讲了什么")
         duplicate = chat.ask("视频讲了什么")
@@ -134,9 +137,8 @@ class ServiceDatabaseTests(unittest.TestCase):
         self.assertEqual(chat.history(), [])
         queued, = pending.waiting()
         self.assertEqual(queued.id, first.turn_id)
-        PartRepository().create(task, video, 0, 0, 1000, status="READY")
-        TaskRepository().update(task, status="READY", total_parts=1, completed_parts=1)
-        resume.scan(lambda req: ("已完成", [], []))
+        TaskRepository().update(task, status="READY")
+        resume.scan(lambda req: ("已完成", [], [], []))
         self.assertEqual(chat.history()[0].id, first.turn_id)
         self.assertEqual(chat.history()[0].answer, "已完成")
         self.assertFalse(pending.waiting())

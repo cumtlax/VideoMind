@@ -102,8 +102,7 @@ class VideoWorker:
                 cache.record(key, video_id=details.video_id)
                 result = self.workflow.run(source, video_id=details.video_id, task_id=task_id, model_name=asr_model())
                 meta.update(
-                    outcome=getattr(result,"status",None), completed_parts=getattr(result,"completed_parts",None),
-                    parts=getattr(result,"total_parts",None),indexed=getattr(result,"indexed_count",None)
+                    outcome=getattr(result,"status",None), indexed=getattr(result,"indexed_count",None)
                 )
         except Exception as exc:  # noqa: BLE001 - 隔离单任务故障，落库后才允许确认消息
             LOGGER.warning("任务 %s 第 %s 次处理失败（%s）", task_id, generation, type(exc).__name__)
@@ -117,7 +116,7 @@ class VideoWorker:
         return True
 
     def consume(self, lock, stop=None):
-        # 长视频处理放在独立线程。主线程继续驱动心跳、补发和确认。
+        # 媒体处理放在独立线程。主线程继续驱动心跳、补发和确认。
         queue = self.queue.open()
         channel = queue.channel
         capacity = min(8, setting("WORKER_CONCURRENCY", 2, 1))

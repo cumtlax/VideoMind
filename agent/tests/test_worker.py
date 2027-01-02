@@ -16,7 +16,8 @@ from videomind.storage.database import (
     connection,
     initialize,
 )
-from videomind.storage.repositories import PartRepository, SegmentRepository
+from videomind.storage.models import SegmentDraft
+from videomind.storage.repositories import SegmentRepository
 from videomind.workflow.queue import TaskMessage
 from videomind.workflow.worker import VideoWorker
 
@@ -46,20 +47,19 @@ class WorkerTests(unittest.TestCase):
         return self.worker.process(TaskMessage(self.task, generation).body())
 
     def test_reinitialize_preserves_long_text_and_unique_indexes(self):
-        part = PartRepository().create(self.task, self.video, 0, 0, 90000)
         repo = SegmentRepository()
         with connection() as db:
             db.execute("CREATE INDEX video_vectors_segment_model ON video_vectors(segment_id, model)")
             db.execute(
-                """INSERT INTO video_segments(id,video_id,part_id,segment_type,source_start_ms,source_end_ms,content)
+                """INSERT INTO video_segments(id,video_id,task_id,segment_type,source_start_ms,source_end_ms,content)
                        VALUES(%s,%s,%s,'ASR',0,1000,'旧记录')""",
-                (uuid4(), self.video, part),
+                (uuid4(), self.video, self.task),
             )
         initialize()
         with connection() as db:
             self.assertIsNone(db.execute("SELECT to_regclass('video_vectors_segment_model')").fetchone()[0])
             tables = db.execute("SELECT count(*) FROM pg_tables WHERE schemaname=current_schema()")
-            self.assertEqual(tables.fetchone()[0], 12)
+            self.assertEqual(tables.fetchone()[0], 10)
             unique = db.execute("""SELECT count(*) FROM pg_index
                 WHERE indrelid='video_vectors'::regclass AND indisunique AND NOT indisprimary""")
             self.assertEqual(unique.fetchone()[0], 1)
@@ -67,15 +67,16 @@ class WorkerTests(unittest.TestCase):
         for kind in ("ASR", "OCR", "SUBTITLE", "FRAME_DESCRIPTION"):
 
             def put(value, kind=kind):
-                return repo.create(self.video, kind, 0, 1000, value, part_id=part)
+                return repo.write_batch(self.video, self.task, [SegmentDraft(kind, 0, 1000, value)])[0]
 
             first = put(text)
             self.assertEqual(first, put(text))
             self.assertNotEqual(first, put(text + "尾"))
-        rows = repo.for_video(self.video)
-        self.assertEqual(len(rows), 9)
-        self.assertIn("旧记录", [row[5] for row in rows])
-        self.assertEqual(sum(row[5] == text for row in rows), 4)
+        with connection() as db:
+            contents = [r[0] for r in db.execute("SELECT content FROM video_segments WHERE task_id=%s", (self.task,))]
+        self.assertEqual(len(contents), 9)
+        self.assertIn("旧记录", contents)
+        self.assertEqual(contents.count(text), 4)
 
     def test_fair_dispatch_and_concurrent_publish(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -169,7 +170,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.tasks.details(self.task).status, "FAILED")
         self.assertIn("54000", self.tasks.videos_for_conversation(self.session)[0].error_message)
         self.path.write_text("1\n00:00:00,000 --> 00:00:10,000\n正常字幕\n", encoding="utf-8")
-        self.task = self.tasks.create(self.video, conversation_id=self.session, config_fingerprint="new")
+        _, self.task, _ = self.tasks.register(self.session, str(self.path), "LOCAL", "test", "new")
         self.assertTrue(self.send())
         self.assertTrue(self.send())
         self.assertEqual(self.tasks.details(self.task).status, "READY")

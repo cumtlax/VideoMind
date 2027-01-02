@@ -72,7 +72,6 @@ class RetrievalEvaluationTests(unittest.TestCase):
         scores = {
             "lexical": {1: 12, 2: 4},
             "semantic": {3: 0.9, 2: 0.8},
-            "lexical_weight": 1,
         }
         self.assertEqual(blended(scores)[0], 2)
 

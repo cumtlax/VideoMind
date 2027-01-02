@@ -11,7 +11,8 @@ from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
-from videomind.algorithms import run_demo
+from pathlib import Path
+import json
 from videomind.service import ChatService
 from videomind.storage import learning
 from videomind.storage.conversation import MemoryStore
@@ -20,10 +21,9 @@ from videomind.storage.database import connection, initialize
 from backend.main import create_app
 
 
-def sample_trace(nums=(1, 3, 5, 7), target=5):
-    return run_demo("binary_search", "closed", {"nums": list(nums), "target": target}).model_dump(
-        mode="json"
-    )
+def sample_trace():
+    path = Path(__file__).resolve().parents[2] / "agent/tests/fixtures/visualization/tree.json"
+    return json.loads(path.read_text(encoding="utf8"))
 
 
 def artifacts_of(conversation_id):
@@ -79,8 +79,8 @@ class LearningApiTests(unittest.TestCase):
             {
                 "type": "visualization",
                 "slot": "demo",
-                "title": "704 二分查找 · 闭区间",
-                "source_label": "原片案例 · 模板演示",
+                "title": "环形链表 II · 快慢指针",
+                "source_label": "原片案例 · AI 动画",
                 "request_id": "seed",
                 "trace": sample_trace(),
             }
@@ -115,39 +115,22 @@ class LearningApiTests(unittest.TestCase):
             {item["type"] for item in assistant["learning_artifacts"]}, {"visualization", "note"}
         )
         self.assertEqual(assistant["learning_artifacts"][0]["id"], visual["id"])
-        self.assertEqual(assistant["learning_artifacts"][0]["revision"], 1)
-        self.assertEqual(assistant["visualizations"], [])
 
         detail = self.client.get(f"/api/visualizations/{visual['id']}", headers=self.a)
         self.assertEqual(detail.status_code, 200, detail.text)
         body = detail.json()
         self.assertEqual(body["visualization_id"], visual["id"])
-        self.assertEqual(body["revision"], 1)
-        self.assertEqual(body["latest_revision"], 1)
         self.assertEqual(body["schema_version"], 2)
-        self.assertEqual(body["spec"]["input"], {"nums": [1, 3, 5, 7], "target": 5})
+        self.assertEqual(body["spec"]["input"], sample_trace()["spec"]["input"])
         self.assertEqual(len(body["frames"]), len(sample_trace()["frames"]))
-        self.assertEqual([item["revision"] for item in body["revisions"]], [1])
-        self.assertEqual(body["source_label"], "原片案例 · 模板演示")
+        self.assertEqual(body["source_label"], "原片案例 · AI 动画")
         self.assertNotIn("conversation_id", body)
-        # 他人、其他版本与非法版本
+        # 他人的演示和不存在的演示
         self.assertEqual(
             self.client.get(f"/api/visualizations/{visual['id']}", headers=self.b).status_code, 404
         )
         self.assertEqual(
             self.client.get(f"/api/visualizations/{uuid4()}", headers=self.a).status_code, 404
-        )
-        self.assertEqual(
-            self.client.get(
-                f"/api/visualizations/{visual['id']}?revision=9", headers=self.a
-            ).status_code,
-            404,
-        )
-        self.assertEqual(
-            self.client.get(
-                f"/api/visualizations/{visual['id']}?revision=0", headers=self.a
-            ).status_code,
-            422,
         )
         self.assertEqual(self.client.get(f"/api/visualizations/{visual['id']}").status_code, 401)
 
@@ -158,72 +141,54 @@ class LearningApiTests(unittest.TestCase):
         self.assertEqual(self.client.get(f"/api/notes/{note_ref['id']}", headers=self.b).status_code, 404)
         self.assertEqual(self.client.get(f"/api/notes/{uuid4()}", headers=self.a).status_code, 404)
 
-    def test_revision_endpoint_conflicts_and_idempotency(self):
+    def test_run_preview_never_changes_original(self):
         cid = self.create(self.a)
         _, visual, _ = self.seed(cid, note=False)
-        url = f"/api/visualizations/{visual['id']}/revisions"
-        payload = {
-            "base_revision": 1,
-            "input": {"nums": [1, 3, 5, 7], "target": 7},
-            "request_id": "rev-1",
-        }
-        self.assertEqual(self.client.post(url, json=payload).status_code, 401)
-        self.assertEqual(self.client.post(url, headers=self.b, json=payload).status_code, 404)
-        created = self.client.post(url, headers=self.a, json=payload)
-        self.assertEqual(created.status_code, 200, created.text)
-        body = created.json()
-        self.assertEqual(body["revision"], 2)
-        self.assertEqual(body["latest_revision"], 2)
-        self.assertEqual(body["base_revision"], 1)
-        self.assertEqual(body["result"], 3)
-        self.assertEqual(body["source_label"], "自定义案例 · 模板演示")
-        self.assertEqual([item["revision"] for item in body["revisions"]], [1, 2])
-        # 同请求同输入重放返回原版本
-        replay = self.client.post(url, headers=self.a, json=payload)
-        self.assertEqual(replay.status_code, 200)
-        self.assertEqual(replay.json()["revision"], 2)
-        # 同请求编号不同输入
-        self.assertEqual(
-            self.client.post(
-                url, headers=self.a, json=payload | {"input": {"nums": [1, 2], "target": 2}}
-            ).status_code,
-            409,
-        )
-        # 旧基线新请求
-        self.assertEqual(
-            self.client.post(
-                url,
-                headers=self.a,
-                json=payload | {"request_id": "rev-old", "input": {"nums": [1, 2, 3], "target": 3}},
-            ).status_code,
-            409,
-        )
-        # 非法输入 → 422；缺少字段 → 422
-        self.assertEqual(
-            self.client.post(
-                url,
-                headers=self.a,
-                json=payload | {"base_revision": 2, "request_id": "bad", "input": {"nums": [True], "target": 1}},
-            ).status_code,
-            422,
-        )
-        self.assertEqual(
-            self.client.post(url, headers=self.a, json={"base_revision": 1, "input": {}}).status_code,
-            422,
-        )
-        third = self.client.post(
-            url,
-            headers=self.a,
-            json=payload | {"base_revision": 2, "request_id": "rev-2", "input": {"nums": [1, 2, 3], "target": 3}},
-        )
-        self.assertEqual(third.status_code, 200)
-        self.assertEqual(third.json()["revision"], 3)
-        old = self.client.get(
-            f"/api/visualizations/{visual['id']}?revision=1", headers=self.a
-        ).json()
-        self.assertEqual(old["revision"], 1)
-        self.assertEqual(old["latest_revision"], 3)
-        self.assertEqual(old["spec"]["input"], {"nums": [1, 3, 5, 7], "target": 5})
+        url = f"/api/visualizations/{visual['id']}"
+        original = self.client.get(url, headers=self.a).json()
+        payload = {"example": "[4,2,6]"}
+        self.assertEqual(self.client.post(url+"/run", json=payload).status_code, 401)
+        self.assertEqual(self.client.post(url+"/run", headers=self.b, json=payload).status_code, 404)
+        for bad in ({}, {"example":" "}, {"example":"x"*4097}, {"example":"[]","trace":{}}):
+            self.assertEqual(self.client.post(url+"/run", headers=self.a, json=bad).status_code, 422)
+        for _ in range(2):
+            response = self.client.post(url+"/run", headers=self.a, json=payload)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["spec"]["input"], payload)
+            self.assertNotIn("revision", response.json())
+        self.assertEqual(self.client.get(url, headers=self.a).json(), original)
+
+    def test_problem_selection_is_scoped_and_reuses_siblings(self):
+        from backend.schemas.chat import AskRequest
+        from backend.services.chat import bind_request
+        from backend.core.exceptions import ServiceError
+
+        cid, video, task = UUID(self.create(self.a)), uuid4(), uuid4()
+        ids = [uuid4(), uuid4()]
+        chat = ChatService(cid)
+        row = Mock(id=video, task_id=task)
+        chat.videos = lambda: [row]
+        request = AskRequest(content="演示乙", video_id=video, problem={"visualization_id": ids[0], "index": 1})
+        for i, vid in enumerate(ids):
+            trace = sample_trace()
+            trace["spec"]["problems"] = dict(group=str(ids[0]), index=i, items=[{"title":"甲"}, {"title":"乙"}])
+            draft = dict(id=str(vid), type="visualization", slot="demo", trace=trace,
+                         source_refs=[dict(video_id=str(video), task_id=str(task))])
+            chat.store.save(None, "案例", "已生成", [], drafts=[draft])
+            detail = learning.visualization_detail(ids[0], conversation_id=cid)
+            self.assertEqual(len(detail["spec"]["problems"]["ids"]), i+1)
+            if i == 0:
+                bind_request(chat, request)
+                self.assertEqual(chat.problem["index"], 1)
+                row.task_id = uuid4()
+                with self.assertRaises(ServiceError):
+                    bind_request(chat, request)
+                row.task_id = task
+            else:
+                with self.assertRaises(ServiceError):
+                    bind_request(chat, request)
+            with self.assertRaises(learning.ArtifactMissing):
+                learning.visualization_detail(vid, conversation_id=uuid4())
 
     def test_context_validation_and_signature_compatibility(self):
         from backend.schemas.chat import AskRequest
@@ -239,7 +204,7 @@ class LearningApiTests(unittest.TestCase):
         with_context = AskRequest(
             content="你好",
             request_id=old.request_id,
-            visualization_context={"visualization_id": str(uuid4()), "revision": 1, "step": 2},
+            visualization_context={"visualization_id": str(uuid4()), "step": 2},
         )
         self.assertNotEqual(request_signature(with_context), request_signature(old))
         self.assertEqual(AskRequest(content="hi", visualization_context=None).visualization_context, None)
@@ -255,7 +220,7 @@ class LearningApiTests(unittest.TestCase):
             headers=self.a,
             json=base | {
                 "visualization_context": {
-                    "visualization_id": visual["id"], "revision": 1, "step": total + 1
+                    "visualization_id": visual["id"], "step": total + 1
                 }
             },
         )
@@ -265,7 +230,7 @@ class LearningApiTests(unittest.TestCase):
             route,
             headers=self.a,
             json=base | {
-                "visualization_context": {"visualization_id": str(uuid4()), "revision": 1, "step": 0}
+                "visualization_context": {"visualization_id": str(uuid4()), "step": 0}
             },
         )
         self.assertEqual(unknown.status_code, 404)
@@ -277,7 +242,7 @@ class LearningApiTests(unittest.TestCase):
             headers=self.a,
             json=base | {
                 "visualization_context": {
-                    "visualization_id": other_visual["id"], "revision": 1, "step": 0
+                    "visualization_id": other_visual["id"], "step": 0
                 }
             },
         )
@@ -290,11 +255,12 @@ class LearningApiTests(unittest.TestCase):
 
         # 从真实提问入口读取引用，重放不得再次调用模型。
         model = Mock()
+        model.invoke.return_value = AIMessage(content='{"mode":"standard","playback":"explain"}')
         model.bind_tools.return_value.invoke.side_effect = [
             AIMessage(content="已读取当前步骤。"),
         ]
         payload = base | {
-            "visualization_context": {"visualization_id": visual["id"], "revision": 1, "step": 2}
+            "visualization_context": {"visualization_id": visual["id"], "step": 2}
         }
         from videomind.storage import learning
         with patch.object(ChatService, "_ensure_model", return_value=model), patch.object(
@@ -307,7 +273,7 @@ class LearningApiTests(unittest.TestCase):
             read_trace.assert_called_once()
             model.bind_tools.return_value.invoke.assert_called_once()
             sent = model.bind_tools.return_value.invoke.call_args.args[0]
-            self.assertTrue(any('"step": 2' in msg.content and '"revision": 1' in msg.content for msg in sent))
+            self.assertTrue(any('"step": 2' in msg.content for msg in sent))
         # 定位指令只经当前前台请求的结果交付
         from backend.services.chat import ask_response
         from videomind.runtime.model import Usage
@@ -315,7 +281,7 @@ class LearningApiTests(unittest.TestCase):
 
         command = {
             "type": "locate", "command_id": str(uuid4()), "visualization_id": visual["id"],
-            "revision": 1, "step": 1, "event": "compare", "occurrence": 1,
+            "step": 1, "event": "compare", "occurrence": 1,
         }
         reply = ChatReply(
             uuid4(), "已定位。", Usage(), [], [{"steps": []}, {"visualization_command": command}]
@@ -331,7 +297,7 @@ class LearningApiTests(unittest.TestCase):
             headers=self.a,
             json=payload | {
                 "visualization_context": {
-                    "visualization_id": visual["id"], "revision": 1, "step": 1
+                    "visualization_id": visual["id"], "step": 1
                 }
             },
         )

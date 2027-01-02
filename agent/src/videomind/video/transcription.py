@@ -1,4 +1,4 @@
-"""百炼 Fun-ASR 非实时 HTTP。按段上传音频，只有完整的最终句可进入缓存。"""
+"""百炼 Fun-ASR 非实时 HTTP。按请求块上传音频，只有完整的最终句可进入缓存。"""
 
 import base64
 import io
@@ -6,7 +6,6 @@ import json
 import logging
 import re
 import subprocess
-import sys
 import time
 import wave
 
@@ -19,9 +18,8 @@ from videomind.storage import asr, cache
 from videomind.video.media import InvalidMedia, stamp
 from videomind.video.vad import no_speech
 
-STEP = 90
 REQUEST_SECONDS = 30
-ASR_VERSION = "v3"  # 转写切句策略同时参与任务、分段和整轨缓存版本。
+ASR_VERSION = "v3"  # 转写切句策略参与任务指纹和整轨缓存版本。
 TAIL_TOLERANCE_MS = 150
 PATH = "/api/v1/services/aigc/multimodal-generation/generation"
 
@@ -176,7 +174,7 @@ LOG = logging.getLogger(__name__)
 
 
 class BlockError(ValueError):
-    """仅当前音频块失败，其他分段可以继续处理。"""
+    """音频请求块处理失败，不能将失败当作静音。"""
 
 
 class AudioRejected(BlockError):
@@ -364,7 +362,7 @@ def _submit(pcm, rate, model, key, host, record, *, force_mp3=False, reviewed=Fa
             # 短尾段 WAV 可能被拒绝。只重编码本块，保留原始时长，不重复提交整段。
             return _submit(pcm, rate, model, key, host, record, force_mp3=True, reviewed=reviewed)
         if status == 400:
-            raise AudioRejected(detail)
+            raise AudioRejected(f"{detail} ({fmt}, {duration:.3f}s)")
         if status in (401, 403):
             raise InvalidMedia(
                 f"百炼 ASR 鉴权失败（{status}），请检查北京地域 DASHSCOPE_API_KEY 和模型权限。"
@@ -376,16 +374,43 @@ def _submit(pcm, rate, model, key, host, record, *, force_mp3=False, reviewed=Fa
         time.sleep(2**attempt)
 
 
-def recognize(model, wav, *, trace=False, origin=0, process=None, max_frames=None, folder=None):
+def recognize(model, wav, *, process=None, max_frames=None, folder=None, check=None, gaps=None):
     rate = wav.getframerate()
     if (rate, wav.getnchannels(), wav.getsampwidth()) != (16000, 1, 2):
         raise ValueError("需要 16 kHz 单声道 16 位 WAV")
-    failed = None
-    # FFmpeg 重采样可能越过分段右边界几个采样点。仅截去范围外数据。
+    missing = 0
     total = wav.getnframes()
     if max_frames is not None:
         total = min(total, max_frames)
     block = REQUEST_SECONDS * rate
+
+    def decode(offset, pcm):
+        nonlocal missing
+        if check is not None and check():
+            raise BlockError("任务已暂停或取消")
+        try:
+            rows = process(offset, pcm, rate) if process else request_block(pcm, rate, model, folder=folder)
+        except AudioRejected as exc:
+            # 仅拆分明确被拒的音频。30 → 15 → 7.5 秒，切点对齐 16 位采样。
+            size = len(pcm) // 2
+            if size >= 15 * rate:
+                mid = size // 2
+                yield from decode(offset, pcm[:2 * mid])
+                yield from decode(offset + mid, pcm[2 * mid:])
+                return
+            start, end = offset / rate, (offset + size) / rate
+            detail = f"语音识别失败 {stamp(start)}–{stamp(end)}（第{offset // block + 1}块，{rate} Hz）：{exc}"
+            missing += size
+            if gaps is None or missing > min(total // 4, block):
+                raise BlockError(detail) from exc
+            LOG.warning("%s", detail)
+            if gaps and gaps[-1][1] == start:
+                start = gaps.pop()[0]
+            gaps.append((start, end))
+            return
+        for start, end, text in rows:
+            yield offset / rate + start, offset / rate + end, text
+
     offset = 0
     while offset < total:
         remaining = total - offset
@@ -393,33 +418,15 @@ def recognize(model, wav, *, trace=False, origin=0, process=None, max_frames=Non
         # 真正的末尾不足半秒时，从上一块借样本，不丢音频且不超过接口上限。
         if block < remaining < block + rate // 2:
             count = remaining - rate // 2
-        if trace:
-            print(f"百炼 {model} · {stamp(origin + offset / rate)}", file=sys.stderr)
-        pcm = wav.readframes(count)
-        try:
-            rows = (
-                process(offset, pcm, rate)
-                if process
-                else request_block(pcm, rate, model, folder=folder)
-            )
-        except BlockError as exc:
-            if not process:
-                raise
-            failed = failed or exc
-            rows = ()
-        for start, end, text in rows:
-            yield offset / rate + start, offset / rate + end, text
+        yield from decode(offset, wav.readframes(count))
         offset += count
-    if failed:
-        raise failed
 
 
-def transcribe(audio, output, model_name, *, folder=None):
-    count = 0
+def transcribe(audio, output, model_name, *, folder=None, check=None):
+    gaps = []
     with wave.open(str(audio), "rb") as wav, output.open("w", encoding="utf-8") as f:
-        for start, end, text in recognize(model_name, wav, folder=folder):
-            count += 1
+        rows = recognize(model_name, wav, folder=folder, check=check, gaps=gaps)
+        for count, (start, end, text) in enumerate(rows, 1):
             times = f"{stamp(start)} --> {stamp(end)}".replace(".", ",")
             f.write(f"{count}\n{times}\n{text}\n\n")
-    if not count:
-        raise ValueError("未识别到语音，请提供外部 SRT")
+    return gaps

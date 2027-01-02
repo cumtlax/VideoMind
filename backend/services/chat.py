@@ -7,8 +7,6 @@ from uuid import UUID, uuid5
 
 from filelock import Timeout
 from openai import APIError
-from pydantic import ValidationError
-from videomind.generation.visualization import Visualization
 from videomind.runtime.model import Usage, service_error
 from videomind.runtime.resources import CapacityTimeout
 from videomind.runtime.telemetry import observe_progress
@@ -52,18 +50,6 @@ def stored_usage(artifacts) -> dict | None:
     return None
 
 
-def visualizations(artifacts):
-    """历史中不兼容的演示不影响其余消息和正文。"""
-    result = []
-    for item in artifacts:
-        if "visualization" in item:
-            try:
-                result.append(Visualization.model_validate(item["visualization"]).model_dump())
-            except ValidationError:
-                continue
-    return result
-
-
 def learning_artifacts(artifacts):
     """消息与响应中的学习产物引用（id/版本/来源标签）。"""
     return learning_store.drafts_from_artifacts(artifacts)
@@ -81,7 +67,6 @@ def ask_response(reply: ChatReply) -> AskResponse:
     return AskResponse(
         turn_id=reply.turn_id,
         answer=reply.text,
-        visualizations=visualizations(reply.artifacts),
         learning_artifacts=learning_artifacts(reply.artifacts),
         visualization_command=visualization_command(reply.artifacts),
         status=reply.wait_status or "COMPLETED",
@@ -93,10 +78,8 @@ def ask_response(reply: ChatReply) -> AskResponse:
 
 def request_signature(body: AskRequest) -> str:
     """旧签名兼容：新增可空字段缺省或为 null 时仅排除该字段，其余字段保持原序列化。"""
-    if body.visualization_context is None:
-        payload = body.model_dump_json(exclude={"visualization_context"})
-    else:
-        payload = body.model_dump_json()
+    omitted = {k for k in ("visualization_context", "problem") if getattr(body, k) is None}
+    payload = body.model_dump_json(exclude=omitted)
     return sha256(payload.encode()).hexdigest()
 
 
@@ -114,15 +97,40 @@ def bind_request(chat: ChatService, body: AskRequest):
                 text = "自动回答未完成，请重新提问。" if status == "FAILED" else "问题已保存，正在等待自动回答。"
                 return ask_response(ChatReply(store.client_turn, text, Usage(), wait_status=status))
             return AskResponse(turn_id=store.client_turn, answer=answer,
-                               status=status, evidence=evidence, visualizations=visualizations(artifacts),
+                               status=status, evidence=evidence,
                                learning_artifacts=learning_artifacts(artifacts),
                                usage=stored_usage(artifacts) or usage(Usage()))
-    if body.video_id or body.submitted_task_id:
+    if body.video_id or body.submitted_task_id or body.problem:
         row = next((r for r in chat.videos() if r.id == body.video_id), None)
         if row is None:
             raise ServiceError(404, "当前会话中找不到该视频。")
         if body.submitted_task_id and body.submitted_task_id != row.task_id:
             raise ServiceError(409, "视频任务已变化，请刷新后重试。")
+        if choice := body.problem:
+            if body.visualization_context or body.submitted_task_id:
+                raise ServiceError(422, "切题时不能同时引用演示步骤或上传视频")
+            try:
+                detail = learning_store.visualization_detail(choice.visualization_id, conversation_id=chat.conversation_id)
+            except learning_store.ArtifactMissing:
+                raise ServiceError(404, "当前会话中找不到该演示") from None
+            group = detail["spec"].get("problems")
+            if not group and choice.method is not None:
+                group = dict(index=0, items=[dict(title=detail["title"], methods=[], start_ms=0)], ids={})
+            if not group or choice.index >= len(group["items"]):
+                raise ServiceError(422, "演示题目不存在")
+            if not any(ref.get("video_id") == str(row.id) and ref.get("task_id") == str(row.task_id)
+                       for ref in detail["source_refs"]):
+                raise ServiceError(409, "题目与当前视频任务不符，请刷新后重试")
+            ids = group.pop("ids")
+            if choice.method is not None:
+                pending = detail["spec"].get("pending_methods", [])
+                if group["index"] != choice.index or choice.method >= len(pending) or row.status != "READY":
+                    raise ServiceError(409, "待补充解法已变化，请刷新后查看")
+                group["retry"] = dict(id=str(choice.visualization_id), task=str(row.task_id),
+                                      name=pending[choice.method], pending=pending)
+            elif str(choice.index) in ids:
+                raise ServiceError(409, "此题已生成，请刷新后查看")
+            chat.problem = dict(group, index=choice.index)
         chat.current_video_id = row.id
         chat.submitted_task = body.submitted_task_id
     return None
@@ -174,7 +182,6 @@ def event_type(row) -> str | None:
 
 def message_data(row) -> dict:
     return {
-        "visualizations": visualizations(row["artifacts"]),
         "learning_artifacts": learning_artifacts(row["artifacts"]),
         "steps": next((item["steps"] for item in row["artifacts"] if "steps" in item), []),
         "message_id": str(row["id"]),
@@ -194,8 +201,6 @@ def progress_key(row):
         str(row.task_id),
         row.status,
         row.current_stage,
-        row.total_parts,
-        row.completed_parts,
         row.error_message,
     )
 
@@ -230,9 +235,7 @@ async def stream_events(
                         "task_id": str(row.task_id),
                         "status": row.status,
                         "current_stage": row.current_stage,
-                        "total_parts": row.total_parts,
-                        "completed_parts": row.completed_parts,
-                        "progress": (row.completed_parts / row.total_parts if row.total_parts else 0.0),
+                        "progress": 1.0 if row.status == "READY" else 0.0,
                         "error": row.error_message,
                     },
                     None,

@@ -131,8 +131,31 @@ def schema_file() -> Path:
     return Path(sysconfig.get_path("data")) / "share" / "videomind" / "database" / "init.sql"
 
 
+def migrations_dir() -> Path:
+    source = Path(__file__).resolve().parents[4] / "database" / "migrations"
+    if source.is_dir():
+        return source
+    return Path(sysconfig.get_path("data")) / "share" / "videomind" / "database" / "migrations"
+
+
+# 分段解析版本的库：需要先执行 20270102 迁移再套用当前 init.sql。
+_LEGACY_PIPELINE_SQL = """
+SELECT (
+    (to_regclass('video_segments') IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema=current_schema() AND table_name='video_segments' AND column_name='task_id'))
+    OR to_regclass('video_parts') IS NOT NULL
+    OR to_regclass('algorithm_examples') IS NOT NULL
+    OR EXISTS (SELECT 1 FROM information_schema.columns
+        WHERE table_schema=current_schema() AND table_name='messages' AND column_name='required_coverage')
+    OR EXISTS (SELECT 1 FROM information_schema.columns
+        WHERE table_schema=current_schema() AND table_name='messages' AND column_name='corrected_by')
+)
+"""
+
+
 def initialize() -> str:
-    """在独立事务中初始化当前结构，重复执行保留已有数据。"""
+    """在独立事务中初始化或升级当前结构，重复执行保留已有数据。"""
     schema = schema_name()
     ddl = schema_file().read_text(encoding="utf-8")
     with psycopg.connect(_dsn(), connect_timeout=6) as conn:
@@ -140,5 +163,10 @@ def initialize() -> str:
         conn.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema)))
         # 不回退到 public，避免清理同名索引或引用其他应用的表。
         conn.execute(sql.SQL("SET LOCAL search_path TO {}").format(sql.Identifier(schema)))
+        if conn.execute(_LEGACY_PIPELINE_SQL).fetchone()[0]:
+            conn.execute((migrations_dir() / "20270102_single_pass_pipeline.sql").read_text(encoding="utf-8"))
+        if conn.execute("""SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
+                           AND table_name='visualizations' AND column_name='revision'""").fetchone():
+            conn.execute((migrations_dir() / "20270103_original_visualization.sql").read_text(encoding="utf-8"))
         conn.execute(ddl)
     return schema

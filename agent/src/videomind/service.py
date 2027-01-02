@@ -6,11 +6,10 @@ from time import perf_counter
 from uuid import UUID
 
 from videomind.config import model_from_env
-from videomind.context.budget import Policy
+from videomind.context.tokens import Policy
 from videomind.context.builder import History
 from videomind.context.session import ToolContext, public_progress
 from videomind.core.agent import VideoAgent
-from videomind.core.reconcile import check_premise, reconcile
 from videomind.core.tools import build_tools
 from videomind.runtime.model import MeteredModel, Usage
 from videomind.runtime.observability import span, span_id, trace_id
@@ -22,7 +21,7 @@ from videomind.storage.repositories import (
     TaskRepository,
     UserRepository,
 )
-from videomind.workflow.coverage import AwaitVideo
+from videomind.workflow.readiness import AwaitVideo
 
 
 @dataclass(frozen=True)
@@ -43,25 +42,13 @@ def generate_answer(agent: VideoAgent, question: str, history: History):
     ctx = agent.context
     with record_steps(ctx.steps):
         text = agent.ask(question, memory=history)
-        if isinstance(agent, VideoAgent) and isinstance(history, History):
-            checked = check_premise(agent, history, text)
-            if checked != text:
-                agent.correction = None
-                text = checked
-            else:
-                text = reconcile(agent, history, text)
     if ctx.pinned is not None:
         if not agent.evidence:
             raise ValueError("未获取可核验的证据")
-        if len(ctx.pinned) > 1 and set(ctx.pinned) - {
-            item["video_id"] for item in agent.evidence
-        }:
-            raise ValueError("跨视频回答缺少部分视频的证据")
-    if (agent.evidence or ctx.pinned is not None) and not ctx.summaries:
-        text = ctx.partial_label() + text
+        if any(ctx.pinned.get(item["video_id"]) != item["task_id"] for item in agent.evidence):
+            raise ValueError("续答证据与原视频任务不符")
     agent.model.usage.duration_ms = round((perf_counter() - started) * 1000)
     artifacts = [
-        *([{"comparison": ctx.comparison_notes}] if ctx.comparison_notes else []),
         *agent.tool_log,
         *({"visualization_command": command} for command in getattr(ctx, "visualization_commands", [])),
         {"steps": ctx.steps, "trace_id": trace_id()},
@@ -94,6 +81,7 @@ class ChatService:
         self.model_factory = model_factory
         self.model = None
         self.submitted_task = None
+        self.problem = None
         rows = self.videos()
         self.current_video_id = next(
             (r.id for r in rows if r.current), rows[-1].id if rows else None
@@ -112,7 +100,7 @@ class ChatService:
 
     def context(self):
         return ToolContext(
-            self.conversation_id, self.current_video_id, vision=self.vision
+            self.conversation_id, self.current_video_id, vision=self.vision, problem=self.problem
         )
 
     def register(self, source: str) -> str:
@@ -164,16 +152,16 @@ class ChatService:
                 row = ctx.select()
                 if row.task_id != self.submitted_task:
                     raise ValueError("视频任务已变化，请重试")
-                if not row.coverage and row.status not in ("READY", "FAILED", "CANCELLED"):
+                if row.status not in ("READY", "FAILED", "CANCELLED"):
                     ctx.plan_on_resume = True
-                    ctx.need(row, "full")
+                    ctx.need(row)
             text, evidence, artifacts, drafts = generate_answer(agent, question, history)
             if (ctx.operation and not ctx.seen and not evidence
                     and agent.plan.mode not in ("operation", "chat", "feedback", "knowledge")
                     and ctx.current_video_id):
                 row = ctx.select()
                 if row.status not in ("READY", "FAILED", "CANCELLED"):
-                    ctx.need(row, "full")
+                    ctx.need(row)
         except AwaitVideo as wait:
             model.usage.duration_ms = round((perf_counter() - started) * 1000)
             return self._defer(question, history.version, ctx, wait, model.usage)
@@ -192,7 +180,6 @@ class ChatService:
             scope=scope,
             follow_video=focus,
             version=history.version,
-            correction=agent.correction,
             artifacts=artifacts,
             drafts=drafts,
         )
@@ -203,38 +190,33 @@ class ChatService:
         return ChatReply(turn_id, text, model.usage, evidence, artifacts)
 
     def _defer(self, question, version, ctx, wait, usage):
-        targets = ctx.touched | {wait.row.id}
-        tasks = {
-            str(r.id): str(r.task_id)
-            for r in ctx.videos()
-            if r.id in targets or str(r.id) in ctx.task_ids
-        }
-        if any(tasks.get(k) != v for k, v in ctx.task_ids.items()):
+        video = str(wait.row.id)
+        if ctx.touched - {wait.row.id} or set(ctx.task_ids) - {video}:
+            raise ValueError(ctx.single_video_notice())
+        row = ctx.select(video)
+        if row.task_id != wait.row.task_id or ctx.task_ids.get(video, str(row.task_id)) != str(row.task_id):
             raise ValueError("视频任务已变化，请重试")
-        current = str(ctx.current_video_id)
         spec = dict(
-            wait.spec,
-            tasks=tasks,
+            tasks={video: str(row.task_id)},
             vision=self.vision,
             trace_id=trace_id(),
             parent_span_id=span_id(),
-            current=current if current in tasks else str(wait.row.id),
-            needs=ctx.needs,
+            current=video,
             plan_on_resume=bool(ctx.plan_on_resume or ctx.learning),
             prior_usage=asdict(usage),
         )
         if ctx.learning_goals:
             spec["learning_goals"] = list(ctx.learning_goals)
+            spec["original_code"] = ctx.original_code
+        if ctx.problem:
+            spec["problem"] = ctx.problem
         if ctx.visualization_context:
             spec["visualization_context"] = ctx.visualization_context
         turn_id, status, created = pending.enqueue(
             self.store, version, question, wait.row, spec, steps=ctx.steps
         )
         if created:
-            label = (
-                f"「{wait.row.title}」" if len(tasks) == 1 else f"{len(tasks)} 个视频的"
-            )
-            message = f"{label}资料尚未覆盖所需范围，问题已保存，资料就绪后会自动回答。"
+            message = f"「{wait.row.title}」正在解析，问题已保存，资料就绪后会自动回答。"
         elif status == "COMPLETED":
             message = "已自动回答"
         else:
@@ -259,9 +241,3 @@ class ChatService:
         finally:
             if self.trace:
                 self.trace("[手动压缩]", model.usage.summary())
-
-    def clear_snapshot(self):
-        return self.store.clear_snapshot()
-
-    def clear(self, snapshot):
-        self.store.clear(*snapshot)

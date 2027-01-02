@@ -6,6 +6,18 @@ from uuid import UUID
 
 
 @dataclass(frozen=True)
+class SegmentDraft:
+    segment_type: str
+    start_ms: int
+    end_ms: int
+    content: str
+    confidence: float | None = None
+    frame_path: str | None = None
+    is_generated: bool = False
+    metadata: dict | None = None
+
+
+@dataclass(frozen=True)
 class SessionVideo:
     id: UUID
     title: str
@@ -13,10 +25,7 @@ class SessionVideo:
     task_id: UUID
     status: str
     current_stage: str | None
-    total_parts: int
-    completed_parts: int
     error_message: str | None
-    coverage: list
     source_type: str
     current: bool
     parse_ms: int | None = None
@@ -40,8 +49,6 @@ class TaskProgress:
     video_id: UUID
     status: str
     current_stage: str | None
-    total_parts: int
-    completed_parts: int
     updated_at: datetime
 
 
@@ -56,5 +63,4 @@ class TaskDetails:
     source: str
     source_type: str
     media_path: str | None
-    config_fingerprint: str
     trace_id: UUID | None = None

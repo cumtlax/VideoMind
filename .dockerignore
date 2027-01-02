@@ -1,7 +1,7 @@
 # Only ship the source files required by the two image targets.
 **
 !pyproject.toml
-!database/init.sql
+!database/**/*.sql
 !uv.lock
 !scripts/manage.py
 !worker.py
@@ -12,6 +12,7 @@ backend/tests/
 !deploy/entry.py
 !deploy/nginx.conf
 !frontend/package.json
+!frontend/runtime.mjs
 !frontend/package-lock.json
 !frontend/index.html
 !frontend/tsconfig.json

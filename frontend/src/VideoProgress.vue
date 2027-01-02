@@ -27,18 +27,12 @@ const ready = computed(() => video.status === 'READY')
 const warning = computed(() => ready.value && !!video.error_message)
 const paused = computed(() => video.status === 'PAUSED')
 const canPause = computed(() =>
-  ['PENDING', 'PROCESSING', 'PARTIAL', 'RETRYING'].includes(video.status),
+  ['PENDING', 'PROCESSING', 'RETRYING'].includes(video.status),
 )
 const label = computed(
   () => warning.value ? '部分资料不完整' : states[video.status] || stageNames[video.current_stage || ''] || '正在处理视频',
 )
-const percent = computed(() =>
-  ready.value
-    ? 100
-    : video.total_parts > 0
-      ? Math.max(0, Math.min(100, Math.floor((1000 * video.completed_parts) / video.total_parts) / 10))
-      : null,
-)
+const percent = computed(() => (ready.value ? 100 : null))
 function parseDuration(ms: number) {
   if (ms < 1000) return Math.max(0, Math.round(ms)) + ' 毫秒'
   const seconds = Math.round(ms / 1000)
@@ -109,14 +103,6 @@ async function control(action: 'pause' | 'resume') {
     <small v-else-if="video.status === 'FAILED'" class="error" role="alert">
       {{ video.error_message || '解析失败，请检查视频来源后重新提交。' }}
     </small>
-    <small v-if="video.total_parts && !ready"
-      >已完成 {{ video.completed_parts }} / {{ video.total_parts }} 段<span
-        v-if="video.status === 'PARTIAL'"
-      >
-        · 可提问已解析部分</span
-      ></small
-    >
-    <small v-else-if="!ready && !paused && !failed">等待确定总分段数</small>
   </section>
 </template>
 <style scoped>

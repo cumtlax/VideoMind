@@ -3,7 +3,7 @@ import { api, ApiError, type Step, type Video, type AskTarget, type AskContext, 
 
 type VideoUpdate = Pick<
   Video,
-  'status' | 'task_id' | 'total_parts' | 'completed_parts' | 'current_stage'
+  'status' | 'task_id' | 'current_stage'
 > & { video_id: string; error?: string | null }
 
 // 按空行拼合事件。UTF-8 字符和换行都可能跨数据块。

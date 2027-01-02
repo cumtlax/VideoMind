@@ -67,5 +67,5 @@ class AliyunRetrievalTests(unittest.TestCase):
             self.assertEqual(result.hits[0][-1], api.call_args.args[2]["documents"][1])
             api.return_value = {"results":[{"index":0},{"index":0}]}
             result = search(rows, "水果", expand=False)
-            self.assertIn("特征排序", result.status)
+            self.assertIn("融合排序", result.status)
             self.assertEqual(len(result.hits), 2)

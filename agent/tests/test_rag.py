@@ -5,17 +5,17 @@ from uuid import uuid4
 
 from videomind.context.session import ToolContext
 from videomind.core.tools import build_tools
+from videomind.rag.embedding import IndexService
 from videomind.rag.hybrid import search
-from videomind.rag.rerank import fuse
+from videomind.rag.retrieval import fuse
 from videomind.storage.database import initialize
+from videomind.storage.models import SegmentDraft
 from videomind.storage.repositories import (
     ConversationRepository,
-    PartRepository,
     SegmentRepository,
     TaskRepository,
     UserRepository,
 )
-from videomind.workflow.index import IndexService
 
 
 class TopicTests(unittest.TestCase):
@@ -24,31 +24,21 @@ class TopicTests(unittest.TestCase):
                      for i, text in enumerate(["先讲普通队列。", "普通队列按到达顺序。", "空时返回负一。",
                                                "下一题。", "优先队列按优先级。", "优先队列空时返回零。"])]
 
-    def test_spoken_negative_is_not_positive(self):
-        from videomind.core.claims import check_numbers
-
-        check_numbers("返回 -1", ["返回负1"])
-        check_numbers("返回负一", ["返回 -1"])
-        with self.assertRaises(ValueError):
-            check_numbers("返回1", ["返回负1"])
-
-    def test_topic_before_rerank_and_expansion(self):
-        from videomind.video.boundaries import topic_window
-
-        self.assertEqual(topic_window(self.rows, "普通队列"), self.rows[:3])
-        self.assertEqual(topic_window(self.rows, "优先队列"), self.rows[3:])
-        self.assertIsNone(topic_window(self.rows, "队列"))
-        self.assertIsNone(topic_window(self.rows, "无关术语"))
-        self.assertIsNone(topic_window(self.rows[:3], "普通队列"))
-
-    def test_topic_filter_does_not_hide_transition_in_location_question(self):
-        ctx = ToolContext(uuid4(), topic="普通队列")
+    def test_model_can_retrieve_both_sides_of_topic_change(self):
+        ctx = ToolContext(uuid4())
         with patch("videomind.context.session.SegmentRepository.evidence", return_value=self.rows), patch(
             "videomind.context.session.search", return_value=None
         ) as search_mock:
-            for locate, expected in [(False, self.rows[:3]), (True, self.rows)]:
+            for locate in (False, True):
                 ctx.lookup(ctx.conversation_id, uuid4(), 0, None, "", "返回", locate=locate)
-                self.assertEqual(search_mock.call_args.args[0], expected)
+                self.assertEqual(search_mock.call_args.args[0], self.rows)
+
+    def test_neighbor_expansion_does_not_cut_at_a_keyword(self):
+        from videomind.rag.retrieval import with_neighbors
+
+        hits = with_neighbors([self.rows[1]], self.rows, query="普通队列")
+        self.assertIn(self.rows[2], hits)
+        self.assertTrue(any(r in hits for r in self.rows[3:]))
 
 
 class RankingTests(unittest.TestCase):
@@ -125,23 +115,21 @@ class PgvectorTests(unittest.TestCase):
         self.video, self.task, _ = TaskRepository().register(
             self.session, str(uuid4()), "LOCAL", "课程", "config"
         )
-        part = PartRepository().create(self.task, self.video, 0, 0, 60000, status="READY")
-        for i, (kind, text) in enumerate(
-            [
-                ("SUBTITLE", "空值缓存 60 秒。"),
-                ("OCR", "Excel 数据透视表"),
-                ("FRAME_DESCRIPTION", "一只金毛犬在海边奔跑"),
-                ("ASR", "今天学习量子力学"),
-            ]
-        ):
-            SegmentRepository().create(self.video, kind, i * 10000, i * 10000 + 1000, text, part_id=part)
+        SegmentRepository().write_batch(self.video, self.task, [
+            SegmentDraft("SUBTITLE", 0, 1000, "空值缓存 60 秒。"),
+            SegmentDraft("OCR", 10000, 11000, "Excel 数据透视表"),
+            SegmentDraft("FRAME_DESCRIPTION", 20000, 21000, "一只金毛犬在海边奔跑"),
+            SegmentDraft("ASR", 30000, 31000, "今天学习量子力学"),
+        ])
+        TaskRepository().update(self.task, status="READY")
         self.rows = SegmentRepository().evidence(self.session, self.task)
 
     def test_summary_includes_only_background_visual_samples(self):
         repo = SegmentRepository()
-        part = repo.part_for_time(self.task, 30000)
-        repo.create(self.video, "FRAME_DESCRIPTION", 31000, 31001, "自动采样", part_id=part,
-                    is_generated=True, metadata={"sample":"no_speech"})
+        repo.write_batch(self.video, self.task, [
+            SegmentDraft("FRAME_DESCRIPTION", 31000, 31001, "自动采样",
+                         is_generated=True, metadata={"sample": "no_speech"})
+        ])
         self.assertEqual(len(repo.transcript(self.session,self.task)),2)
         rows = repo.transcript(self.session,self.task,include_visual=True)
         self.assertEqual([r[1] for r in rows],["SUBTITLE","ASR","FRAME_DESCRIPTION"])

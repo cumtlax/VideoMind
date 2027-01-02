@@ -3,7 +3,6 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, StringConstraints
-from videomind.generation.visualization import Visualization
 
 from .chat import UsageResponse
 from .learning import LearningArtifactRef
@@ -31,7 +30,6 @@ class Message(BaseModel):
     trace_id: str | None = None
     usage: UsageResponse | None = None
     evidence: list
-    visualizations: list[Visualization]
     learning_artifacts: list[LearningArtifactRef] = []
     tools: list[dict]
     steps: list[dict]
@@ -53,8 +51,6 @@ class Video(BaseModel):
     task_id: UUID
     source_type: str
     current_stage: str | None
-    total_parts: int
-    completed_parts: int
     parse_ms: int | None = None
     bili_page: int | None = None
     source: str | None = None

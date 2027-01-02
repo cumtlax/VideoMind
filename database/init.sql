@@ -43,13 +43,9 @@ CREATE TABLE IF NOT EXISTS video_tasks (
     video_id UUID NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
     conversation_id UUID REFERENCES conversations(id) ON DELETE SET NULL,
     status TEXT NOT NULL CHECK (status IN
-        ('PENDING', 'PROCESSING', 'PARTIAL', 'RETRYING', 'PAUSED', 'READY', 'FAILED', 'CANCELLED')),
+        ('PENDING', 'PROCESSING', 'RETRYING', 'PAUSED', 'READY', 'FAILED', 'CANCELLED')),
     current_stage TEXT,
-    target_start_ms BIGINT CHECK (target_start_ms IS NULL OR target_start_ms >= 0),
-    target_end_ms BIGINT CHECK (target_end_ms IS NULL OR target_end_ms >= target_start_ms),
     config_fingerprint TEXT NOT NULL,
-    total_parts INTEGER NOT NULL DEFAULT 0 CHECK (total_parts >= 0),
-    completed_parts INTEGER NOT NULL DEFAULT 0 CHECK (completed_parts >= 0),
     generation INTEGER NOT NULL DEFAULT 1 CHECK (generation > 0),
     delivery_state TEXT NOT NULL DEFAULT 'PENDING',
     next_retry_at TIMESTAMPTZ,
@@ -64,28 +60,10 @@ CREATE INDEX IF NOT EXISTS video_tasks_video_status
 CREATE INDEX IF NOT EXISTS video_tasks_delivery
     ON video_tasks(delivery_state, next_retry_at);
 
-CREATE TABLE IF NOT EXISTS video_parts (
-    id UUID PRIMARY KEY,
-    task_id UUID NOT NULL REFERENCES video_tasks(id) ON DELETE CASCADE,
-    video_id UUID NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
-    part_number INTEGER NOT NULL CHECK (part_number >= 0),
-    start_ms BIGINT NOT NULL CHECK (start_ms >= 0),
-    end_ms BIGINT NOT NULL CHECK (end_ms > start_ms),
-    status TEXT NOT NULL CHECK (status IN
-        ('PENDING', 'PROCESSING', 'PARTIAL', 'READY', 'FAILED', 'CANCELLED')),
-    error_message TEXT,
-    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE(task_id, part_number)
-);
-CREATE INDEX IF NOT EXISTS video_parts_video_time
-    ON video_parts(video_id, start_ms, end_ms);
-
 CREATE TABLE IF NOT EXISTS video_segments (
     id UUID PRIMARY KEY,
     video_id UUID NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
-    part_id UUID REFERENCES video_parts(id) ON DELETE SET NULL,
+    task_id UUID NOT NULL REFERENCES video_tasks(id) ON DELETE CASCADE,
     segment_type TEXT NOT NULL CHECK (segment_type IN
         ('SUBTITLE', 'ASR', 'OCR', 'FRAME_DESCRIPTION', 'VIDEO_METADATA', 'SUMMARY')),
     source_start_ms BIGINT NOT NULL CHECK (source_start_ms >= 0),
@@ -94,7 +72,6 @@ CREATE TABLE IF NOT EXISTS video_segments (
     frame_path TEXT,
     confidence REAL CHECK (confidence IS NULL OR confidence BETWEEN 0 AND 1),
     is_generated BOOLEAN NOT NULL DEFAULT FALSE,
-    parent_part_id UUID REFERENCES video_parts(id) ON DELETE SET NULL,
     metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CHECK (length(content)>0)
@@ -104,8 +81,8 @@ CREATE TABLE IF NOT EXISTS video_segments (
 CREATE OR REPLACE FUNCTION segment_digest(text) RETURNS bytea
     LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE SET search_path = pg_catalog
     AS $$ SELECT sha256(convert_to($1, 'UTF8')) $$;
-CREATE UNIQUE INDEX IF NOT EXISTS segments_per_part_digest ON video_segments
-    (video_id,part_id,segment_type,source_start_ms,source_end_ms,segment_digest(content));
+CREATE UNIQUE INDEX IF NOT EXISTS segments_task_digest ON video_segments
+    (video_id,task_id,segment_type,source_start_ms,source_end_ms,segment_digest(content));
 CREATE INDEX IF NOT EXISTS video_segments_video_time
     ON video_segments(video_id, source_start_ms, source_end_ms);
 CREATE INDEX IF NOT EXISTS video_segments_type
@@ -128,7 +105,6 @@ CREATE TABLE IF NOT EXISTS messages (
     id UUID PRIMARY KEY,
     turn_id UUID,
     scope UUID[] NOT NULL DEFAULT ARRAY[]::uuid[],
-    corrected_by UUID,
     invalidated BOOLEAN NOT NULL DEFAULT FALSE,
     summary_sources UUID[],
     memory_vector public.vector,
@@ -143,10 +119,7 @@ CREATE TABLE IF NOT EXISTS messages (
     content TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'COMPLETED' CHECK (status IN
         ('WAITING_FOR_VIDEO', 'READY_TO_RUN', 'RUNNING', 'COMPLETED', 'FAILED')),
-    requested_start_ms BIGINT CHECK (requested_start_ms IS NULL OR requested_start_ms >= 0),
-    requested_end_ms BIGINT CHECK
-        (requested_end_ms IS NULL OR requested_end_ms >= requested_start_ms),
-    required_coverage JSONB NOT NULL DEFAULT '{}'::jsonb,
+    request_spec JSONB NOT NULL DEFAULT '{}'::jsonb,
     evidence JSONB NOT NULL DEFAULT '[]'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -169,53 +142,19 @@ CREATE TABLE IF NOT EXISTS file_cleanup (
     retry_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- 学习产物：算法案例、演示版本与学习笔记。会话删除时级联清理。
-CREATE TABLE IF NOT EXISTS algorithm_examples (
-    id UUID PRIMARY KEY,
-    conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-    video_id UUID REFERENCES videos(id) ON DELETE SET NULL,
-    task_id UUID REFERENCES video_tasks(id) ON DELETE SET NULL,
-    algorithm TEXT NOT NULL,
-    variant TEXT NOT NULL,
-    language TEXT NOT NULL DEFAULT 'python',
-    input_data JSONB NOT NULL DEFAULT '{}'::jsonb,
-    code TEXT,
-    code_status TEXT NOT NULL DEFAULT 'template',
-    field_sources JSONB NOT NULL DEFAULT '{}'::jsonb,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS algorithm_examples_conversation
-    ON algorithm_examples(conversation_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS algorithm_examples_task ON algorithm_examples(task_id);
-
 CREATE TABLE IF NOT EXISTS visualizations (
-    visualization_id UUID NOT NULL,
-    revision INTEGER NOT NULL CHECK (revision > 0),
+    visualization_id UUID PRIMARY KEY,
     conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-    example_id UUID REFERENCES algorithm_examples(id) ON DELETE SET NULL,
     turn_id UUID,
     artifact_slot TEXT NOT NULL DEFAULT 'demo',
-    request_id TEXT NOT NULL,
-    base_revision INTEGER CHECK (base_revision IS NULL OR base_revision > 0),
     title TEXT,
     source_label TEXT,
     source_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
-    spec JSONB NOT NULL,
-    engine_version TEXT NOT NULL,
-    code JSONB NOT NULL,
     trace JSONB NOT NULL,
-    result JSONB,
-    total_steps INTEGER NOT NULL CHECK (total_steps >= 0),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (visualization_id, revision)
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
--- 首版产物按会话、轮次和插槽唯一；改例修订不争用该槽。
 CREATE UNIQUE INDEX IF NOT EXISTS visualizations_first_slot
-    ON visualizations(conversation_id, turn_id, artifact_slot)
-    WHERE revision = 1 AND turn_id IS NOT NULL;
--- 改例按请求编号幂等。
-CREATE UNIQUE INDEX IF NOT EXISTS visualizations_request
-    ON visualizations(conversation_id, visualization_id, request_id);
+    ON visualizations(conversation_id, turn_id, artifact_slot) WHERE turn_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS visualizations_conversation
     ON visualizations(conversation_id, created_at DESC);
 

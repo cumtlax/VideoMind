@@ -8,21 +8,17 @@ from hashlib import sha256
 from pathlib import Path
 from statistics import mean
 
-from videomind.config import load_environment, model_from_env
-from videomind.rag.embedding import model_id
+from videomind.config import load_environment
+from videomind.rag.embedding import IndexService, model_id
 from videomind.rag.hybrid import search
-from videomind.rag.rewrite import rewriter
-from videomind.runtime.model import MeteredModel, Usage
-from videomind.runtime.telemetry import capture
+from videomind.storage.models import SegmentDraft
 from videomind.storage.repositories import (
     ConversationRepository,
-    PartRepository,
     SegmentRepository,
     TaskRepository,
     UserRepository,
 )
 from videomind.video.media import read_srt
-from videomind.workflow.index import IndexService
 
 from evaluation.workspace import isolated_database
 
@@ -46,11 +42,11 @@ def metrics(ranking, relevant):
 
 def blended(scores):
     totals = {}
-    for channel, weight in (("lexical", scores["lexical_weight"]), ("semantic", 1)):
+    for channel in ("lexical", "semantic"):
         values = scores[channel]
         peak = max(values.values(), default=1)
         for sid, value in values.items():
-            totals[sid] = totals.get(sid, 0) + weight * value / peak
+            totals[sid] = totals.get(sid, 0) + value / peak
     return sorted(totals, key=totals.get, reverse=True)
 
 
@@ -70,12 +66,9 @@ def relevant_ids(rows, windows):
     return hits
 
 
-def evaluate(rows, item, rewrite=None):
+def evaluate(rows, item):
     scores = {}
-    with capture() as events:
-        result = search(
-            rows, item["query"], expand=False, scores=scores, rewrite=rewrite
-        )
+    result = search(rows, item["query"], expand=False, scores=scores)
     if scores["indexed"] != len(rows):
         raise ValueError("向量缺失，不能用降级结果代替消融")
     ranking = {
@@ -84,17 +77,12 @@ def evaluate(rows, item, rewrite=None):
         "filtered": result.ranks["pgvector"],
         "blend": blended(scores),
         "RRF": result.ranks["RRF"],
-        "original": result.ranks.get("原查询", result.ranks["重排序"]),
-        "fixed": scores.get("fixed", result.ranks["重排序"]),
-        "cross_fusion": result.ranks.get("跨语言融合") or result.ranks["重排序"],
         "rerank": result.ranks["重排序"],
     }
     relevant = relevant_ids(rows, item["windows"])
     positions = {sid: i for i, (sid, *_) in enumerate(rows, 1)}
     return {
         "query": item["query"],
-        "rewrite": scores.get("rewrite"),
-        "calls": [e for e in events if e["kind"] == "model"],
         "windows": item["windows"],
         "relevant": sorted(positions[x] for x in relevant),
         "ranks": {k: [positions[x] for x in v[:5]] for k, v in ranking.items()},
@@ -124,30 +112,17 @@ def corpus(path):
     video, task, _ = TaskRepository().register(
         cid, str(path), "LOCAL", path.stem, "evaluation"
     )
-    part = PartRepository().create(
-        task, video, 0, 0, round(max(c.end for c in cues) * 1000), status="READY"
-    )
     records = [
-        (
-            "SUBTITLE",
-            round(c.start * 1000),
-            round(c.end * 1000),
-            c.text,
-            None,
-            None,
-            False,
-            None,
-            {},
-            None,
-        )
+        SegmentDraft("SUBTITLE", round(c.start * 1000), round(c.end * 1000), c.text)
         for c in cues
     ]
     repo = SegmentRepository()
-    ids = repo.write_batch(video, part, records)
+    ids = repo.write_batch(video, task, records)
+    TaskRepository().update(task, status="READY")
     if len(set(ids)) != len(ids):
         raise ValueError("存在重复字幕，请先去重")
     IndexService().index(ids, [c.text for c in cues])
-    return [(sid, *record[:4]) for sid, record in zip(ids, records, strict=True)]
+    return [(sid, r.segment_type, r.start_ms, r.end_ms, r.content) for sid, r in zip(ids, records, strict=True)]
 
 
 def breakdown(results):
@@ -168,19 +143,6 @@ def markdown(report):
         "标签与片段按时间重叠匹配。正例按查询取平均，负例单列空召回率。",
         "",
     ]
-    if report.get("rewrite_model"):
-        queries = [q for data in report["sets"].values() for q in data["queries"]]
-        calls = [call for q in queries for call in q["calls"]]
-        tokens = sum(
-            c.get("input_tokens", 0) + c.get("output_tokens", 0) for c in calls
-        )
-        valid = sum(bool(q["rewrite"]) for q in queries)
-        lines.extend(
-            [
-                f"改写模型 `{report['rewrite_model']}` · 调用 {len(calls)} 次 · 有效改写 {valid} 次 · 已上报 {tokens} tokens",
-                "",
-            ]
-        )
     for group, data in report["groups"].items():
         lines.extend(
             [
@@ -211,10 +173,9 @@ def markdown(report):
     return "\n".join(lines) + "\n"
 
 
-def run(manifest, model=None):
+def run(manifest):
     report = {
         "model": model_id(),
-        "rewrite_model": getattr(model, "model_name", None),
         "sets": {},
     }
     all_results = []
@@ -231,10 +192,7 @@ def run(manifest, model=None):
         ) != len(labels):
             raise ValueError(f"{name} 存在空查询或重复查询")
         rows = corpus(path)
-        results = []
-        for t in labels:
-            rewrite = rewriter(MeteredModel(model, Usage())) if model else None
-            results.append(evaluate(rows, t, rewrite))
+        results = [evaluate(rows, t) for t in labels]
         all_results.extend(results)
         for record in results:
             query_lang = "zh" if re.search("[一-鿿]", record["query"]) else "en"
@@ -257,17 +215,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument(
-        "--rewrite",
-        action="store_true",
-        help="使用主模型改写中文查英文的查询，产生 API 费用",
-    )
     args = parser.parse_args()
     if args.out.suffix != ".json":
         parser.error("--out 需要 .json 文件名")
     load_environment()
     with isolated_database():
-        result = run(args.manifest, model_from_env() if args.rewrite else None)
+        result = run(args.manifest)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(
         json.dumps(result, ensure_ascii=False, indent=2), encoding="utf8"

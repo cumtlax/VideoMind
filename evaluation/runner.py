@@ -22,7 +22,7 @@ from videomind.service import ChatService
 from videomind.storage import cache
 from videomind.storage.database import use_database
 from videomind.video.media import stamp
-from videomind.video.segments import atomic_write
+from videomind.utils import atomic_write
 
 from .sources import load_video
 from .workspace import attach, isolated_database, prepare

@@ -1,0 +1,449 @@
+{
+  "schema_version": 2,
+  "engine_version": "wasm-v1",
+  "algorithm": "环形链表 II · 快慢指针法（LeetCode 142）找环入口演示",
+  "variant": "graph",
+  "spec": {
+    "algorithm": "环形链表 II · 快慢指针法（LeetCode 142）找环入口演示",
+    "variant": "graph",
+    "input": {
+      "example": "环形链表 II，head = [3,2,0,-4], pos = 1。slow 走一步 fast 走两步，相遇后重置一个指针到 head，两个各走一步找到入口。"
+    }
+  },
+  "code": {
+    "language": "pseudocode",
+    "ref": "AI",
+    "text": "slow = head\nfast = head\nwhile fast != null and fast.next != null:\n    slow = slow.next\n    fast = fast.next.next\n    if slow == fast:\n        slow = head\n        while slow != fast:\n            slow = slow.next\n            fast = fast.next\n        return slow\nreturn null",
+    "lines": {
+      "1": 1,
+      "2": 2,
+      "3": 3,
+      "4": 4,
+      "5": 5,
+      "6": 6,
+      "7": 7,
+      "8": 8,
+      "9": 9,
+      "10": 10,
+      "11": 11,
+      "12": 12
+    }
+  },
+  "frames": [
+    {
+      "index": 0,
+      "event": "init",
+      "line_id": "1",
+      "variables": {
+        "slow": 0,
+        "fast": 0
+      },
+      "description": "初始化：slow 和 fast 都指向 head，即下标 0（值 3）。",
+      "graph": {
+        "layout": "linear",
+        "nodes": [
+          {
+            "id": "0",
+            "label": "3"
+          },
+          {
+            "id": "1",
+            "label": "2"
+          },
+          {
+            "id": "2",
+            "label": "0"
+          },
+          {
+            "id": "3",
+            "label": "-4"
+          }
+        ],
+        "edges": [
+          {
+            "from": "0",
+            "to": "1"
+          },
+          {
+            "from": "1",
+            "to": "2"
+          },
+          {
+            "from": "2",
+            "to": "3"
+          },
+          {
+            "from": "3",
+            "to": "1"
+          }
+        ],
+        "pointers": [
+          {
+            "name": "slow",
+            "node": "0"
+          },
+          {
+            "name": "fast",
+            "node": "0"
+          }
+        ]
+      }
+    },
+    {
+      "index": 1,
+      "event": "advance",
+      "line_id": "4",
+      "variables": {
+        "slow": 1,
+        "fast": 2
+      },
+      "description": "第 1 轮：slow 从 0 走 1 步到 1（值 2）；fast 从 0 走 2 步，经 1 到 2（值 0）。未相遇。",
+      "graph": {
+        "layout": "linear",
+        "nodes": [
+          {
+            "id": "0",
+            "label": "3"
+          },
+          {
+            "id": "1",
+            "label": "2"
+          },
+          {
+            "id": "2",
+            "label": "0"
+          },
+          {
+            "id": "3",
+            "label": "-4"
+          }
+        ],
+        "edges": [
+          {
+            "from": "0",
+            "to": "1"
+          },
+          {
+            "from": "1",
+            "to": "2"
+          },
+          {
+            "from": "2",
+            "to": "3"
+          },
+          {
+            "from": "3",
+            "to": "1"
+          }
+        ],
+        "pointers": [
+          {
+            "name": "slow",
+            "node": "1"
+          },
+          {
+            "name": "fast",
+            "node": "2"
+          }
+        ]
+      }
+    },
+    {
+      "index": 2,
+      "event": "advance",
+      "line_id": "4",
+      "variables": {
+        "slow": 2,
+        "fast": 1
+      },
+      "description": "第 2 轮：slow 从 1 走 1 步到 2（值 0）；fast 从 2 走 2 步，经 3 到 1（值 2）。未相遇。",
+      "graph": {
+        "layout": "linear",
+        "nodes": [
+          {
+            "id": "0",
+            "label": "3"
+          },
+          {
+            "id": "1",
+            "label": "2"
+          },
+          {
+            "id": "2",
+            "label": "0"
+          },
+          {
+            "id": "3",
+            "label": "-4"
+          }
+        ],
+        "edges": [
+          {
+            "from": "0",
+            "to": "1"
+          },
+          {
+            "from": "1",
+            "to": "2"
+          },
+          {
+            "from": "2",
+            "to": "3"
+          },
+          {
+            "from": "3",
+            "to": "1"
+          }
+        ],
+        "pointers": [
+          {
+            "name": "slow",
+            "node": "2"
+          },
+          {
+            "name": "fast",
+            "node": "1"
+          }
+        ]
+      }
+    },
+    {
+      "index": 3,
+      "event": "advance",
+      "line_id": "4",
+      "variables": {
+        "slow": 3,
+        "fast": 3
+      },
+      "description": "第 3 轮：slow 从 2 走 1 步到 3（值 -4）；fast 从 1 走 2 步，经 2 到 3（值 -4）。slow 与 fast 在下标 3 相遇。",
+      "graph": {
+        "layout": "linear",
+        "nodes": [
+          {
+            "id": "0",
+            "label": "3"
+          },
+          {
+            "id": "1",
+            "label": "2"
+          },
+          {
+            "id": "2",
+            "label": "0"
+          },
+          {
+            "id": "3",
+            "label": "-4"
+          }
+        ],
+        "edges": [
+          {
+            "from": "0",
+            "to": "1"
+          },
+          {
+            "from": "1",
+            "to": "2"
+          },
+          {
+            "from": "2",
+            "to": "3"
+          },
+          {
+            "from": "3",
+            "to": "1"
+          }
+        ],
+        "pointers": [
+          {
+            "name": "slow",
+            "node": "3"
+          },
+          {
+            "name": "fast",
+            "node": "3"
+          }
+        ]
+      }
+    },
+    {
+      "index": 4,
+      "event": "reset",
+      "line_id": "7",
+      "variables": {
+        "slow": 0,
+        "fast": 3
+      },
+      "description": "相遇后重置：slow 回到 head，即下标 0（值 3）；fast 保持在下标 3（值 -4）。",
+      "graph": {
+        "layout": "linear",
+        "nodes": [
+          {
+            "id": "0",
+            "label": "3"
+          },
+          {
+            "id": "1",
+            "label": "2"
+          },
+          {
+            "id": "2",
+            "label": "0"
+          },
+          {
+            "id": "3",
+            "label": "-4"
+          }
+        ],
+        "edges": [
+          {
+            "from": "0",
+            "to": "1"
+          },
+          {
+            "from": "1",
+            "to": "2"
+          },
+          {
+            "from": "2",
+            "to": "3"
+          },
+          {
+            "from": "3",
+            "to": "1"
+          }
+        ],
+        "pointers": [
+          {
+            "name": "slow",
+            "node": "0"
+          },
+          {
+            "name": "fast",
+            "node": "3"
+          }
+        ]
+      }
+    },
+    {
+      "index": 5,
+      "event": "advance",
+      "line_id": "9",
+      "variables": {
+        "slow": 1,
+        "fast": 1
+      },
+      "description": "第 1 轮：slow 从 0 走 1 步到 1（值 2）；fast 从 3 走 1 步到 1（值 2）。两者在下标 1 相遇。",
+      "graph": {
+        "layout": "linear",
+        "nodes": [
+          {
+            "id": "0",
+            "label": "3"
+          },
+          {
+            "id": "1",
+            "label": "2"
+          },
+          {
+            "id": "2",
+            "label": "0"
+          },
+          {
+            "id": "3",
+            "label": "-4"
+          }
+        ],
+        "edges": [
+          {
+            "from": "0",
+            "to": "1"
+          },
+          {
+            "from": "1",
+            "to": "2"
+          },
+          {
+            "from": "2",
+            "to": "3"
+          },
+          {
+            "from": "3",
+            "to": "1"
+          }
+        ],
+        "pointers": [
+          {
+            "name": "slow",
+            "node": "1"
+          },
+          {
+            "name": "fast",
+            "node": "1"
+          }
+        ]
+      }
+    },
+    {
+      "index": 6,
+      "event": "return",
+      "line_id": "11",
+      "variables": {
+        "slow": 1,
+        "fast": 1
+      },
+      "description": "slow 与 fast 在下标 1 相遇，返回该节点作为环入口（值 2）。",
+      "graph": {
+        "layout": "linear",
+        "nodes": [
+          {
+            "id": "0",
+            "label": "3"
+          },
+          {
+            "id": "1",
+            "label": "2"
+          },
+          {
+            "id": "2",
+            "label": "0"
+          },
+          {
+            "id": "3",
+            "label": "-4"
+          }
+        ],
+        "edges": [
+          {
+            "from": "0",
+            "to": "1"
+          },
+          {
+            "from": "1",
+            "to": "2"
+          },
+          {
+            "from": "2",
+            "to": "3"
+          },
+          {
+            "from": "3",
+            "to": "1"
+          }
+        ],
+        "pointers": [
+          {
+            "name": "slow",
+            "node": "1"
+          },
+          {
+            "name": "fast",
+            "node": "1"
+          }
+        ]
+      }
+    }
+  ],
+  "result": "环入口节点为下标 1（值 2）",
+  "total_steps": 6
+}

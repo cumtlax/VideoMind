@@ -82,8 +82,8 @@ class Workspace:
         with connection() as db, db.cursor(row_factory=dict_row) as cur:
             rows = cur.execute(
                 """SELECT m.id,m.turn_id,m.role,m.content,m.status,m.created_at,m.evidence,m.artifacts,
-                          m.task_id, m.required_coverage->'tasks' AS targets,
-                          m.required_coverage->>'trace_id' AS trace_id, t.status AS upload_status,
+                          m.task_id, m.request_spec->'tasks' AS targets,
+                          m.request_spec->>'trace_id' AS trace_id, t.status AS upload_status,
                           m.video_id
                    FROM messages m JOIN conversations c ON c.id=m.conversation_id
                    LEFT JOIN video_tasks t ON t.id=m.task_id AND t.conversation_id=c.id
@@ -133,8 +133,8 @@ class Workspace:
         with connection() as db, db.cursor(row_factory=dict_row) as cur:
             return cur.execute(
                 """SELECT v.id AS video_id,v.source_type,v.title,
-                          v.duration_ms,t.id AS task_id,t.status,t.current_stage,t.total_parts,
-                          t.completed_parts,t.error_message,t.created_at,t.updated_at,
+                          v.duration_ms,t.id AS task_id,t.status,t.current_stage,
+                          t.error_message,t.created_at,t.updated_at,
                           """ + PARSE_MS_SQL + """
                    FROM videos v JOIN video_tasks t ON t.video_id=v.id
                    JOIN conversations c ON c.id=t.conversation_id
@@ -150,7 +150,7 @@ class Workspace:
                 """WITH latest AS (
                        SELECT DISTINCT ON (v.id) v.id AS video_id,v.title,v.source_type,
                               v.duration_ms,t.id AS task_id,t.status,t.current_stage,
-                              t.total_parts,t.completed_parts,t.error_message,t.created_at,t.updated_at,
+                              t.error_message,t.created_at,t.updated_at,
                               """ + PARSE_MS_SQL + """
                        FROM videos v JOIN video_tasks t ON t.video_id=v.id
                        JOIN conversations c ON c.id=t.conversation_id
@@ -168,7 +168,7 @@ class Workspace:
                    FROM videos v, conversations c
                    WHERE t.id=%s AND t.video_id=%s AND v.id=t.video_id AND c.id=t.conversation_id
                      AND v.owner_id=%s AND c.user_id=%s
-                     AND t.status IN ('PENDING','RETRYING','PARTIAL','PAUSED')""",
+                     AND t.status IN ('PENDING','RETRYING','PAUSED')""",
                 (task_id, video_id, self.owner, self.owner),
             )
             return updated.rowcount == 1
@@ -181,7 +181,7 @@ class Workspace:
                    FROM videos v, conversations c
                    WHERE t.id=%s AND t.video_id=%s AND v.id=t.video_id AND c.id=t.conversation_id
                      AND v.owner_id=%s AND c.user_id=%s
-                     AND t.status IN ('PENDING','PROCESSING','PARTIAL','RETRYING')""",
+                     AND t.status IN ('PENDING','PROCESSING','RETRYING')""",
                 (task_id, video_id, self.owner, self.owner),
             )
             return updated.rowcount == 1

@@ -198,15 +198,15 @@ onMounted(() => {
       <div class="poster">
         <strong class="wordmark"><span class="logo"></span>VideoMind</strong>
         <div class="poster-copy">
-          <span>视频分析助手</span>
-          <h1>从一段视频，<br />到一次深入对话。</h1>
+          <span>算法视频学习助手</span>
+          <h1>看算法视频，<br />跟着例子走一遍。</h1>
         </div>
         <div class="timeline"><span>00:24</span><i></i><span>01:32</span></div>
       </div>
       <section class="auth-panel">
         <strong class="wordmark"><span class="logo"></span>VideoMind</strong>
         <h2>{{ register ? '创建账户' : '欢迎回来' }}</h2>
-        <p>{{ register ? '注册后即可开始分析视频。' : '登录 VideoMind，继续你的对话。' }}</p>
+        <p>{{ register ? '注册后即可上传视频或粘贴 B 站链接。' : '登录 VideoMind，继续学习。' }}</p>
         <form method="post" class="auth-form" @submit.prevent="enter()">
           <div class="field">
             <label for="username">用户名</label>
@@ -259,7 +259,11 @@ onMounted(() => {
   <main v-else class="workspace" :class="{ 'aside-collapsed': collapsed }">
     <div v-if="active && !booted" class="boot-mask" aria-busy="true"></div>
     <button v-if="drawer" class="shade" aria-label="收起侧栏" @click="drawer = false"></button>
-    <aside v-if="!collapsed || drawer" :class="{ drawer }">
+    <aside
+      :class="{ drawer }"
+      :inert="collapsed && !drawer ? true : undefined"
+      :aria-hidden="collapsed && !drawer ? 'true' : undefined"
+    >
       <strong class="wordmark"
         ><span class="logo"></span>VideoMind<button
           class="collapse"

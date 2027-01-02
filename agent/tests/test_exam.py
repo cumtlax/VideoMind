@@ -64,12 +64,9 @@ class ExamTests(unittest.TestCase):
 
     def test_summary_needs_evidence_across_timeline(self):
         refs = video(self.root, "01", 150).evidence
-        for r in refs.values():
-            r["text"] = "内容" * 450
         job = Job("all", {"q": "summary"}, refs)
-        self.assertEqual(len(job.visible()), 100)
-        missing = next(k for k in refs if k not in job.visible())
-        for ids in ([missing, "01S0150"], ["01S0001"]):
+        self.assertTrue(all(key in job.prompt() for key in refs))
+        for ids in (["01S9999", "01S0150"], ["01S0001"]):
             with self.assertRaises(ValueError):
                 job.validate(json.dumps({"q": [dict(turn(ids=ids), points=["开头", "中间", "结尾"])]}))
 

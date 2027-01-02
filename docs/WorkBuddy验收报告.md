@@ -1,5 +1,7 @@
 # VideoMind 算法学习工作台 · 验收报告（WorkBuddy）
 
+> **历史进度记录（已过时）**：本文为阶段验收/进度快照，其中测试数量、模块路径、修订接口与表结构仅对应当时版本，当前说明见 [架构文档](architecture.md)。
+
 日期：2027-01-01。依据 `docs/VideoMind-WorkBuddy执行方案.md`，按 S0→S7 实施。过程记录见 `docs/WorkBuddy进度.md`。
 
 ## 1. 交付范围

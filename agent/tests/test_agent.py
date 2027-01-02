@@ -27,7 +27,7 @@ FIXTURE = Path(__file__).parent.resolve() / "fixtures" / "demo.mp4"
 
 def row(title):
     return SessionVideo(
-        uuid4(), title, 16000, uuid4(), "READY", "READY", 1, 1, None, [[0, 16000]], "LOCAL", False
+        uuid4(), title, 16000, uuid4(), "READY", "READY", None, "LOCAL", False
     )
 
 
@@ -56,7 +56,7 @@ class AgentTests(unittest.TestCase):
             {"name": "load_video", "args": {"action": "switch", "video_id": "2"}},
             {"name": "get_frames", "args": {"timestamps": [1.5, 3]}},
             {"name": "create_output", "args": {"type": "summary"}},
-            {"name": "search_video", "args": {"query": "缓存", "video_ids": ["1", "2"], "start_ms": 10}},
+            {"name": "search_video", "args": {"query": "缓存", "video_id": "2", "start_ms": 10}},
         ]
         with (
             patch.dict(os.environ, DASHSCOPE_VISION_ENABLED="true"),
@@ -68,20 +68,10 @@ class AgentTests(unittest.TestCase):
         for fn in (switch, frames, summary, self.records):
             fn.assert_not_called()
         self.assertEqual(self.ctx.current_video_id, self.a.id)
-        self.assertEqual(self.ctx.frames_left, 4)
+        self.assertEqual(self.ctx.frames_left, 8)
         self.assertFalse(self.ctx.seen)
-        self.assertEqual(
-            self.ctx.needs[str(self.b.id)],
-            [
-                {"mode": "range", "start": 1500, "end": 3001},
-                {"mode": "full", "start": None, "end": None},
-                {"mode": "range", "start": 10, "end": 11},
-            ],
-        )
-        self.assertEqual(
-            self.ctx.needs[str(self.a.id)],
-            [{"mode": "range", "start": 10, "end": 11}],
-        )
+        self.assertEqual(self.ctx.task_ids[str(self.b.id)], str(self.b.task_id))
+        self.assertNotIn(str(self.a.id), self.ctx.task_ids)
 
     def test_frame_planning_matches_direct_validation(self):
         self.ctx.vision = True
@@ -91,7 +81,7 @@ class AgentTests(unittest.TestCase):
                 self.ctx.remaining_targets([{"name": "get_frames", "args": args}], self.tools)
             with self.assertRaisesRegex(ValueError, "00:00:16 不在可播放范围"):
                 self.tools["get_frames"].invoke(args)
-        self.assertFalse(self.ctx.needs)
+        self.assertFalse(self.ctx.task_ids)
 
     def test_multi_target_frame_question_expands_to_neighboring_frames(self):
         self.ctx.vision = True
@@ -107,6 +97,17 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(evidence.call_args.args[1], [5.2, 6.0, 6.8])
         self.assertEqual(len(self.ctx.seen), 3)
 
+    def test_model_can_read_case_from_the_requested_frame(self):
+        self.ctx.vision = True
+        with patch.dict(os.environ, DASHSCOPE_VISION_ENABLED="true"), patch(
+            "videomind.storage.repositories.VideoRepository.get", return_value=self.a
+        ), patch("videomind.video.vision.read_examples", return_value=[(6, '输入：s="hello"')]) as read:
+            result = self.tools["get_frames"].invoke({"timestamps": [6], "read_example": True})
+        read.assert_called_once_with(self.a, [6])
+        self.assertIn('s="hello"', result)
+        self.assertEqual(self.ctx.refs["S0001"]["type"], "OCR")
+        self.assertEqual(self.ctx.frames_left, 7)
+
     def test_neighbors_respect_range_and_quota(self):
         self.ctx.vision = True
         self.ctx.limits = {str(self.a.id): [{"mode": "range", "start": 0, "end": 1200}]}
@@ -117,16 +118,6 @@ class AgentTests(unittest.TestCase):
             self.ctx.frames_left = 0
             with self.assertRaisesRegex(ValueError, "剩余 0 帧"):
                 self.ctx.prepare_frames(self.a, [1])
-
-    def test_comparison_plan_rejects_duplicates_and_unknown_targets(self):
-        from videomind.core.planner import comparison_plan
-
-        for n in (1, 3, False, "2", 2):
-            plan = comparison_plan(
-                {"comparison": [{"video": 1, "question": "甲"}, {"video": n, "question": "乙"}]},
-                [self.a, self.b],
-            )
-            self.assertEqual(plan, {1: "甲", 2: "乙"} if n == 2 else {})
 
     def test_frame_memo_scopes_and_retries_missing_samples(self):
         from videomind.core.tools import FrameMemo
@@ -205,7 +196,7 @@ class AgentTests(unittest.TestCase):
         for name, args in [
             ("load_video", {"action": "open"}),
             ("get_video_content", {"video_id": "3"}),
-            ("search_video", {"video_ids": ["1", "3"], "query": "a"}),
+            ("search_video", {"video_id": "3", "query": "a"}),
             ("get_frames", {"timestamps": [0]}),
             ("create_output", {"video_id": str(uuid4()), "type": "summary"}),
         ]:
@@ -213,15 +204,17 @@ class AgentTests(unittest.TestCase):
                 self.tools[name].invoke(args)
         self.records.assert_not_called()
 
-    def test_reading_or_comparing_does_not_switch(self):
+    def test_single_search_and_selection_are_separate(self):
         self.tools["load_video"].invoke({"action": "status", "video_id": "2"})
-        result = self.tools["search_video"].invoke({"query": "空值", "video_ids": ["1", "2"]})
-        self.assertIn(str(self.a.id), result)
+        search = self.tools["search_video"]
+        self.assertNotIn("video_ids", search.args)
+        result = search.invoke({"query": "空值", "video_id": "2"})
         self.assertIn(str(self.b.id), result)
         self.assertEqual(self.ctx.current_video_id, self.a.id)
-        self.assertEqual(
-            [c.args[1] for c in self.records.call_args_list], [self.a.task_id, self.b.task_id]
-        )
+        self.assertEqual([c.args[1] for c in self.records.call_args_list], [self.b.task_id])
+        with self.assertRaises(ValueError):
+            self.tools["get_video_content"].invoke({"video_id": "1"})
+        self.records.assert_called_once()
         with patch.object(TaskRepository, "select_video") as select:
             self.tools["load_video"].invoke({"action": "switch", "video_id": "算法"})
             select.assert_called_once_with(self.ctx.conversation_id, self.b.id)
@@ -250,28 +243,18 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(agent.evidence[0]["start_ms"], 3000)
         self.assertEqual(agent.evidence[0]["video_id"], str(self.a.id))
 
-    def test_batch_summary(self):
-        self.ctx.output_dir = Path(self.enterContext(TemporaryDirectory()))
-        # 通过预算强制分两批，避免依赖旧的字符阈值。
-        self.enterContext(patch("videomind.storage.cache.ROOT", self.ctx.output_dir / "cache"))
+    def test_summary_over_window_never_sends_a_partial_transcript(self):
+        from videomind.context.tokens import ContextLimitError
+
         fake = Mock()
         self.ctx.model = MeteredModel(fake, Usage(), ContextBudget(5500))
         self.records.return_value = [
             (uuid4(), "SUBTITLE", i * 1000, (i + 1) * 1000, "缓存" * 400) for i in range(16)
         ]
-        fake.invoke.side_effect = [
-            AIMessage(content='{"answer":"缓存","sources":[{"id":"S0001"}]}'),
-            AIMessage(content='{"answer":"缓存","sources":[{"id":"S0009"}]}'),
-            AIMessage(content='{"answer":"缓存","sources":[{"id":"S0001"},{"id":"S0009"}]}'),
-            AIMessage(content='{"verdict":"supported"}'),
-        ]
-        generate = self.tools["create_output"]
-        self.assertEqual(generate.args["type"]["const"], "summary")
-        self.assertEqual(
-            generate.invoke({"type": "summary"}),
-            "## 缓存\n\n缓存\n\n> **关键时间点**  `00:00:00`",
-        )
-        self.assertEqual({ref["start_ms"] for ref in self.ctx.refs.values()}, {0, 8000})
+        with self.assertRaisesRegex(ContextLimitError, "指定时间段"):
+            self.tools["create_output"].invoke({"type":"summary"})
+        fake.invoke.assert_not_called()
+        self.assertFalse(self.ctx.refs)
 
     def test_compact_summary_keeps_references_without_header(self):
         self.ctx.model = Mock()
@@ -303,7 +286,7 @@ class AgentTests(unittest.TestCase):
         vision.describe.return_value = "键盘"
         vision.ocr.return_value = ""
         self.enterContext(
-            patch("videomind.storage.repositories.SegmentRepository.part_for_time", return_value=None)
+            patch("videomind.storage.repositories.SegmentRepository.write_batch", return_value=[])
         )
         with self.assertRaisesRegex(ValueError, "00:00:16 不在可播放范围"):
             get.invoke({"timestamps": [16]})
@@ -315,7 +298,7 @@ class AgentTests(unittest.TestCase):
             self.assertIn("键盘", result)
             self.assertIn("未识别到文字", result)
             with self.assertRaises(ValueError):
-                get.invoke({"timestamps": [2, 3, 4, 5]})
+                get.invoke({"timestamps": list(range(2, 10))})
 
 
 @unittest.skipUnless(os.getenv("VIDEOMIND_TEST_DSN"), "需要独立 pgvector 测试库")
@@ -362,7 +345,7 @@ class StorageIntegrationTests(unittest.TestCase):
         self.assertEqual(self.chat.context().select("1").id, a.id)
 
     def test_frame_round_trip_text_only_and_reuse(self):
-        from videomind.video.vision import OCR_INTERACTIVE
+        from videomind.video.vision import OCR_PROMPT
 
         self.enterContext(
             patch.dict(os.environ, DASHSCOPE_VISION_ENABLED="true", DASHSCOPE_API_KEY="fake")
@@ -373,7 +356,7 @@ class StorageIntegrationTests(unittest.TestCase):
         def response(**kwargs):
             # 两路调用的先后顺序不固定，按请求用途返回数据。
             prompt = kwargs["messages"][0]["content"][0]["text"]
-            text = "Enter" if prompt == OCR_INTERACTIVE else "键盘"
+            text = "Enter" if prompt == OCR_PROMPT else "键盘"
             return Mock(choices=[Mock(message=Mock(content=text))])
 
         api.side_effect = response

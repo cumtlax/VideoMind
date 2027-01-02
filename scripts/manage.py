@@ -6,10 +6,10 @@ from uuid import UUID
 
 import psycopg
 from videomind.config import load_environment
+from videomind.rag.embedding import IndexService
 from videomind.storage import asr, cache
 from videomind.storage.database import initialize
 from videomind.storage.repositories import TaskRepository, VideoRepository
-from videomind.workflow.index import IndexService
 
 
 def cache_report(video_id=None, *, expired=False, clean=False, apply=False):

@@ -34,7 +34,7 @@ uv run --locked python -m scripts.manage --init-db
 uv run uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ~~~
 
-初始化会补充用户凭据字段和视频所有者索引，保留原有身份和历史。Web 启动时检查配置和表结构，不会自动迁移。
+初始化会补充用户凭据字段和视频所有者索引，保留原有身份和历史；检测到旧的分段结构时自动执行 `database/migrations/20270102_single_pass_pipeline.sql` 升级（wheel 与 Docker 镜像均已包含迁移脚本）。Web 启动时只检查配置和表结构。
 
 ## 在浏览器验证
 
@@ -79,7 +79,7 @@ file=<mp4、mkv、webm、avi、mov、m4v、mts 或 ts 文件>
 {"conversation_id":"会话 UUID","url":"https://www.bilibili.com/video/BV..."}
 ~~~
 
-提交成功后，后端先写入 PostgreSQL，再尝试将任务投递到 RabbitMQ。RabbitMQ 暂时不可用时，接口仍会返回任务，Worker 后续扫描待投递任务。视频解析仍由现有 `uv run worker.py` 执行。`progress` 是已完成分段数除以总分段数。视频刚创建时总分段数尚未探测，因此进度为 `0.0`。
+提交成功后，后端先写入 PostgreSQL，再尝试将任务投递到 RabbitMQ。RabbitMQ 暂时不可用时，接口仍会返回任务，Worker 后续扫描待投递任务。视频解析仍由现有 `uv run worker.py` 执行。`progress` 在解析完成时为 `1.0`，其余状态为 `0.0`。
 
 本地上传每次独立登记。上传文件使用随机文件名保存到 `VIDEOMIND_UPLOAD_DIR`，默认是 `.videomind/uploads`。扩展名和大小在写入过程中校验，默认单文件上限为 2048 MB。文件路径、链接中的凭据和内部缓存路径不会通过 API 返回。同一会话重复提交相同规范链接时复用有效任务，不同账户会生成独立的视频和解析任务。
 
@@ -93,9 +93,10 @@ file=<mp4、mkv、webm、avi、mov、m4v、mts 或 ts 文件>
 
 网页还会发送三个可选 UUID 字段。
 
-- `video_id` 固定发送时选中的视频，只允许使用当前会话的视频。问题中明确指定其他视频或多视频时，仍可按内容选片。
+- `video_id` 固定发送时选中的视频，只允许使用当前会话的视频。问题可明确指定会话中的另一个视频，每轮只分析一个视频。
 - `submitted_task_id` 用于随视频提交的问题，须与 `video_id` 的当前解析任务匹配。新任务还没有可用片段时，先保存问题，等全片就绪后由 Worker 续答。
 - `request_id` 标识一次提问。网络中断后使用相同编号和相同请求体重试，已保存的问答直接回放，待答问题返回当前状态。在途并发请求返回 409，同一编号改换问题或视频也返回 409。主动再次提问使用新编号。
+- 可选对象字段 `visualization_context` 用于引用暂停演示的某一步（`visualization_id`、`step`、`method?`、`example?`）；`problem` 用于切题或补生成（`visualization_id`、`index`、`method?`，与 `visualization_context`、`submitted_task_id` 互斥）。字段含义与校验见下文“学习产物接口”。
 
 普通请求保留 JSON 返回格式。网页发送消息时指定 `Accept: text/event-stream`，在本次 POST 响应内接收 `agent.progress`、`agent.result` 或 `agent.error`。进度仅包含执行阶段、工具名称、产物类型及摘要批次，不包含原始参数或模型草稿。已保存的消息通过 `tools` 返回工具名称和产物类型。切换会话会断开本轮前台进度显示，最终结果仍可从历史读取。
 
@@ -111,7 +112,7 @@ file=<mp4、mkv、webm、avi、mov、m4v、mts 或 ts 文件>
 
 - 用 `POST /api/media/{conversation_id}/{video_id}/select` 切换提问目标。对应的 `/play` 接口为本地上传视频签发限于媒体读取的 HttpOnly Cookie，为线上视频返回 B 站单视频链接（历史其他来源只读，不提供外部播放）。仅支持 B 站规范单视频地址，平台访问限制仍然适用。
 - 本地播放器以 `GET /api/media/{conversation_id}/{video_id}/stream` 请求 Range。后端每次检查所属账户、会话、上传路径，返回实际媒体。网页与 API 通过同源部署或 Vite 代理配合。
-- 回答与历史接口中的 `evidence` 提供视频 ID 和毫秒范围，`visualizations` 提供可视化数据。
+- 回答与历史接口中的 `evidence` 提供视频 ID 和毫秒范围；学习产物引用位于 `learning_artifacts`（每项含 `type`、`id`、`title`、`source_label`、`video_id`），旧字段 `visualizations` 已不再返回。
 - `GET /health` 检查 API 和 PostgreSQL 连接。RabbitMQ 与外部模型不包含在该检查中。
 
 - `GET /ready` 同时核对 PostgreSQL 协调锁和 RabbitMQ 队列消费者数量，缺少协调者或消费者返回 503。它不检查云模型额度、外站或实际解析耗时。
@@ -138,27 +139,28 @@ file=<mp4、mkv、webm、avi、mov、m4v、mts 或 ts 文件>
 |VIDEOMIND_USER_VIDEO_RPM|12|每账户最近 60 秒内的视频提交数|
 |VIDEOMIND_USER_ACTIVE_TASKS|1|同一 Web 用户处于投递中、已入队或解析中的任务数|
 |VIDEOMIND_LLM_CONCURRENCY|8|共用缓存目录的主模型调用并发上限|
-|VIDEOMIND_ASR_GLOBAL_CONCURRENCY|4|同机 ASR 总并发，单任务另受 ASR_CONCURRENCY 约束|
+|VIDEOMIND_ASR_GLOBAL_CONCURRENCY|4|同机 ASR 总并发|
 |VIDEOMIND_VISION_CONCURRENCY|6|同机 VLM 和 OCR 合计并发|
 |VIDEOMIND_MODEL_WAIT_SECONDS|15|等待模型空位的秒数，不含模型本身的服务时间|
 |VIDEOMIND_MODEL_METRICS|0|设为 1 后记录模型角色、状态、等待和总耗时、可用的 Token 用量|
 
 请求次数和并发按 API 实例内的登录用户统计。多 API 进程需在入口额外统一限流。上传配额从 FastAPI 完成 multipart 解析后开始计算，外部部署应在反向代理限制请求体和上传带宽。进度查询和取消任务不消耗上述次数。JSON 超限返回 429 和 Retry-After，已建立的 SSE 使用 agent.error 事件传递状态。断开 SSE 后，实际生成任务结束才归还名额。相同任务复用、同一代重复投递保护仍然有效，独立提交的两轮相同聊天内容仍按两次提问处理。
 
-在仓库根目录执行以下命令。第一条只读查看当前任务状态、等待投递的任务数及消息队列深度。第二条创建临时数据库和独立队列进行压测，使用模拟主模型和本地字幕。第三条检查双 Worker 接管和断点恢复。
+在仓库根目录执行以下命令，只读查看当前任务状态、等待投递的任务数及消息队列深度：
 
 ~~~powershell
 uv run --locked python -m scripts.resources
-uv run --locked python -m scripts.benchmark_users --out outputs/load/users.json
-uv run --locked python -m scripts.benchmark_web
 ~~~
+
+早先用于压测的临时数据库脚本已移除，队列与任务快照只读取生产表状态，不包含消息正文。
 
 模型并发值取 1 至 32。应根据实际服务容量设置，和每分钟 Token 配额分别核算。队列快照中的 ready_messages 只含待领取的 RabbitMQ 消息，awaiting_dispatch 来自数据库，包含正在发布和等待公平调度的任务。两个计数可能重叠。
 
 ## 学习产物接口
 
-- `POST /api/conversations/{id}/messages`：可选字段 `visualization_context`（`visualization_id`、`revision`、`step`），用于“问这一步/控制演示”的冻结引用；其他额外字段仍被拒绝。响应新增 `learning_artifacts`（type、id、revision、title、source_label）与可选 `visualization_command`（locate 指令）。未携带 `visualization_context` 时请求签名与旧版逐字节一致。
-- `GET /api/visualizations/{id}?revision=N`：返回指定版本完整有界轨迹、`latest_revision` 与轻量版本目录；越权与不存在统一 404，非法版本 422。
-- `POST /api/visualizations/{id}/revisions`：`{base_revision, input, request_id}`，事务外运行同一变体；同请求同输入返回原版本，同编号异参或旧基线 409，输入不合法 422；纯改例不调用模型。
-- `GET /api/notes/{id}`：返回笔记正文、引用（视频时间与演示版本）与版本。
-- 历史消息接口的每条消息新增 `learning_artifacts`；SSE `message.completed` 等同字段。数据库变更需显式执行 `database/migrations/20270101_learning_artifacts.sql` 或 `uv run --locked python -m scripts.manage --init-db`（幂等）。
+- `POST /api/conversations/{id}/messages` 的 `visualization_context` 可包含 `visualization_id`、`step`、`method`（默认 0）和临时输入 `example`；服务端在当前会话内核验演示归属、方法下标与步骤范围（越界/越权返回 422/404），并以该步骤作为冻结引用。
+- `problem` 字段为 `{visualization_id, index, method?}`：`method` 省略时切换到同组第 `index` 道题（该题已有演示则直接复用，否则按该题生成新演示）；`method` 指定时请求补生成该演示 `pending_methods` 中下标为 `method` 的缺失解法。`problem` 不能与 `visualization_context` 或 `submitted_task_id` 同时使用；演示不存在/越权返回 404，题目不存在返回 422，题目已生成、缺失解法下标越界、任务不符或视频未就绪返回 409。
+- `GET /api/visualizations/{id}` 读取原例（无权访问或不存在返回 404）。响应中的 `spec.problems` 会在同组内补齐 `ids`（题目下标 → 对应演示 ID），`spec.pending_methods` 列出尚未生成的解法，`spec.stages` 为复核阶段划分（按代码行归属）；`spec.programs` 与 `method_options` 在返回前移除。传入查询参数不会修改原记录。
+- `POST /api/visualizations/{id}/run` 接收 `{"example":"新案例原文"}`，用存档程序运行全部解法并返回临时轨迹，不写入数据库、不调用模型；无效输入或运行/结果冲突返回 422。
+- `GET /api/notes/{id}`：返回笔记正文、引用（视频时间与演示案例）与版本。
+- 历史消息接口与 SSE `message.completed` 的每条消息包含 `learning_artifacts` 字段；执行 `uv run --locked python -m scripts.manage --init-db` 时会在同一事务内自动升级旧结构（幂等），也可手动执行 `database/migrations/` 下的迁移脚本。

@@ -14,7 +14,6 @@ import httpx
 from videomind.config import asr_model
 from videomind.storage import asr, cache
 from videomind.video.media import read_srt
-from videomind.video.segments import Segments
 from videomind.video.transcription import (
     parse_response,
     request_block,
@@ -207,24 +206,6 @@ class CloudTests(unittest.TestCase):
             self.run_block()
         self.post.assert_not_called()
 
-    def test_incomplete_audio_never_cached(self):
-        with TemporaryDirectory() as tmp:
-            source = Path(tmp) / "sample.wav"
-            with wave.open(str(source), "wb") as wav:
-                wav.setparams((1, 2, 16000, 0, "NONE", ""))
-                wav.writeframes(self.pcm)
-            for bad in [
-                stream(),
-                stream(event(1, 0, 300, "一"), event(2, 400, None, "二", False)),
-                stream(event(1, 500, 450, "坏时间")),
-                stream('data:{"code":"error"}\n\n'),
-            ]:
-                self.post.return_value = bad
-                segments = Segments(source, Path(tmp), 1, asr_model() + str(id(bad)))
-                with self.assertRaises(ValueError):
-                    segments.transcribe(0)
-                self.assertIsNone(segments.cached(0))
-
     def test_audio_review_requires_explicit_silence(self):
         from videomind.video.vad import no_speech
 
@@ -234,15 +215,6 @@ class CloudTests(unittest.TestCase):
             self.assertEqual(no_speech(self.pcm, 16000), value=="SILENT")
         self.post.side_effect = httpx.ReadTimeout("timeout")
         self.assertFalse(no_speech(self.pcm, 16000))
-
-    def test_only_digital_silence_skips_cloud_vad(self):
-        with TemporaryDirectory() as tmp, patch(
-            "videomind.video.segments.request_block", return_value=[(0, 1, "讲话")]
-        ) as request:
-            stream = Segments(Path("video.mp4"), Path(tmp), 60, asr_model())
-            self.assertEqual(stream._block(0, 0, bytes(960000), 16000), [])
-            self.assertEqual(stream._block(0, 480000, self.pcm * 30, 16000), [(0, 1, "讲话")])
-            request.assert_called_once()
 
     def test_empty_400_requires_independent_vad(self):
         from videomind.video.transcription import AudioRejected
@@ -278,61 +250,6 @@ class CloudTests(unittest.TestCase):
         self.assertNotIn("fake-test-key", message)
         self.assertNotIn("secret", message)
         self.post.assert_called_once()
-
-    def test_rejected_audio_becomes_missing_segment_on_compensation(self):
-        from videomind.video.transcription import AudioRejected, BlockError
-
-        with TemporaryDirectory() as tmp, patch(
-            "videomind.video.segments.request_block",
-            side_effect=AudioRejected("HTTP 400 request_id=sample"),
-        ):
-            source = Path(tmp) / "input.wav"
-            with wave.open(str(source), "wb") as wav:
-                wav.setparams((1, 2, 16000, 0, "NONE", ""))
-                wav.writeframes(self.pcm * 30)
-            segments = Segments(source, Path(tmp), 30, asr_model())
-            with self.assertRaises(BlockError):
-                segments.transcribe(0)
-            self.assertIsNone(segments.cached(0))
-            rows = segments.transcribe(0, compensate=True)
-            self.assertEqual(rows, ())
-            self.assertEqual(segments.cached(0), ())
-            restored = Segments(source, Path(tmp), 30, asr_model())
-            self.assertEqual(restored.cached(0), ())
-            self.assertEqual(restored.missing_audio[0], [[i, i+5000] for i in range(0,30000,5000)])
-
-    def test_checkpoint_resume_recovers_only_rejected_interval(self):
-        from videomind.video.transcription import AudioRejected, BlockError
-
-        calls = []
-
-        def request(pcm, rate, model, *, folder):
-            seconds = len(pcm) // (2 * rate)
-            calls.append(seconds)
-            if len(calls) in (2, 4):
-                raise AudioRejected("HTTP 400 request_id=sample")
-            return [(0.1, 0.9, "测试")]
-
-        with (
-            TemporaryDirectory() as tmp,
-            patch("videomind.video.segments.request_block", side_effect=request),
-        ):
-            source = Path(tmp) / "input.wav"
-            with wave.open(str(source), "wb") as wav:
-                wav.setparams((1, 2, 16000, 0, "NONE", ""))
-                wav.writeframes(self.pcm * 90)
-            segments = Segments(source, Path(tmp), 90, asr_model())
-            with self.assertRaisesRegex(BlockError, "00:00:40.000"):
-                segments.transcribe(0)
-            self.assertIsNone(segments.cached(0))
-            self.assertEqual(calls, [30, 30, 10, 10, 10, 30])
-            rows = segments.transcribe(0, compensate=True)
-            self.assertEqual(calls[6:], [5, 5])
-            self.assertEqual(
-                [r.start for r in rows], [0.1, 30.1, 40.1, 45.1, 50.1, 60.1]
-            )
-            self.assertEqual(rows, segments.cached(0))
-            self.assertFalse(list(segments.folder.glob("block-*.json")))
 
     def test_network_retry_and_word_timing(self):
         row = {
@@ -402,26 +319,6 @@ class CloudTests(unittest.TestCase):
         cache.purge_keys({folders[-1].name})
         self.assertFalse(list(self.root.glob("*/*/asr-*.json")))
         self.assertNotIn("相同音频", (self.root / "asr-usage.json").read_text(encoding="utf8"))
-
-    def test_resegment_and_duration_drift_use_final_words(self):
-        row = {"sentence_id": 1, "begin_time": 0, "end_time": 900, "text": "甲。乙", "sentence_end": True,
-                   "words": [{"begin_time": 0, "end_time": 300, "text": "甲。"}, {"begin_time": 500, "end_time": 900, "text": "乙"}]}
-        self.post.return_value = httpx.Response(200, json={"output": {"sentence": row}})
-        source = self.root / "input.wav"
-        with wave.open(str(source), "wb") as wav:
-            wav.setparams((1, 2, 16000, 0, "NONE", ""))
-            wav.writeframes(self.pcm)
-        folder = cache.folder("videos", "a" * 24)
-        old = Segments(source, folder, 1, asr_model())
-        with patch("videomind.video.transcription.timed_phrases", return_value=[(0, .9, "甲。乙")]):
-            self.assertEqual(len(old.transcribe(0)), 1)
-        with patch("videomind.video.segments.ASR_VERSION", "next"):
-            new = Segments(source, folder, 1.001, asr_model())
-            self.assertIsNone(new.cached(0))
-            self.assertEqual([c.start for c in new.transcribe(0)], [0, .5])
-        self.post.assert_called_once()
-        self.assertEqual(len(old.cached(0)), 1)
-        self.assertNotIn("fake-test-key", next(folder.glob("asr-*.json")).read_text(encoding="utf8"))
 
     def test_timeout_blocks_worker_and_redelivery_until_cooldown(self):
         self.post.side_effect = [httpx.ReadTimeout("lost"), stream(event(1, 0, 800, "恢复"))]
@@ -513,11 +410,6 @@ class CloudTests(unittest.TestCase):
             wav.writeframes(self.pcm * 30 + bytes([2, 0]) * 480000 + self.pcm)
         transcribe(source, source.with_suffix(".srt"), asr_model(), folder=cache.folder("sources", "a" * 24))
         self.assertEqual(self.post.call_count, 3)
-        for i, duration in enumerate((61, 61.001, 61)):
-            with patch("videomind.video.segments.ASR_VERSION", f"version{i}"):
-                parts = Segments(source, cache.folder("videos", str(i) * 24), duration, asr_model())
-                self.assertEqual([cue.start for cue in parts.transcribe(0)], [0, 30, 60])
-                self.assertEqual(self.post.call_count, 3)
         with patch.dict(os.environ, VIDEOMIND_ASR_PRICE_PER_SECOND="0.00033"):
             self.assertIn("¥0.0201", asr.report())
 

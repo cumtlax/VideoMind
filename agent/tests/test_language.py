@@ -11,11 +11,11 @@ from uuid import uuid4
 
 from langchain_core.messages import AIMessage
 from videomind.context.session import ToolContext
-from videomind.core.claims import clean_answer
+from videomind.core.evidence import clean_answer
 from videomind.core.tools import build_tools
 from videomind.generation.overview import reviewed_summary
 from videomind.storage.models import SessionVideo
-from videomind.video.captions import CaptionLinks, caption_tracks, choose_track
+from videomind.video.media import caption_tracks, choose_track
 from videomind.video.media import Cue
 from videomind.video.prepare import subtitles
 from videomind.workflow.media import sidecar
@@ -43,14 +43,6 @@ class LanguageTests(unittest.TestCase):
         self.assertIsNone(choose_track({"subtitles": {"zh-TW": [{}]}}, "auto"))
         self.assertEqual(choose_track({"subtitles": {"ai-zh": [{}]}}, "auto"), ("ai-zh", False))
         self.assertEqual(caption_tracks({"subtitles": {"fr": [{}], "ja": [{}]}}, "auto"), [])
-
-    def test_site_caption_links(self):
-        parser = CaptionLinks("https://example.com/index")
-        parser.feed(
-            '<video src="/a.mp4"></video><a href="a.ja.srt"></a><a href="a.en.vtt"></a><a href="a.zh-CN.srt"></a>'
-        )
-        self.assertEqual(parser.match("auto"), "https://example.com/a.zh-CN.srt")
-        self.assertEqual(parser.match("en"), "https://example.com/a.en.vtt")
 
     def test_sidecar_tracks(self):
         folder = Path(self.enterContext(TemporaryDirectory()))
@@ -92,7 +84,7 @@ class LanguageTests(unittest.TestCase):
 
     def test_titles_and_ocr(self):
         row = SessionVideo(
-            uuid4(), "视频标题", 30000, uuid4(), "READY", "READY", 1, 1, None, [[0, 30000]], "LOCAL", True
+            uuid4(), "视频标题", 30000, uuid4(), "READY", "READY", None, "LOCAL", True
         )
         ctx = ToolContext(uuid4(), row.id, vision=True)
         ctx.videos = lambda: [row]

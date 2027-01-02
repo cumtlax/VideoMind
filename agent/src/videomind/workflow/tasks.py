@@ -13,7 +13,7 @@ from videomind.config import asr_model
 from videomind.runtime.observability import span
 from videomind.storage import cache
 from videomind.storage.repositories import TaskRepository
-from videomind.video.online import canonical_url
+from videomind.video.online import canonical_url, complete_url
 from videomind.video.transcription import ASR_VERSION
 from videomind.workflow.media import sidecar
 from videomind.workflow.queue import TaskPublisher
@@ -35,6 +35,7 @@ def submit_task(conversation_id, source, *, display_name=None, attachment=None):
 
 
 def _submit(conversation_id, source, display_name, attachment):
+    source = complete_url(source)
     if source.lower().startswith(("http://", "https://")):
         source = canonical_url(source)
         kind, title = "ONLINE", urlsplit(source).hostname
